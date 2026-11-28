@@ -403,7 +403,7 @@ static int                g_sched_restarts     = SC_RESTARTS;
 static unsigned long long g_sched_nodes        = SC_NODES;
 static bool               g_restarts_given     = false;
 static bool               g_order_given        = false;
-static bool               g_sched_isolated     = true;  /* E555_SCHED_ADJACENT=1: off */
+static bool               g_sched_isolated     = false; /* E555_SCHED_ISOLATED=1: on */
 
 /* --holes auto: repair complete boards hole by hole (run_holes_auto()).
  * --hole_cells, the largest hole with its donors, is the one knob; the rest
@@ -1683,10 +1683,11 @@ static bool board_cells_equal(const Board *a, const Board *b) {
  *   done
  *       Instead of at=: the whole tree has been searched.  A done row is
  *       copied through unsearched.
- *   mode=schedule;breaks=K;spread=S;restarts=R;node_cap=N
+ *   mode=schedule;breaks=K;spread=S;restarts=R;node_cap=N;isolated=I
  *       Optional (absent: the exact search).  A --break_mode schedule search,
- *       with its ceiling, its spread in thousandths, its restarts per record
- *       and its node cap per restart; a resuming run must match all five.
+ *       with its ceiling, its spread in thousandths, its restarts per record,
+ *       its node cap per restart and whether its breaks were kept isolated
+ *       (0 or 1); a resuming run must match all six.
  *       Unless done, three more keys say where it stands:
  *   restart=r;cap=c;nodes=n
  *       The restart that at= belongs to (restarts before it are finished),
@@ -1727,7 +1728,7 @@ typedef struct {
     uint16_t path[MAX_SEQ_LEN];     /* P*4+S, S the CSV rotation */
     /* mode=schedule (optional; absent = the exact search) */
     bool     sched;
-    int      s_breaks, s_spread, s_restarts, s_restart, s_cap;
+    int      s_breaks, s_spread, s_restarts, s_isolated, s_restart, s_cap;
     unsigned long long s_node_cap, s_nodes;
 } ResumeId;
 
@@ -1770,13 +1771,13 @@ static bool resume_parse(const char *s, ResumeId *id, char *why, size_t why_sz) 
     char buf[RESUME_ID_MAX];
     memcpy(buf, s, len + 1);
     enum { K_ORDER, K_REVERSE, K_ROTATE, K_EARLY, K_OPEN, K_START, K_STATE, K_FRAME,
-           K_MODE, K_BREAKS, K_SPREAD, K_RESTARTS, K_NODECAP, K_RESTART, K_CAP, K_NODES,
-           K_N };
+           K_MODE, K_BREAKS, K_SPREAD, K_RESTARTS, K_NODECAP, K_ISOLATED, K_RESTART, K_CAP,
+           K_NODES, K_N };
     static const char *const kname[K_N] = { "order", "reverse", "rotate",
                                             "early_release", "open", "start", "at|done",
                                             "frame_last", "mode", "breaks", "spread",
-                                            "restarts", "node_cap", "restart", "cap",
-                                            "nodes" };
+                                            "restarts", "node_cap", "isolated", "restart",
+                                            "cap", "nodes" };
     bool seen[K_N] = { false };
     char *save = NULL;
     strtok_r(buf, ";", &save);                          /* the version */
@@ -1804,6 +1805,7 @@ static bool resume_parse(const char *s, ResumeId *id, char *why, size_t why_sz) 
             else if (!strcmp(it, "spread"))        k = K_SPREAD;
             else if (!strcmp(it, "restarts"))      k = K_RESTARTS;
             else if (!strcmp(it, "node_cap"))      k = K_NODECAP;
+            else if (!strcmp(it, "isolated"))      k = K_ISOLATED;
             else if (!strcmp(it, "restart"))       k = K_RESTART;
             else if (!strcmp(it, "cap"))           k = K_CAP;
             else if (!strcmp(it, "nodes"))         k = K_NODES;
@@ -1880,11 +1882,12 @@ static bool resume_parse(const char *s, ResumeId *id, char *why, size_t why_sz) 
             id->sched = true;
             break;
         case K_BREAKS: case K_SPREAD: case K_RESTARTS: case K_RESTART: case K_CAP:
-        case K_NODECAP: case K_NODES: {
+        case K_NODECAP: case K_NODES: case K_ISOLATED: {
             errno = 0;
             unsigned long long u = strtoull(val, &end, 10);
             if (errno || end == val || *end || val[0] == '-' ||
-                (k != K_NODECAP && k != K_NODES && u > 1000000ULL)) {
+                (k != K_NODECAP && k != K_NODES && u > 1000000ULL) ||
+                (k == K_ISOLATED && u > 1)) {
                 snprintf(why, why_sz, "resume identifier: bad %s value '%s'", kname[k], val);
                 return false;
             }
@@ -1894,6 +1897,7 @@ static bool resume_parse(const char *s, ResumeId *id, char *why, size_t why_sz) 
             else if (k == K_RESTART)  id->s_restart  = (int)u;
             else if (k == K_CAP)      id->s_cap      = (int)u;
             else if (k == K_NODECAP)  id->s_node_cap = u;
+            else if (k == K_ISOLATED) id->s_isolated = (int)u;
             else                      id->s_nodes    = u;
             break;
         }
@@ -1923,7 +1927,7 @@ static bool resume_parse(const char *s, ResumeId *id, char *why, size_t why_sz) 
     }
     for (int k = 0; k < K_N; k++) {
         bool needed = k < K_FRAME ||                    /* frame_last: optional */
-                      (id->sched && k >= K_BREAKS && k <= K_NODECAP) ||
+                      (id->sched && k >= K_BREAKS && k <= K_ISOLATED) ||
                       (id->sched && !id->done && k >= K_RESTART);
         if (!seen[k] && needed) {
             snprintf(why, why_sz, "resume identifier lacks %s", kname[k]);
@@ -1984,6 +1988,10 @@ static bool resume_settings_match(const ResumeId *id, char *why, size_t why_sz) 
     else if (id->sched && id->s_spread != g_sched_spread_milli)
         snprintf(why, why_sz, "it was searched with spread %.3f, this run has %.3f "
                  "(E555_SCHED_SPREAD)", id->s_spread / 1000.0, g_sched_spread_milli / 1000.0);
+    else if (id->sched && id->s_isolated != (int)g_sched_isolated)
+        snprintf(why, why_sz, "it was searched with isolated breaks %s, this run %s "
+                 "(E555_SCHED_ISOLATED)", id->s_isolated ? "on" : "off",
+                 g_sched_isolated ? "has them on" : "has them off");
     else if (id->sched && id->s_node_cap != g_sched_nodes)
         snprintf(why, why_sz, "it was searched with %llu nodes per restart, this build "
                  "has %llu (SC_NODES)", id->s_node_cap, g_sched_nodes);
@@ -2007,8 +2015,8 @@ static void resume_format(char *out, size_t cap, const uint8_t open[NUM_PIECES],
             g_reverse ? 1 : 0, g_rotation, rel, g_frame_last ? 1 : 0);
     if (g_break_mode == BREAK_SCHEDULE) {
         appendf(out, cap, &off, "mode=schedule;breaks=%d;spread=%d;restarts=%d;"
-                "node_cap=%llu;", g_max_mismatch, g_sched_spread_milli, g_sched_restarts,
-                g_sched_nodes);
+                "node_cap=%llu;isolated=%d;", g_max_mismatch, g_sched_spread_milli,
+                g_sched_restarts, g_sched_nodes, g_sched_isolated ? 1 : 0);
         if (!done && path && rc)
             appendf(out, cap, &off, "restart=%d;cap=%d;nodes=%llu;",
                     rc->s_restart, rc->s_cap, rc->s_nodes);
@@ -5304,8 +5312,12 @@ static void tail_dfs(Board *b, FcState *fc, Cell *rem, int n_rem, int pos,
             if (disc_used >= cx->lds_D) break;
             new_disc = disc_used + 1;
         }
-        /* schedule: breaks stay isolated -- one broken edge per candidate, and
-         * not against a cell that already carries one (Blackwood's rule). */
+        /* schedule, E555_SCHED_ISOLATED=1: breaks stay isolated -- one broken
+         * edge per candidate, and not against a cell that already carries one
+         * (Blackwood's rule).  Off by default: on E555 tails the rows below
+         * already carry breaks and the last pieces often break two edges, so
+         * the rule left the top 2 rows of data/best_465.csv with no completion
+         * at all, where the search finds the proved minimum (15) in 0.1 s. */
         int brk_r = -1, brk_c = -1;
         if (cx->sched && cand[i].breaks > 0 && g_sched_isolated) {
             if (cand[i].breaks > 1) continue;
@@ -6330,8 +6342,8 @@ static void run_ratchet(const Board *start, const SearchCtx *proto, RecStat *rst
  * input's breaks:
  *   - break j = 1..K unlocks once floor(spread * m * (j-1) / K) tail cells are
  *     placed (SC_SPREAD; E555_SCHED_SPREAD to try another);
- *   - a candidate adds at most one broken edge, never against a cell that
- *     already carries one: breaks stay isolated;
+ *   - E555_SCHED_ISOLATED=1 (a tuning knob) keeps breaks isolated: one per
+ *     candidate, never against a cell that already carries one;
  *   - every completion lowers the ceiling to its breaks minus one and the
  *     search goes on (branch and bound), so the best board found is written;
  *   - restarts: SC_RESTARTS searches (--restarts), each capped at SC_NODES
@@ -8525,8 +8537,8 @@ static void usage(const char *prog) {
         "                           only mode) for 2sides/4sides with --breaks > 0.\n"
         "                         schedule: the record solvers' endgame, set from each\n"
         "                           board: a depth-first search whose K breaks unlock\n"
-        "                           one by one over the first 70%% of the open cells,\n"
-        "                           never two on one cell; each completion lowers the\n"
+        "                           one by one over the first 70%% of the open cells;\n"
+        "                           each completion lowers the\n"
         "                           ceiling to its breaks minus one.  16 restarts per\n"
         "                           record, bounded by nodes (no default time limit),\n"
         "                           order rowmajor unless given; works with --resume.\n"
@@ -8955,8 +8967,8 @@ int main(int argc, char **argv) {
                       (long long)g_stuck_restarts);
             g_sched_restarts = (int)g_stuck_restarts;
         }
-        const char *adj = getenv("E555_SCHED_ADJACENT");
-        if (adj && *adj && strcmp(adj, "0") != 0) g_sched_isolated = false;
+        const char *iso = getenv("E555_SCHED_ISOLATED");
+        if (iso && *iso && strcmp(iso, "0") != 0) g_sched_isolated = true;
         const char *sp = getenv("E555_SCHED_SPREAD");
         if (sp && *sp) {
             char *end = NULL; errno = 0;
@@ -9270,9 +9282,10 @@ int main(int argc, char **argv) {
                "got stuck) -- proves nothing\n");
     else if (g_break_mode == BREAK_SCHEDULE)
         printf("  engine=SCHEDULE (depth-first; the breaks unlock one by one over the first "
-               "%.0f%% of each tail, isolated; every completion lowers the ceiling)  "
+               "%.0f%% of each tail%s; every completion lowers the ceiling)  "
                "restarts=%d  nodes=%llu per restart -- proves nothing\n",
-               g_sched_spread_milli / 10.0, g_sched_restarts, g_sched_nodes);
+               g_sched_spread_milli / 10.0, g_sched_isolated ? ", isolated" : "",
+               g_sched_restarts, g_sched_nodes);
     else if (g_max_mismatch > 0)
         printf("  engine=exhaustive iterative deepening -- an exhausted level is a "
                "proof that no completion exists at that break count\n");
