@@ -2257,6 +2257,37 @@ counters rather than a scan.
     finish, and the run ends without placing a break. On tails, the other
     orders exhaust in a moment.
   - **Time.** Large regions can need more than the default 30 s `--time_limit`.
+- **`schedule`**: the record solvers' endgame (Blackwood's break indexes,
+  Verhaard's slip array). It is a depth-first search whose breaks unlock one at
+  a time as the open region fills. Only `--breaks K` is needed; the rest is set
+  from the board.
+  - **Unlocking.** On a region of m open cells, with K' = K minus the input's
+    breaks, break j unlocks once `floor(0.7 m (j-1) / K')` of its cells are
+    placed. The first break is available at once and all of them by 70% of the
+    way.
+  - **Ceiling.** The completion cuts use the whole ceiling. Every completion
+    lowers the ceiling to its own breaks minus one, and the search goes on.
+    The row written is the best board found.
+  - **Restarts.** 16 searches per record (`--restarts` overrides), each capped
+    at 20 M nodes. Restart 0 keeps the engine's candidate order; the others
+    shuffle each break class, seeded from the board. They run in parallel on
+    a record that has the machine to itself. The node caps make the output
+    independent of the thread count, and there is no default `--time_limit`.
+  - **Defaults.** The order is `rowmajor` unless `--order` is given.
+    `--lds_max N` caps the breaks taken where an exact fit exists.
+  - **Resume.** It works with `--resume`: the identifier also records the
+    schedule settings and, until done, the restart, its ceiling and its node
+    count. A sliced or interrupted run ends byte-identical to one run.
+  - **Tuning knobs** (environment, not options):
+    - `E555_SCHED_SPREAD` sets the 0.7.
+    - `E555_SCHED_ISOLATED=1` forbids a candidate with two breaks, or one
+      against a cell that already carries a break (Blackwood's rule).
+  - **Measured** on the top rows of `data/best_465.csv` (4 threads):
+    - Top 2 rows (32 cells): the proved minimum, 15 breaks, in 0.1 s.
+    - Top 3 or 4 rows (48 or 64 cells): no completion within 20-30 breaks in
+      20 M nodes a restart, where `stuck` dives complete at 24 in 1.3 s.
+    - With isolation on, not even the 32 cells complete.
+    - Use it on short tails or holes; proves nothing.
 
 `--order` (default `mrv`, the most constrained cell) also offers `rowmajor`,
 `colmajor`, `snake`, `spiral`, `centerout`, `spiralout`, and the side modes
@@ -2398,17 +2429,17 @@ build with a native `ARCH` for real runs (`generic` is markedly slower).
 |---|---|---|
 | `--holes PATH`, `--rotate K` | --, 0 | reopen a masked region; turn K quarter-turns CCW first |
 | `--holes auto`, `--hole_cells N` | --, 40 | repair complete boards hole by hole (Auto holes, above); the largest hole, donors included |
-| `--break_mode`, `--breaks K` | stuck, 0 | engine (`stuck`, `any`, `lds`, `ratchet`); break ceiling |
-| `--restarts N`, `--no_lcv` | 50000, off | dives; value ordering off |
+| `--break_mode`, `--breaks K` | stuck, 0 | engine (`stuck`, `any`, `lds`, `ratchet`, `schedule`); break ceiling |
+| `--restarts N`, `--no_lcv` | 50000 (schedule: 16), off | dives (schedule: searches per record); value ordering off |
 | `--order`, `--reverse`, `--jump` | mrv, off, off | cell order |
 | `--frame_last` | off | the frame cells only once every inner cell is placed |
 | `--no_colour_count` | off | skip the colour/type count (root and per placement); the no-fit cut stays |
 | `--edge_supply` | off | cut on the frame's inward edges: per colour, demand above the unused edge pieces' supply |
 | `--hall MODE`, `--hall_stride N`, `--hall_min N` | root, 8, 32 | Hall bound: `off`, `root`, `adaptive`, `always` (`--no_hall` = off) |
-| `--lds_max N` | -- | voluntary mismatches per path (lds) |
+| `--lds_max N` | -- | voluntary mismatches per path (lds, schedule) |
 | `--ratchet_nodes N` | 0 | ratchet: node cap per exact search (0 = none; 1000000 for 2sides/4sides, 10000000 for open regions) |
 | `--ratchet_rollouts R` | 32 | ratchet: dives scoring each candidate; 0 = keep the deepest |
-| `--time_limit S` | unlimited exact, 30 s mismatch | per record; SIGINT/SIGTERM stop every running record the same way (rows not started: copied under `--resume`, else not written), a second signal kills |
+| `--time_limit S` | unlimited exact and schedule, 30 s other mismatch modes | per record; SIGINT/SIGTERM stop every running record the same way (rows not started: copied under `--resume`, else not written), a second signal kills |
 | `--max_emitted N` | 1 | completions per record (0 = all) |
 | `--stop_row N`, `--stop_column N`, `--with_frame`, `--with_clue_regions` | -- | band enumeration; widen the band by the frame, by the five 2x2 clue regions |
 | `--early_release N` or `R,C` | 0 | emit the break-free board N searched cells before the end, or right after cell (R,C) |
