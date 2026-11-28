@@ -354,10 +354,15 @@ static double   g_time_limit_sec   = -1.0;
  *     exact fit exists costs one discrepancy, at most D per path, with D
  *     widening 0,1,2,... inside each level (capped by --lds_max).
  *
+ *   schedule: a depth-first search whose breaks unlock one by one as the tail
+ *     fills, all of them in its first SC_SPREAD (run_schedule()).  Every
+ *     completion lowers the ceiling to its breaks minus one.  Proves nothing.
+ *
  * any and lds deepen k = input_breaks .. budget, so an exhausted level proves
  * that no completion has <= k broken edges.  With --breaks 0 the mode does not
  * matter: collect_candidates() gathers no break placements. */
-typedef enum { BREAK_STUCK = 0, BREAK_ANY, BREAK_LDS, BREAK_RATCHET } BreakMode;
+typedef enum { BREAK_STUCK = 0, BREAK_ANY, BREAK_LDS, BREAK_RATCHET,
+               BREAK_SCHEDULE } BreakMode;
 static BreakMode g_break_mode = BREAK_STUCK;
 static bool      g_break_mode_given = false;  /* 2sides/4sides default to ratchet */
 static int       g_lds_max    = -1;   /* -1 = no cap beyond the break budget */
@@ -375,6 +380,30 @@ static unsigned long long g_ratchet_nodes = RATCHET_NODES_DEFAULT;
  * than 30 for three times the time; the default is 32. */
 #define RATCHET_ROLLOUTS_DEFAULT 32
 static int g_ratchet_rollouts = RATCHET_ROLLOUTS_DEFAULT;
+
+/* schedule (run_schedule()): the record's tail of m open cells and its break
+ * ceiling K (--breaks minus the input's breaks).  Break j = 1..K unlocks once
+ * floor(SC_SPREAD * m * (j-1) / K) tail cells are placed: the first at once,
+ * the last SC_SPREAD of the way in.  Blackwood's ten unlock points over his
+ * last 56 cells sit close to SC_SPREAD = 0.7.  Each record runs SC_RESTARTS
+ * searches (--restarts overrides), each capped at SC_NODES nodes; restart r > 0
+ * shuffles every break class of the candidate lists.  The spread can be tried
+ * without a rebuild through E555_SCHED_SPREAD (a tuning knob, not an option). */
+#ifndef SC_SPREAD
+#define SC_SPREAD   0.70
+#endif
+#ifndef SC_RESTARTS
+#define SC_RESTARTS 16
+#endif
+#ifndef SC_NODES
+#define SC_NODES    20000000ULL
+#endif
+static int                g_sched_spread_milli = (int)(SC_SPREAD * 1000.0 + 0.5);
+static int                g_sched_restarts     = SC_RESTARTS;
+static unsigned long long g_sched_nodes        = SC_NODES;
+static bool               g_restarts_given     = false;
+static bool               g_order_given        = false;
+static bool               g_sched_isolated     = true;  /* E555_SCHED_ADJACENT=1: off */
 
 /* --holes auto: repair complete boards hole by hole (run_holes_auto()).
  * --hole_cells, the largest hole with its donors, is the one knob; the rest
@@ -414,6 +443,7 @@ static const char *break_mode_name(BreakMode m) {
         case BREAK_ANY:   return "any";
         case BREAK_LDS:   return "lds";
         case BREAK_RATCHET: return "ratchet";
+        case BREAK_SCHEDULE: return "schedule";
         default:          return "?";
     }
 }
@@ -587,7 +617,8 @@ static void print_cmd(const char *a0, const char *seed_path, const char *csv_pat
     else if (g_early_release > 0) printf(" --early_release %d", g_early_release);
     if (g_resume) printf(" --resume");
     if (g_resume_score >= 0) printf(" --resume_score %d", g_resume_score);
-    printf(" --restarts %lld", (long long)g_stuck_restarts);
+    printf(" --restarts %lld", g_break_mode == BREAK_SCHEDULE ? (long long)g_sched_restarts
+                                                               : (long long)g_stuck_restarts);
     if (!g_lcv) printf(" --no_lcv");
     if (!g_colour_count) printf(" --no_colour_count");
     if (g_edge_supply)   printf(" --edge_supply");
@@ -890,7 +921,27 @@ typedef struct ResumeCursor {
     int      n_out;
     uint16_t out[MAX_SEQ_LEN];      /* CSV keys */
     bool     out_after;
+    /* --break_mode schedule: the restart the output path belongs to, its
+     * ceiling and the nodes it had spent (identifier keys restart, cap, nodes). */
+    int      s_restart, s_cap;
+    unsigned long long s_nodes;
 } ResumeCursor;
+
+/* --break_mode schedule: one search's own state (each search is serial).
+ * unlock[t]: the breaks allowed once t tail cells are placed, input breaks
+ * included; cap: the ceiling, lowered to a completion's breaks minus one;
+ * cell_brk: the broken edges each cell carries (breaks stay isolated);
+ * path_hash[pos]: keys the candidate shuffle at that depth from the path, so a
+ * resumed search shuffles exactly as the search it continues; seed 0: restart
+ * 0, no shuffle. */
+typedef struct {
+    int16_t  unlock[MAX_SEQ_LEN + 1];
+    int      cap;
+    uint8_t  cell_brk[PUZZLE_SIDE][PUZZLE_SIDE];
+    uint64_t seed;
+    uint64_t path_hash[MAX_SEQ_LEN + 1];
+    uint64_t completions;
+} SchedState;
 
 /* Read-only per-search context, one per (record, budget level, lds allowance,
  * or ratchet search).  rstat and live point at shared per-record state (lock-
@@ -930,6 +981,9 @@ typedef struct {
      * --holes auto hole being searched, 1-based, for the heartbeat; 0 = none. */
     bool         exact_only;
     int          hole;
+    /* --break_mode schedule: this search's state (run_schedule()); NULL in
+     * every other mode, whose searches are then exactly as before. */
+    SchedState  *sched;
 } SearchCtx;
 static inline uint64_t piece_bit(int pid) { return 1ULL << (pid & 63); }
 static inline bool used_test(const uint64_t u[], int pid) { return (u[pid>>6] & piece_bit(pid)) != 0; }
@@ -1629,6 +1683,17 @@ static bool board_cells_equal(const Board *a, const Board *b) {
  *   done
  *       Instead of at=: the whole tree has been searched.  A done row is
  *       copied through unsearched.
+ *   mode=schedule;breaks=K;spread=S;restarts=R;node_cap=N
+ *       Optional (absent: the exact search).  A --break_mode schedule search,
+ *       with its ceiling, its spread in thousandths, its restarts per record
+ *       and its node cap per restart; a resuming run must match all five.
+ *       Unless done, three more keys say where it stands:
+ *   restart=r;cap=c;nodes=n
+ *       The restart that at= belongs to (restarts before it are finished),
+ *       that restart's ceiling (its best completion's breaks minus one, or K)
+ *       and the nodes it has spent, so its node cap ends it where one
+ *       uninterrupted run would.  Its shuffle is keyed on start= and r, so
+ *       the candidate lists, and with them at=, come out the same.
  *
  * The row's board is the best board over all runs, not the board at PATH: where
  * the search stands and what it has found are different things.
@@ -1660,6 +1725,10 @@ typedef struct {
     bool     after;                 /* at=PATH+ */
     int      n_path;
     uint16_t path[MAX_SEQ_LEN];     /* P*4+S, S the CSV rotation */
+    /* mode=schedule (optional; absent = the exact search) */
+    bool     sched;
+    int      s_breaks, s_spread, s_restarts, s_restart, s_cap;
+    unsigned long long s_node_cap, s_nodes;
 } ResumeId;
 
 /* The start= checksum of a board given as CSV pos[]/rot[] arrays. */
@@ -1700,10 +1769,14 @@ static bool resume_parse(const char *s, ResumeId *id, char *why, size_t why_sz) 
     }
     char buf[RESUME_ID_MAX];
     memcpy(buf, s, len + 1);
-    enum { K_ORDER, K_REVERSE, K_ROTATE, K_EARLY, K_OPEN, K_START, K_STATE, K_FRAME, K_N };
+    enum { K_ORDER, K_REVERSE, K_ROTATE, K_EARLY, K_OPEN, K_START, K_STATE, K_FRAME,
+           K_MODE, K_BREAKS, K_SPREAD, K_RESTARTS, K_NODECAP, K_RESTART, K_CAP, K_NODES,
+           K_N };
     static const char *const kname[K_N] = { "order", "reverse", "rotate",
                                             "early_release", "open", "start", "at|done",
-                                            "frame_last" };
+                                            "frame_last", "mode", "breaks", "spread",
+                                            "restarts", "node_cap", "restart", "cap",
+                                            "nodes" };
     bool seen[K_N] = { false };
     char *save = NULL;
     strtok_r(buf, ";", &save);                          /* the version */
@@ -1726,6 +1799,14 @@ static bool resume_parse(const char *s, ResumeId *id, char *why, size_t why_sz) 
             else if (!strcmp(it, "start"))         k = K_START;
             else if (!strcmp(it, "at"))            k = K_STATE;
             else if (!strcmp(it, "frame_last"))    k = K_FRAME;
+            else if (!strcmp(it, "mode"))          k = K_MODE;
+            else if (!strcmp(it, "breaks"))        k = K_BREAKS;
+            else if (!strcmp(it, "spread"))        k = K_SPREAD;
+            else if (!strcmp(it, "restarts"))      k = K_RESTARTS;
+            else if (!strcmp(it, "node_cap"))      k = K_NODECAP;
+            else if (!strcmp(it, "restart"))       k = K_RESTART;
+            else if (!strcmp(it, "cap"))           k = K_CAP;
+            else if (!strcmp(it, "nodes"))         k = K_NODES;
             else {
                 snprintf(why, why_sz, "resume identifier key '%s' is unknown to this build", it);
                 return false;
@@ -1791,6 +1872,31 @@ static bool resume_parse(const char *s, ResumeId *id, char *why, size_t why_sz) 
             id->start = h;
             break;
         }
+        case K_MODE:
+            if (strcmp(val, "schedule") != 0) {
+                snprintf(why, why_sz, "resume identifier: unknown mode '%s'", val);
+                return false;
+            }
+            id->sched = true;
+            break;
+        case K_BREAKS: case K_SPREAD: case K_RESTARTS: case K_RESTART: case K_CAP:
+        case K_NODECAP: case K_NODES: {
+            errno = 0;
+            unsigned long long u = strtoull(val, &end, 10);
+            if (errno || end == val || *end || val[0] == '-' ||
+                (k != K_NODECAP && k != K_NODES && u > 1000000ULL)) {
+                snprintf(why, why_sz, "resume identifier: bad %s value '%s'", kname[k], val);
+                return false;
+            }
+            if      (k == K_BREAKS)   id->s_breaks   = (int)u;
+            else if (k == K_SPREAD)   id->s_spread   = (int)u;
+            else if (k == K_RESTARTS) id->s_restarts = (int)u;
+            else if (k == K_RESTART)  id->s_restart  = (int)u;
+            else if (k == K_CAP)      id->s_cap      = (int)u;
+            else if (k == K_NODECAP)  id->s_node_cap = u;
+            else                      id->s_nodes    = u;
+            break;
+        }
         case K_STATE:
             if (id->done) break;
             {
@@ -1815,11 +1921,25 @@ static bool resume_parse(const char *s, ResumeId *id, char *why, size_t why_sz) 
             break;
         }
     }
-    for (int k = 0; k < K_N; k++)
-        if (!seen[k] && k != K_FRAME) {                 /* frame_last: optional */
+    for (int k = 0; k < K_N; k++) {
+        bool needed = k < K_FRAME ||                    /* frame_last: optional */
+                      (id->sched && k >= K_BREAKS && k <= K_NODECAP) ||
+                      (id->sched && !id->done && k >= K_RESTART);
+        if (!seen[k] && needed) {
             snprintf(why, why_sz, "resume identifier lacks %s", kname[k]);
             return false;
         }
+        if (seen[k] && !id->sched && k > K_MODE) {
+            snprintf(why, why_sz, "resume identifier has %s but no mode=schedule", kname[k]);
+            return false;
+        }
+    }
+    if (id->sched && !id->done &&
+        (id->s_restart >= id->s_restarts || id->s_cap > id->s_breaks)) {
+        snprintf(why, why_sz, "resume identifier: restart=%d of %d, cap=%d of breaks=%d",
+                 id->s_restart, id->s_restarts, id->s_cap, id->s_breaks);
+        return false;
+    }
     int n_open = 0;
     for (int i = 0; i < NUM_PIECES; i++) n_open += id->open[i];
     if (id->n_path > n_open) {
@@ -1851,23 +1971,49 @@ static bool resume_settings_match(const ResumeId *id, char *why, size_t why_sz) 
     else if (id->frame_last != (int)g_frame_last)
         snprintf(why, why_sz, "it was searched %s --frame_last, this run %s",
                  id->frame_last ? "with" : "without", g_frame_last ? "has it" : "does not");
+    else if (id->sched != (g_break_mode == BREAK_SCHEDULE))
+        snprintf(why, why_sz, "it was searched %s --break_mode schedule, this run %s",
+                 id->sched ? "with" : "without",
+                 g_break_mode == BREAK_SCHEDULE ? "has it" : "does not");
+    else if (id->sched && id->s_breaks != g_max_mismatch)
+        snprintf(why, why_sz, "it was searched with --breaks %d, this run has --breaks %d",
+                 id->s_breaks, g_max_mismatch);
+    else if (id->sched && id->s_restarts != g_sched_restarts)
+        snprintf(why, why_sz, "it was searched with --restarts %d, this run has --restarts %d",
+                 id->s_restarts, g_sched_restarts);
+    else if (id->sched && id->s_spread != g_sched_spread_milli)
+        snprintf(why, why_sz, "it was searched with spread %.3f, this run has %.3f "
+                 "(E555_SCHED_SPREAD)", id->s_spread / 1000.0, g_sched_spread_milli / 1000.0);
+    else if (id->sched && id->s_node_cap != g_sched_nodes)
+        snprintf(why, why_sz, "it was searched with %llu nodes per restart, this build "
+                 "has %llu (SC_NODES)", id->s_node_cap, g_sched_nodes);
     else
         return true;
     return false;
 }
 
 /* Write an identifier for this run's settings.  `path` holds CSV keys; NULL
- * (or done) writes "done". */
+ * (or done) writes "done".  Under --break_mode schedule, `rc` (when not done)
+ * gives the restart, ceiling and nodes the path belongs to. */
 static void resume_format(char *out, size_t cap, const uint8_t open[NUM_PIECES],
                           uint32_t start, bool done, const uint16_t *path,
-                          int n_path, bool after) {
+                          int n_path, bool after, const ResumeCursor *rc) {
     size_t off = 0;
     char rel[16];
     release_text(release_code(), rel, sizeof(rel));
     for (char *q = rel; *q; q++) if (*q == ',') *q = '.';    /* no commas in a CSV field */
     appendf(out, cap, &off, "%s;order=%s;reverse=%d;rotate=%d;early_release=%s;"
-            "frame_last=%d;open=", RESUME_VERSION, order_name(g_order_mode),
+            "frame_last=%d;", RESUME_VERSION, order_name(g_order_mode),
             g_reverse ? 1 : 0, g_rotation, rel, g_frame_last ? 1 : 0);
+    if (g_break_mode == BREAK_SCHEDULE) {
+        appendf(out, cap, &off, "mode=schedule;breaks=%d;spread=%d;restarts=%d;"
+                "node_cap=%llu;", g_max_mismatch, g_sched_spread_milli, g_sched_restarts,
+                g_sched_nodes);
+        if (!done && path && rc)
+            appendf(out, cap, &off, "restart=%d;cap=%d;nodes=%llu;",
+                    rc->s_restart, rc->s_cap, rc->s_nodes);
+    }
+    appendf(out, cap, &off, "open=");
     for (int i = 0; i < NUM_PIECES / 4; i++) {
         int d = 0;
         for (int j = 0; j < 4; j++) d |= open[4 * i + j] << j;
@@ -3579,7 +3725,7 @@ static void resume_emit(const char *config_id_str, bool keep_id,
     bool done = !rc || !rc->captured || (rc->out_after && rc->n_out == 0);
     char ident[RESUME_ID_MAX];
     resume_format(ident, sizeof(ident), open, resume_start_sum(spos, srot), done,
-                  done ? NULL : rc->out, done ? 0 : rc->n_out, !done && rc->out_after);
+                  done ? NULL : rc->out, done ? 0 : rc->n_out, !done && rc->out_after, rc);
     uint64_t *cnt = done ? &g_cnt_end_done
                          : (rc->out_after ? &g_cnt_end_after : &g_cnt_end_stopped);
     #pragma omp atomic
@@ -3716,6 +3862,8 @@ static void heartbeat_maybe(const SearchCtx *cx, double now) {
     if (g_break_mode == BREAK_LDS && cx->k_budget > cx->input_breaks)
         snprintf(dstr, sizeof(dstr), " D=%d", cx->lds_D);
     if (cx->hole > 0)        snprintf(dstr, sizeof(dstr), " hole %d", cx->hole);
+    else if (cx->sched)      snprintf(dstr, sizeof(dstr), " schedule restart=%d cap=%d",
+                                      cx->step, cx->sched->cap);
     else if (cx->rec_live)   snprintf(dstr, sizeof(dstr), " ratchet step=%d", cx->step);
     #pragma omp critical(stdout_print)
     {
@@ -4216,7 +4364,8 @@ static int mrv_cell_count(const Board *b, const FcState *fc, int r, int c, int b
     if (budget <= 0) return ex;
     if (g_break_mode == BREAK_ANY)
         return ex + count_break_candidates_scan(b, fc, r, c, budget);
-    if (ex > 0 || g_break_mode == BREAK_LDS || g_break_mode == BREAK_RATCHET) return ex;
+    if (ex > 0 || g_break_mode == BREAK_LDS || g_break_mode == BREAK_RATCHET ||
+        g_break_mode == BREAK_SCHEDULE) return ex;
     return count_break_candidates_scan(b, fc, r, c, budget);
 }
 
@@ -4452,7 +4601,8 @@ static int pick_next_cell(const Board *b, const FcState *fc,
         /* lds or ratchet with breaks left: a cell with no exact fit first, in
          * any layer (see mrv_cell_count), innermost then row-major; under
          * --frame_last the frame still waits for the inner cells. */
-        if ((g_break_mode == BREAK_LDS || g_break_mode == BREAK_RATCHET) &&
+        if ((g_break_mode == BREAK_LDS || g_break_mode == BREAK_RATCHET ||
+             g_break_mode == BREAK_SCHEDULE) &&
             remaining_budget > 0 && fc->zero_domains > 0) {
             bool inner_open = false;
             if (g_frame_last)
@@ -4945,6 +5095,38 @@ static void side_dfs(Board *b, FcState *fc, Cell *seq, int n_seq, int pos,
     }
 }
 
+/* --break_mode schedule, restart r > 0: shuffle each break class of a
+ * candidate list (the classes stay in ascending order, so exact fits still come
+ * first).  The stream is keyed on the restart's seed and the path to this node
+ * alone, so a resumed search sees the same lists as the search it continues. */
+static void sched_shuffle(Candidate *cand, int n, const SchedState *ss, int pos) {
+    RNG rng = rng_for(ss->seed, ss->path_hash[pos], (uint64_t)pos);
+    for (int a = 0; a < n; ) {
+        int z = a + 1;
+        while (z < n && cand[z].breaks == cand[a].breaks) z++;
+        for (int i = z - 1; i > a; i--) {
+            int j = a + (int)rng_uniform(&rng, (uint32_t)(i - a + 1));
+            Candidate t = cand[i]; cand[i] = cand[j]; cand[j] = t;
+        }
+        a = z;
+    }
+}
+
+/* The placed neighbour of (r,c) whose shared edge piece `pid` at `spin` would
+ * break (the first one; -1,-1 if none). */
+static void sched_broken_neighbour(const Board *b, int r, int c, int pid, int spin,
+                                   int *br, int *bc) {
+    const Oriented *o = &g_oriented[pid][spin & 3];
+    *br = *bc = -1;
+    for (int dir = 0; dir < 4; dir++) {
+        int nr = r + g_dr[dir], nc = c + g_dc[dir];
+        if (nr < 0 || nr >= PUZZLE_SIDE || nc < 0 || nc >= PUZZLE_SIDE) continue;
+        const Oriented *nb = &b->cell[nr][nc];
+        if (nb->piece_id == EMPTY_PIECE) continue;
+        if (own_edge_toward(o, dir) != nb_edge_toward(nb, dir)) { *br = nr; *bc = nc; return; }
+    }
+}
+
 /*
  * Generic tail DFS for every order except 2sides/4sides.  In --jump mode, a
  * selected cell with no legal candidate is deferred and search continues in
@@ -4968,7 +5150,11 @@ static void tail_dfs(Board *b, FcState *fc, Cell *rem, int n_rem, int pos,
         search_node_tick(cx);
         if (search_stop_requested(cx->live)) { resume_capture(rc, b, rem, pos, false); return; }
     }
-    if (cx->node_count && ++*cx->node_count > cx->node_cap) {   /* ratchet: no resume */
+    /* The ratchet's and the schedule's node caps.  A resumed schedule search
+     * re-enters the path it stopped on without counting it again (those nodes
+     * were counted the first time), so the cap ends it where one run would. */
+    if (cx->node_count && !(rc && rc->following && pos < rc->n_in) &&
+        ++*cx->node_count > cx->node_cap) {
         search_request_stop(cx->live, STOP_TIMEOUT);
         return;
     }
@@ -4993,6 +5179,19 @@ static void tail_dfs(Board *b, FcState *fc, Cell *rem, int n_rem, int pos,
         if (release_on() ||
             (g_stop_active ? band_is_complete(b)
                            : board_count_placed(b) == NUM_PIECES)) {
+            if (cx->sched) {
+                /* schedule: no --max_emitted stop; the search goes on below
+                 * a ceiling of this board's breaks minus one. */
+                int br = 0, pcs = 0;
+                board_break_stats(b, &br, &pcs);
+                st->completed_leaves++;
+                (*local_solutions)++;
+                write_solution(b, cx->config_id, cx->row);
+                mres_add(mres, b, br, pcs);
+                cx->sched->completions++;
+                if (br - 1 < cx->sched->cap) cx->sched->cap = br - 1;
+                return;
+            }
             if (!claim_complete_solution(cx->live)) return;
             st->completed_leaves++;
             (*local_solutions)++;
@@ -5009,10 +5208,19 @@ static void tail_dfs(Board *b, FcState *fc, Cell *rem, int n_rem, int pos,
         return;
     }
 
-    int remaining_budget = cx->k_budget - breaks_so_far;
+    /* cap: the ceiling the completion cuts use; step_budget: the breaks a
+     * candidate here may add.  They differ only under --break_mode schedule,
+     * whose breaks unlock as the tail fills and whose ceiling falls. */
+    int cap = cx->sched ? cx->sched->cap : cx->k_budget;
+    int remaining_budget = cap - breaks_so_far;
     if (remaining_budget < 0) return;
+    int step_budget = remaining_budget;
+    if (cx->sched) {
+        int u = (int)cx->sched->unlock[added_so_far] - breaks_so_far;
+        if (u < step_budget) step_budget = u < 0 ? 0 : u;
+    }
 
-    int sel = pick_next_cell(b, fc, rem, n_rem, pos, cx->mode, remaining_budget,
+    int sel = pick_next_cell(b, fc, rem, n_rem, pos, cx->mode, step_budget,
                              cx->layer);
     if (sel < 0) {
         stats_note_dead(st, depth, -1, -1);
@@ -5026,13 +5234,15 @@ static void tail_dfs(Board *b, FcState *fc, Cell *rem, int n_rem, int pos,
     int exact_count = 0;
     bool want_breaks_if_exact =
         (g_break_mode == BREAK_ANY) ||
-        (g_break_mode == BREAK_LDS && disc_used < cx->lds_D);
+        ((g_break_mode == BREAK_LDS || g_break_mode == BREAK_SCHEDULE) &&
+         disc_used < cx->lds_D);
     /* ratchet: between breaks the search is exact; the cell choice above and
      * the cuts below still see the whole remaining budget (run_ratchet()). */
     int n_cand = collect_candidates(b, fc, row, col,
-                                    cx->exact_only ? 0 : remaining_budget,
+                                    cx->exact_only ? 0 : step_budget,
                                     want_breaks_if_exact,
                                     cand, MAX_CANDIDATES, &exact_count, st, depth);
+    if (cx->sched && cx->sched->seed) sched_shuffle(cand, n_cand, cx->sched, pos);
 
     int required_break = -1;
     if (g_break_mode == BREAK_STUCK) {
@@ -5079,20 +5289,44 @@ static void tail_dfs(Board *b, FcState *fc, Cell *rem, int n_rem, int pos,
     uint64_t children = 0;
     for (int i = i_start; i < n_cand && !search_stop_requested(cx->live); i++) {
         if (follow_here && i > i_start) { rc->following = false; follow_here = false; }
-        if ((int)cand[i].breaks > remaining_budget) continue;
+        if (cx->sched) {
+            /* A completion below may have lowered the ceiling since this node
+             * was entered; the classes are in ascending order. */
+            cap = cx->sched->cap;
+            if (breaks_so_far + (int)cand[i].breaks > cap) break;
+        }
+        if ((int)cand[i].breaks > step_budget) continue;
         int new_disc = disc_used;
         if (g_break_mode == BREAK_STUCK) {
             if ((int)cand[i].breaks != required_break) continue;
-        } else if (g_break_mode == BREAK_LDS &&
+        } else if ((g_break_mode == BREAK_LDS || g_break_mode == BREAK_SCHEDULE) &&
                    cand[i].breaks > 0 && exact_count > 0) {
             if (disc_used >= cx->lds_D) break;
             new_disc = disc_used + 1;
+        }
+        /* schedule: breaks stay isolated -- one broken edge per candidate, and
+         * not against a cell that already carries one (Blackwood's rule). */
+        int brk_r = -1, brk_c = -1;
+        if (cx->sched && cand[i].breaks > 0 && g_sched_isolated) {
+            if (cand[i].breaks > 1) continue;
+            sched_broken_neighbour(b, row, col, (int)cand[i].pid, (int)cand[i].spin,
+                                   &brk_r, &brk_c);
+            if (brk_r < 0 || cx->sched->cell_brk[brk_r][brk_c] > 0) continue;
         }
 
         int adj = placed_neighbor_count(b, row, col);
         int new_breaks = breaks_so_far + (int)cand[i].breaks;
         int new_connected = connected_so_far + adj - (int)cand[i].breaks;
         dfs_place(b, fc, row, col, (int)cand[i].pid, (int)cand[i].spin);
+        if (brk_r >= 0) {
+            cx->sched->cell_brk[row][col]++;
+            cx->sched->cell_brk[brk_r][brk_c]++;
+        }
+        if (cx->sched)
+            cx->sched->path_hash[pos + 1] =
+                splitmix64(cx->sched->path_hash[pos] ^
+                           ((uint64_t)(cand[i].pid * 4u + cand[i].spin + 1u) *
+                            0x9E3779B97F4A7C15ULL));
         st->fit_ok[depth]++;
         if (depth + 1 > st->max_placed_attempted) st->max_placed_attempted = depth + 1;
 
@@ -5103,7 +5337,7 @@ static void tail_dfs(Board *b, FcState *fc, Cell *rem, int n_rem, int pos,
         /* In classic mode a saved partial must itself survive every sound
          * completion prune, so no written board is one already proved dead. */
         if (!soft_completion) {
-            if (fc->zero_domains > cx->k_budget - new_breaks) {
+            if (fc->zero_domains > cap - new_breaks) {
                 st->fc_rejects[depth]++;
                 viable = false;
             }
@@ -5111,14 +5345,14 @@ static void tail_dfs(Board *b, FcState *fc, Cell *rem, int n_rem, int pos,
              * break; the record root (and k_start) covers the rest. */
             if (viable && g_edge_supply &&
                 (cand[i].breaks > 0 || near_frame_cell(row, col)) &&
-                edge_supply_deficit(b) > cx->k_budget - new_breaks) {
+                edge_supply_deficit(b) > cap - new_breaks) {
                 st->edge_rejects[depth]++;
                 viable = false;
             }
             if (viable && g_colour_count) {
                 FeasIssue issue;
                 if (!remaining_feasibility_ex(b, fc, &issue,
-                                              cx->k_budget - new_breaks)) {
+                                              cap - new_breaks)) {
                     st->parity_rejects[depth]++;
                     viable = false;
                 }
@@ -5127,7 +5361,7 @@ static void tail_dfs(Board *b, FcState *fc, Cell *rem, int n_rem, int pos,
             if (viable && hall_should_run(fc, rem + pos + 1, depth + 1, n_left)) {
                 st->hall_calls[depth]++;
                 if (hall_prune(fc, rem + pos + 1, n_left,
-                               cx->k_budget - new_breaks, NULL)) {
+                               cap - new_breaks, NULL)) {
                     st->hall_rejects[depth]++;
                     viable = false;
                 }
@@ -5146,6 +5380,10 @@ static void tail_dfs(Board *b, FcState *fc, Cell *rem, int n_rem, int pos,
                      cx, local_solutions, st, mres);
         }
         dfs_unplace(b, fc, row, col);
+        if (brk_r >= 0) {
+            cx->sched->cell_brk[row][col]--;
+            cx->sched->cell_brk[brk_r][brk_c]--;
+        }
     }
 
     if (children == 0 && !search_stop_requested(cx->live)) {
@@ -6082,6 +6320,237 @@ static void run_ratchet(const Board *start, const SearchCtx *proto, RecStat *rst
     free(adm);
     free(cand);
     free(res);
+}
+
+/* -- Schedule (--break_mode schedule) ------------------------------------------ *
+ *
+ * The record engines' endgame (Blackwood's break indexes, Verhaard's slip
+ * array): a depth-first search whose broken edges unlock one by one as the
+ * tail fills.  Per record, with m open cells and K = --breaks minus the
+ * input's breaks:
+ *   - break j = 1..K unlocks once floor(spread * m * (j-1) / K) tail cells are
+ *     placed (SC_SPREAD; E555_SCHED_SPREAD to try another);
+ *   - a candidate adds at most one broken edge, never against a cell that
+ *     already carries one: breaks stay isolated;
+ *   - every completion lowers the ceiling to its breaks minus one and the
+ *     search goes on (branch and bound), so the best board found is written;
+ *   - restarts: SC_RESTARTS searches (--restarts), each capped at SC_NODES
+ *     nodes; restart r > 0 shuffles every break class, seeded by the start
+ *     board and r.  Each restart has its own ceiling, so they run in any
+ *     order on any number of threads; the record keeps the best board, the
+ *     earliest restart's on ties.
+ * The completion cuts use the ceiling, not the breaks unlocked so far (a
+ * forced break may still come later), so they stay sound.  Node caps make the
+ * output independent of the thread count; --time_limit (unlimited by default
+ * here) only ends the run.  Under --resume a record's restarts run on one
+ * thread, and a stop records its restart, ceiling, nodes and path.
+ */
+
+typedef struct {
+    RatchetBest best;               /* the restart's best board */
+    int   cap;                      /* its ceiling at the end */
+    unsigned long long nodes;       /* nodes spent, an earlier session's included */
+    uint64_t completions;
+    bool  capped;                   /* ended by its node cap */
+    bool  stopped;                  /* ended by --time_limit or a signal */
+} SchedRun;
+
+typedef struct {
+    int   restarts;                 /* restarts run in this session */
+    int   best_restart, best_breaks;/* the fewest-break completion; -1 = none */
+    uint64_t completions;
+    unsigned long long nodes;       /* nodes this session */
+    int   tail, k;                  /* m and K */
+    char  unlock[160];              /* the unlock points, for the log */
+} SchedReport;
+
+/* The schedule's unlock table for a tail of n_open cells starting with
+ * input_breaks breaks: unlock[t] = input_breaks + #{ j : off_j <= t }. */
+static void schedule_unlock(int16_t *unlock, int n_open, int input_breaks,
+                            char *txt, size_t txt_sz) {
+    const int K = g_max_mismatch - input_breaks;
+    size_t off = 0;
+    if (txt_sz) txt[0] = '\0';
+    for (int t = 0; t <= n_open; t++) unlock[t] = (int16_t)input_breaks;
+    for (int j = 1; j <= K; j++) {
+        long long at = ((long long)g_sched_spread_milli * n_open * (j - 1)) /
+                       (1000LL * K);
+        for (int t = (int)at; t <= n_open; t++) unlock[t]++;
+        if (txt_sz && off + 8 < txt_sz) appendf(txt, txt_sz, &off, j > 1 ? ",%lld" : "%lld", at);
+    }
+}
+
+/* One restart from `start`: serial, capped at g_sched_nodes nodes.  cap0 and
+ * nodes0 resume a restart an earlier session stopped (else K and 0). */
+static void schedule_search(const Board *start, const SearchCtx *proto, int r,
+                            uint64_t start_hash, int cap0, unsigned long long nodes0,
+                            ResumeCursor *rc, SchedRun *out,
+                            uint64_t *solutions, DfsStats *st, MismatchResult *mres) {
+    Board b = *start;
+    int conn = 0, brk = 0, bp = 0;
+    board_edge_counts(&b, &conn, &brk);
+    if (brk > 0) board_break_stats(&b, NULL, &bp);
+    const int placed = board_count_placed(&b);
+
+    out->best.board = b;
+    RecStat prs;
+    atomic_init(&prs.best_total, placed);
+    prs.best_connected    = conn;
+    prs.best_broken       = brk;
+    prs.best_break_pieces = bp;
+    prs.deepest_row = prs.deepest_col = -1;
+    prs.best_board  = &out->best.board;
+    prs.ckpt_next   = HUGE_VAL;       /* the record checkpoints, not each restart */
+    prs.ckpt_dirty  = false;
+
+    SchedState *ss = xmalloc(sizeof(*ss));
+    memset(ss, 0, sizeof(*ss));
+    schedule_unlock(ss->unlock, NUM_PIECES - placed, brk, NULL, 0);
+    ss->cap  = cap0;
+    ss->seed = r == 0 ? 0 : (splitmix64(start_hash ^ ((uint64_t)r * 0xD1B54A32D192ED03ULL)) | 1);
+    for (int rr = 0; rr < PUZZLE_SIDE; rr++)
+        for (int cc = 0; cc < PUZZLE_SIDE; cc++) {
+            const Oriented *o = &b.cell[rr][cc];
+            if (o->piece_id == EMPTY_PIECE) continue;
+            if (cc + 1 < PUZZLE_SIDE && b.cell[rr][cc + 1].piece_id != EMPTY_PIECE &&
+                o->right != b.cell[rr][cc + 1].left) {
+                ss->cell_brk[rr][cc]++; ss->cell_brk[rr][cc + 1]++;
+            }
+            if (rr + 1 < PUZZLE_SIDE && b.cell[rr + 1][cc].piece_id != EMPTY_PIECE &&
+                o->top != b.cell[rr + 1][cc].bottom) {
+                ss->cell_brk[rr][cc]++; ss->cell_brk[rr + 1][cc]++;
+            }
+        }
+
+    SearchLive live;
+    search_live_init(&live);
+    unsigned long long nodes = nodes0;
+    SearchCtx cx = *proto;
+    cx.initial_n_placed  = placed;
+    cx.initial_connected = conn;
+    cx.input_breaks      = brk;
+    cx.rstat             = &prs;
+    cx.live              = &live;
+    cx.node_count        = &nodes;
+    cx.node_cap          = g_sched_nodes;
+    cx.sched             = ss;
+    cx.resume            = rc;
+    cx.step              = r;
+    cx.lds_D             = g_lds_max >= 0 ? g_lds_max : INT_MAX;
+
+    Cell rem[MAX_SEQ_LEN]; int n_rem = 0;
+    build_search_sequence_ordered(&b, rem, &n_rem, cx.mode);
+    FcState fc;
+    fc_init(&fc, &b);
+    tail_dfs(&b, &fc, rem, n_rem, 0, 0, brk, conn, 0, 0, &cx, solutions, st, mres);
+
+    out->best.total        = atomic_load_explicit(&prs.best_total, memory_order_relaxed);
+    out->best.connected    = prs.best_connected;
+    out->best.broken       = prs.best_broken;
+    out->best.break_pieces = prs.best_break_pieces;
+    out->best.row          = prs.deepest_row;
+    out->best.col          = prs.deepest_col;
+    out->cap         = ss->cap;
+    out->nodes       = nodes;
+    out->completions = ss->completions;
+    out->capped      = nodes > g_sched_nodes;
+    out->stopped     = !out->capped && search_stop_requested(&live);
+    free(ss);
+}
+
+/* A finished (or stopped) restart joins the record, in restart order. */
+static void schedule_merge(RecStat *rstat, const SchedRun *run, int r,
+                           unsigned long long nodes0, const char *config_id,
+                           SchedReport *rep) {
+    ratchet_offer(rstat, &run->best, config_id);
+    rep->restarts++;
+    rep->nodes       += run->nodes - nodes0;
+    rep->completions += run->completions;
+    if (run->best.total == NUM_PIECES &&
+        (rep->best_breaks < 0 || run->best.broken < rep->best_breaks)) {
+        rep->best_breaks  = run->best.broken;
+        rep->best_restart = r;
+    }
+}
+
+static void run_schedule(const Board *start, const SearchCtx *proto, RecStat *rstat,
+                         SearchLive *live, ResumeCursor *rcur, const ResumeId *rid,
+                         uint64_t *local_solutions, DfsStats *stats,
+                         MismatchResult *mres, SchedReport *rep, int nt) {
+    SearchCtx cx = *proto;
+    cx.rec_live  = live;
+    cx.rec_rstat = rstat;
+    const int R = g_sched_restarts, K = g_max_mismatch;
+    const uint64_t start_hash = board_state_hash(start);
+    int in_brk = 0, in_conn = 0;
+    board_edge_counts(start, &in_conn, &in_brk);
+    int16_t unlock[MAX_SEQ_LEN + 1];
+    rep->tail = NUM_PIECES - board_count_placed(start);
+    rep->k    = K - in_brk;
+    schedule_unlock(unlock, rep->tail, in_brk, rep->unlock, sizeof(rep->unlock));
+    rep->best_restart = rep->best_breaks = -1;
+    const int r0 = (rid && rid->sched) ? rid->s_restart : 0;
+
+    if (nt <= 1 || rcur) {
+        int r = r0;
+        for (; r < R; r++) {
+            if (ratchet_out_of_time(cx.deadline)) break;
+            if (rcur && r != r0) resume_cursor_init(rcur, NULL);
+            const bool cont = rid && rid->sched && r == r0;
+            const int cap0 = cont ? rid->s_cap : K;
+            const unsigned long long n0 = cont ? rid->s_nodes : 0;
+            SchedRun run;
+            schedule_search(start, &cx, r, start_hash, cap0, n0, rcur, &run,
+                            local_solutions, stats, mres);
+            schedule_merge(rstat, &run, r, n0, cx.config_id, rep);
+            if (rcur && rcur->mismatch) return;
+            if (run.stopped) {
+                search_request_stop(live, STOP_TIMEOUT);
+                if (rcur) { rcur->s_restart = r; rcur->s_cap = run.cap; rcur->s_nodes = run.nodes; }
+                return;
+            }
+        }
+        if (r < R) {                    /* stopped between two restarts */
+            search_request_stop(live, STOP_TIMEOUT);
+            if (rcur) {
+                resume_cursor_init(rcur, NULL);
+                rcur->captured  = true; /* at= the root of restart r */
+                rcur->s_restart = r;
+                rcur->s_cap     = K;
+                rcur->s_nodes   = 0;
+            }
+        }
+        return;
+    }
+
+    SchedRun *runs = xmalloc((size_t)R * sizeof(SchedRun));
+    for (int r = 0; r < R; r++) runs[r].best.total = -1;
+    uint64_t sols = 0;
+    #pragma omp parallel num_threads(nt) reduction(+:sols)
+    {
+        DfsStats tst;
+        stats_init(&tst);
+        MismatchResult tm = {0};
+        mres_init(&tm);
+        #pragma omp for schedule(dynamic,1)
+        for (int r = 0; r < R; r++) {
+            if (ratchet_out_of_time(cx.deadline)) continue;
+            schedule_search(start, &cx, r, start_hash, K, 0, NULL, &runs[r], &sols,
+                            &tst, &tm);
+        }
+        #pragma omp critical(schedule_merge)
+        { stats_merge(stats, &tst); mres_merge(mres, &tm); }
+        mres_free(&tm);
+    }
+    *local_solutions += sols;
+    bool stopped = false;
+    for (int r = 0; r < R; r++) {
+        if (runs[r].best.total < 0) { stopped = true; continue; }
+        schedule_merge(rstat, &runs[r], r, 0, cx.config_id, rep);
+        stopped |= runs[r].stopped;
+    }
+    if (stopped) search_request_stop(live, STOP_TIMEOUT);
+    free(runs);
 }
 
 /* -- Auto holes (--holes auto) ------------------------------------------------ *
@@ -7247,6 +7716,8 @@ static void process_line(const char *config_id_str, long long field2, long long 
     const bool greedy_mode = (g_break_mode == BREAK_STUCK && g_max_mismatch > 0);
     /* ratchet + a nonzero budget: run_ratchet() instead of the ladder. */
     const bool ratchet_mode = (g_break_mode == BREAK_RATCHET && g_max_mismatch > 0);
+    /* schedule (main() requires a nonzero budget): run_schedule(). */
+    const bool sched_mode = (g_break_mode == BREAK_SCHEDULE);
 
     /* Root FC state supplies both exact domains and the incrementally maintained
      * colour/type demand used by every later node. */
@@ -7309,7 +7780,8 @@ static void process_line(const char *config_id_str, long long field2, long long 
      * window per mismatch level.  Unset means unlimited for exact search and the
      * conservative default only for mismatch search. */
     double eff_limit = g_time_limit_sec;
-    if (eff_limit < 0.0) eff_limit = (g_max_mismatch > 0) ? TIME_LIMIT_DEFAULT : 0.0;
+    if (eff_limit < 0.0)               /* schedule: its node caps bound it */
+        eff_limit = (g_max_mismatch > 0 && !sched_mode) ? TIME_LIMIT_DEFAULT : 0.0;
     double record_deadline = (eff_limit > 0.0) ? (t0 + eff_limit) : 0.0;
 
     /* Per-record running best, seeded with the input board's own edge stats and
@@ -7471,7 +7943,57 @@ static void process_line(const char *config_id_str, long long field2, long long 
         { fputs(rec_buf, stdout); fflush(stdout); rec_off = 0; rec_buf[0] = '\0'; }
     }
 
-    for (int k = (greedy_mode || ratchet_mode) ? total_budget + 1 : k_start;
+    SchedReport srep;
+    memset(&srep, 0, sizeof(srep));
+    if (sched_mode) {
+        SearchCtx cx;
+        memset(&cx, 0, sizeof(cx));
+        cx.config_id        = config_id_str;
+        cx.row              = row;
+        cx.tag              = tag;
+        cx.initial_board    = &initial_board;
+        cx.mode             = g_order_mode;
+        cx.k_budget         = total_budget;
+        cx.record_start     = t0;
+        cx.deadline         = record_deadline;
+        cx.collect          = collect;
+        cx.layer            = (const int8_t (*)[PUZZLE_SIDE])layer;
+        run_schedule(&base, &cx, &rstat, &live, g_resume ? &rcur : NULL,
+                     resumed ? &rid : NULL, &local_solutions, &total_stats, &mres, &srep,
+                     g_search_parallel ? (g_nthreads > 0 ? g_nthreads : omp_get_max_threads()) : 1);
+
+        appendf(rec_buf, sizeof(rec_buf), &rec_off,
+                "[%s] schedule: tail %d cells, %d break(s) unlocked after %s cells; "
+                "%d restart(s), %.1fM nodes, %" PRIu64 " completion(s)",
+                tag, srep.tail, srep.k, srep.unlock, srep.restarts,
+                (double)srep.nodes / 1e6, srep.completions);
+        if (srep.best_breaks >= 0)
+            appendf(rec_buf, sizeof(rec_buf), &rec_off, ", best %d broken (restart %d)",
+                    srep.best_breaks, srep.best_restart);
+        appendf(rec_buf, sizeof(rec_buf), &rec_off, "\n");
+        if (g_verbose && n_seq > 0) {
+            /* Where the nodes went, by tail depth: Verhaard's dashboard. */
+            const int nb = n_seq < 8 ? n_seq : 8;
+            uint64_t tot = 0, bucket[8] = {0};
+            int peak = 0;
+            for (int d = 0; d <= n_seq; d++) {
+                tot += total_stats.visits[d];
+                bucket[(d * nb) / (n_seq + 1)] += total_stats.visits[d];
+                if (total_stats.visits[d] > total_stats.visits[peak]) peak = d;
+            }
+            appendf(rec_buf, sizeof(rec_buf), &rec_off,
+                    "  schedule nodes by tail depth (peak at %d of %d):", peak, n_seq);
+            for (int q = 0; q < nb; q++)
+                appendf(rec_buf, sizeof(rec_buf), &rec_off, " %d-%d %.0f%%",
+                        (q * (n_seq + 1)) / nb, ((q + 1) * (n_seq + 1)) / nb - 1,
+                        tot ? 100.0 * (double)bucket[q] / (double)tot : 0.0);
+            appendf(rec_buf, sizeof(rec_buf), &rec_off, "\n");
+        }
+        #pragma omp critical(stdout_print)
+        { fputs(rec_buf, stdout); fflush(stdout); rec_off = 0; rec_buf[0] = '\0'; }
+    }
+
+    for (int k = (greedy_mode || ratchet_mode || sched_mode) ? total_budget + 1 : k_start;
          k <= total_budget; k++) {
         stats_init(&stats);
         search_stop_init(&live);
@@ -7590,10 +8112,15 @@ static void process_line(const char *config_id_str, long long field2, long long 
             int c_conn = 0, c_brk = 0, c_pcs = 0;
             board_edge_counts(&carried, &c_conn, &c_brk);
             if (c_brk > 0) board_break_stats(&carried, NULL, &c_pcs);
-            if (partial_better(board_count_placed(&carried), c_conn, c_brk, c_pcs,
-                               atomic_load_explicit(&rstat.best_total, memory_order_relaxed),
-                               rstat.best_connected, rstat.best_broken,
-                               rstat.best_break_pieces))
+            const int n_tot = atomic_load_explicit(&rstat.best_total, memory_order_relaxed);
+            /* schedule: the earlier board wins ties, as within one run. */
+            if (sched_mode
+                  ? !partial_better(n_tot, rstat.best_connected, rstat.best_broken,
+                                    rstat.best_break_pieces,
+                                    board_count_placed(&carried), c_conn, c_brk, c_pcs)
+                  : partial_better(board_count_placed(&carried), c_conn, c_brk, c_pcs,
+                                   n_tot, rstat.best_connected, rstat.best_broken,
+                                   rstat.best_break_pieces))
                 written = &carried;
         }
         resume_emit(config_id_str, resumed, written, &initial_board, &rcur);
@@ -7652,7 +8179,7 @@ static void process_line(const char *config_id_str, long long field2, long long 
     if (any_solution && release_on())
         appendf(extra, sizeof(extra), &xoff, "  left_open=%d",
                 n_seq - search_gate(n_seq, release_k));
-    if (!any_solution && !stopped && fd >= 0 && !ratchet_mode)
+    if (!any_solution && !stopped && fd >= 0 && !ratchet_mode && !sched_mode)
         appendf(extra, sizeof(extra), &xoff, "  stuck=(r=%d,c=%d)",
                 stats.first_dead_row, stats.first_dead_col);
     appendf(rec_buf, sizeof(rec_buf), &rec_off,
@@ -7984,7 +8511,7 @@ static void usage(const char *prog) {
         "  --breaks K             Absolute completed-board broken-edge ceiling (0..480).\n"
         "                         0 = exact search.  In stuck mode every dive completes\n"
         "                         regardless, so K only filters what counts as a result.\n"
-        "  --break_mode MODE      stuck (default), any, lds, or ratchet.\n"
+        "  --break_mode MODE      stuck (default), any, lds, ratchet or schedule.\n"
         "                         stuck: greedy dives, no backtracking, always completes.\n"
         "                           Fast triage for ranking partials; proves nothing.\n"
         "                         any/lds: exhaustive, iterative deepening.  An exhausted\n"
@@ -7996,6 +8523,13 @@ static void usage(const char *prog) {
         "                           break goes where it is stuck.  Breaks are\n"
         "                           never revisited; proves nothing.  The default (and\n"
         "                           only mode) for 2sides/4sides with --breaks > 0.\n"
+        "                         schedule: the record solvers' endgame, set from each\n"
+        "                           board: a depth-first search whose K breaks unlock\n"
+        "                           one by one over the first 70%% of the open cells,\n"
+        "                           never two on one cell; each completion lowers the\n"
+        "                           ceiling to its breaks minus one.  16 restarts per\n"
+        "                           record, bounded by nodes (no default time limit),\n"
+        "                           order rowmajor unless given; works with --resume.\n"
         "  --ratchet_nodes N      Cap each exact search of the ratchet at N nodes\n"
         "                         (default 0: each runs until exhausted).  Under\n"
         "                         2sides/4sides, or on a wide open region, the first\n"
@@ -8011,6 +8545,7 @@ static void usage(const char *prog) {
         "                         commits the same.\n"
         "  --restarts N           Independent randomized dives per record (default\n"
         "                         50000).  Dives are sub-millisecond; millions are fine.\n"
+        "                         schedule: searches per record (default 16).\n"
         "  --no_lcv               Turn off value ordering in the dives (also the ratchet's\n"
         "                         rollouts).  On by default: about twice the cost per\n"
         "                         dive, and still better at equal time.\n"
@@ -8018,7 +8553,8 @@ static void usage(const char *prog) {
         "                         placements per root-to-leaf path.  Forced repairs\n"
         "                         at cells with no exact fit do not consume this count.\n"
         "  --time_limit SEC       Total wall-clock budget per input record; 0=unlimited.\n"
-        "                         Unset: unlimited for exact search, 30 s for mismatch.\n\n"
+        "                         Unset: unlimited for exact search and schedule, 30 s\n"
+        "                         for the other mismatch modes.\n\n"
         "  --max_emitted N        Stop after N completions per record (default 1; 0=all).\n"
         "                         Ignored in stuck mode (--restarts governs).\n"
         "                         Use --max_emitted 0 to enumerate every completion.\n"
@@ -8203,6 +8739,7 @@ int main(int argc, char **argv) {
             if (errno || end == argv[i] || *end || v < 1)
                 fatal("--restarts expects a positive integer, got '%s'", argv[i]);
             g_stuck_restarts = v;
+            g_restarts_given = true;
         } else if (strcmp(argv[i], "--no_lcv") == 0) {
             g_lcv = false;
         } else if (strcmp(argv[i], "--start_row") == 0 && i+1 < argc) {
@@ -8333,13 +8870,15 @@ int main(int argc, char **argv) {
             if (o < 0)
                 fatal("--order expects mrv|rowmajor|colmajor|snake|spiral|centerout|spiralout|frontier|2sides|4sides, got '%s'", m);
             g_order_mode = (OrderMode)o;
+            g_order_given = true;
         } else if (strcmp(argv[i], "--break_mode") == 0 && i+1 < argc) {
             const char *m = argv[++i];
             if      (!strcmp(m, "stuck")) g_break_mode = BREAK_STUCK;
             else if (!strcmp(m, "any"))   g_break_mode = BREAK_ANY;
             else if (!strcmp(m, "lds"))   g_break_mode = BREAK_LDS;
             else if (!strcmp(m, "ratchet")) g_break_mode = BREAK_RATCHET;
-            else fatal("--break_mode expects stuck|any|lds|ratchet, got '%s'", m);
+            else if (!strcmp(m, "schedule")) g_break_mode = BREAK_SCHEDULE;
+            else fatal("--break_mode expects stuck|any|lds|ratchet|schedule, got '%s'", m);
             g_break_mode_given = true;
         } else if (strcmp(argv[i], "--ratchet_nodes") == 0 && i+1 < argc) {
             char *end = NULL; errno = 0;
@@ -8389,6 +8928,42 @@ int main(int argc, char **argv) {
         } else {
             fprintf(stderr, "Unknown option: %s\n\n", argv[i]);
             usage(argv[0]); return EXIT_FAILURE;
+        }
+    }
+
+    /* --break_mode schedule: everything but --breaks K is automatic. */
+    if (g_break_mode == BREAK_SCHEDULE) {
+        if (g_holes_auto)
+            fatal("--holes auto picks its own engine per hole: --break_mode schedule "
+                  "does not apply there");
+        if (g_max_mismatch <= 0)
+            fatal("--break_mode schedule needs --breaks K > 0: the ceiling its schedule "
+                  "unlocks one break at a time");
+        if (g_jump)
+            fatal("--break_mode schedule fills every cell: --jump does not apply");
+        if (order_is_side_growth(g_order_mode))
+            fatal("--break_mode schedule does not apply to --order %s",
+                  order_name(g_order_mode));
+        if (g_solution_limit != 1)
+            fatal("--break_mode schedule writes the best board of each row and searches "
+                  "on after every completion: --max_emitted must be 1, got %" PRIu64,
+                  g_solution_limit);
+        if (!g_order_given) g_order_mode = ORD_ROWMAJOR;
+        if (g_restarts_given) {
+            if (g_stuck_restarts > 1000000)
+                fatal("--break_mode schedule: --restarts is at most 1000000, got %lld",
+                      (long long)g_stuck_restarts);
+            g_sched_restarts = (int)g_stuck_restarts;
+        }
+        const char *adj = getenv("E555_SCHED_ADJACENT");
+        if (adj && *adj && strcmp(adj, "0") != 0) g_sched_isolated = false;
+        const char *sp = getenv("E555_SCHED_SPREAD");
+        if (sp && *sp) {
+            char *end = NULL; errno = 0;
+            double v = strtod(sp, &end);
+            if (errno || end == sp || *end || !(v > 0.0) || v > 1.0)
+                fatal("E555_SCHED_SPREAD expects a number in (0,1], got '%s'", sp);
+            g_sched_spread_milli = (int)(v * 1000.0 + 0.5);
         }
     }
 
@@ -8524,9 +9099,9 @@ int main(int argc, char **argv) {
             fatal("--resume needs --max_emitted 1, got %" PRIu64 ": a run stops at its "
                   "first board so the next one can start right after it, and other "
                   "boards would never be written", g_solution_limit);
-        if (g_max_mismatch != 0)
-            fatal("--resume needs --breaks 0: it continues the exact search, whose "
-                  "candidates are the exact fits only");
+        if (g_max_mismatch != 0 && g_break_mode != BREAK_SCHEDULE)
+            fatal("--resume needs --breaks 0 (or --break_mode schedule): it continues "
+                  "the exact search, whose candidates are the exact fits only");
         if (g_jump)
             fatal("--resume needs --jump off: a jumped cell is not on the recorded path");
         if (order_is_side_growth(g_order_mode))
@@ -8557,8 +9132,9 @@ int main(int argc, char **argv) {
             fatal("the input CSV and the output are the same file (%s): the output is "
                   "emptied before the input is read; write to another file", out_path);
     }
-    if (g_lds_max >= 0 && g_break_mode != BREAK_LDS)
-        fprintf(stderr, "[warn] --lds_max has no effect unless --break_mode lds is selected.\n");
+    if (g_lds_max >= 0 && g_break_mode != BREAK_LDS && g_break_mode != BREAK_SCHEDULE)
+        fprintf(stderr, "[warn] --lds_max has no effect unless --break_mode lds or schedule "
+                        "is selected.\n");
     /* --holes auto without --break_mode runs the ratchet on the larger holes. */
     const bool ratchet_runs = g_break_mode == BREAK_RATCHET ||
                               (g_holes_auto && !g_break_mode_given);
@@ -8692,12 +9268,18 @@ int main(int argc, char **argv) {
     else if (g_break_mode == BREAK_RATCHET && g_max_mismatch > 0)
         printf("  engine=RATCHET (exact search between breaks, each break committed where it "
                "got stuck) -- proves nothing\n");
+    else if (g_break_mode == BREAK_SCHEDULE)
+        printf("  engine=SCHEDULE (depth-first; the breaks unlock one by one over the first "
+               "%.0f%% of each tail, isolated; every completion lowers the ceiling)  "
+               "restarts=%d  nodes=%llu per restart -- proves nothing\n",
+               g_sched_spread_milli / 10.0, g_sched_restarts, g_sched_nodes);
     else if (g_max_mismatch > 0)
         printf("  engine=exhaustive iterative deepening -- an exhausted level is a "
                "proof that no completion exists at that break count\n");
     {
         double el = g_time_limit_sec;
-        if (el < 0.0) el = (g_max_mismatch > 0 || g_holes_auto) ? TIME_LIMIT_DEFAULT : 0.0;
+        if (el < 0.0) el = ((g_max_mismatch > 0 && g_break_mode != BREAK_SCHEDULE) ||
+                            g_holes_auto) ? TIME_LIMIT_DEFAULT : 0.0;
         printf("  time_limit=");
         if (el > 0.0) printf("%gs/record", el); else printf("unlimited");
     }
