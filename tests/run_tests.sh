@@ -129,7 +129,7 @@ ALL_STEPS=(
     "beamer_micro|extra|beamer|random_edges micro-run: builds the real 6.4 GB database; no border runs twice"
     "beamer_backtrack_dive|extra|beamer,diver|--backtrack_row then --end_dive/--end_polish: legal cores, scores that recount, E555_diver replays it exactly; --lambda_reserve keeps the reserve for last"
     "beamer_exhaust_exact|extra|beamer|--exhaust_inner_color with a stop-row tolerance: the edge rules drop no board the faces-left check alone keeps"
-    "beamer_min_col|extra|beamer|--backtrack_min_col: the column check drops no written board, random column 0 too; near-duplicate filter; --cap_top closes every filled row-14 cell; log and score line"
+    "beamer_min_col|extra|beamer|--backtrack_min_col: the column check drops no written board, random column 0 too; near-duplicate filter; --cap_top closes every filled row-14 cell; log and score line; --incomplete_top one-break rows"
     "beamer_resume|extra|beamer|a sweep stopped in its second border row and resumed writes exactly the uninterrupted sweep's boards"
     "scripts_parse|core|scripts|every shipped script parses, and passes only flags that exist"
     "example_finalizer|extra|finalizer,scripts|examples/02 re-grows the synthetic board"
@@ -3689,12 +3689,16 @@ step_beamer_min_col() {
          --threads 4 --out_dir "$OUT/mc_rnd2")
     if [ -n "$GATE_DB" ]; then RND+=(--db_file "$GATE_DB"); fi
     "${RND[@]}" > "$OUT/mc_rnd2.log" || { tail -5 "$OUT/mc_rnd2.log"; fail "the --random_edges run exited non-zero"; }
+    # --incomplete_top at K=4: ~1400 one-break rows in ~14 s (at K=2 it writes 140 000).
+    "${RND[@]}" --backtrack_min_col 4 --incomplete_top --out_dir "$OUT/mc_brk" > "$OUT/mc_brk.log" \
+        || { tail -5 "$OUT/mc_brk.log"; fail "the --incomplete_top run exited non-zero"; }
     python3 - "$OUT" <<'EOF' || exit 1
 import glob, re, sys
 out = sys.argv[1]
 seed = [list(map(int, l.split())) for l in open("data/seed_Edge5.txt") if l.strip()]
-def rows(d):
+def rows(d, partial=False):
     for p in sorted(glob.glob(f"{out}/{d}/beam_completions_*.csv")):
+        if ("_partial" in p) != partial: continue
         for l in open(p):
             if l.strip() and l[0] not in "#%":
                 yield l
@@ -3816,10 +3820,46 @@ for l in rb if xm.group(1) != "plain" else []:      # a plain fallback uses noth
     assert any(not any(k in seed[p] for p in frame if p not in kept)
                and side(c, STOP * 16, 0) != k and side(c, 15, 0) != k for k in range(1, 6)), \
         "--exhaust_border_color: a frame colour is left outside the written border"
+# --incomplete_top (mc_brk, K=4): stop rows with exactly one break, on row 10 past
+# column 4 (never column 15's frame joint), at most one more in the extension,
+# and no two rows the partial dedup should have merged.
+def breaks(c):
+    out = []
+    for x in c:
+        r, col = divmod(x, 16)
+        for y, d, e in ((x + 1, 1, 3), (x + 16, 0, 2)):
+            if (d == 1 and col == 15) or (d == 0 and r == 15) or y not in c: continue
+            if side(c, x, d) != side(c, y, e): out.append((r, col, d, y))
+    return out
+pr, seen, ext_b = list(rows("mc_brk", partial=True)), {}, 0
+assert pr, "--incomplete_top wrote no one-break row"
+for l in pr:
+    c = board(l)
+    assert len({p for p, _ in c.values()}) == len(c), "a one-break row places a piece twice"
+    bs = breaks(c)
+    stop = [b for b in bs if b[3] // 16 == STOP]          # the joint's upper/right cell on row 10
+    assert len(stop) == 1, f"{len(stop)} breaks on the stop row of a one-break row"
+    yc = stop[0][3] % 16
+    assert yc > 4 and not (stop[0][2] == 0 and yc == 15), f"the stop-row break at column {yc}"
+    above = [b for b in bs if b[3] // 16 > STOP]
+    assert len(bs) == 1 + len(above) and len(above) <= 1, f"breaks {bs}: one on row 10, at most one above"
+    ext_b += len(above)
+    below = frozenset(p for x, (p, _) in c.items() if x < 16 * STOP)
+    top = tuple(c[16 * STOP + k][0] for k in range(1, 16))
+    for t in seen.get(below, []):
+        assert sum(a != b for a, b in zip(t, top)) > 1, "two one-break rows the partial dedup should merge"
+    seen.setdefault(below, []).append(top)
+om = re.search(r"^\[sum\] one-break stop rows: .*written after the partial dedup (\d+), (\d+) of them",
+               log("mc_brk"), re.M)
+assert om and int(om.group(1)) == len(pr) and int(om.group(2)) == ext_b, \
+    f"the one-break line {om and om.groups()} vs the file: {len(pr)} rows, {ext_b} extension breaks"
+assert ext_b, "no one-break row used its extension break: the check would prove nothing"
+assert re.search(rf"^\[sum\] partials: {len(pr)} \(.*1brk {len(pr)}\)$", log("mc_brk"), re.M), "no 1brk count"
 print(f"ok: --cap_top closes every filled row-14 cell ({capped} cap cells over {len(kc)} boards); "
       f"K=2 writes exactly the K=0 boards filling 2 columns (found {found('mc_k0')} -> "
       f"{found('mc_k2')}); {nd.group(1)} near-dups dropped; random edges: {len(rb)} boards, "
-      f"{c0} column-0 edges, exhausted colour {xm.group(1)}; score lines recount")
+      f"{c0} column-0 edges, exhausted colour {xm.group(1)}; score lines recount; "
+      f"{len(pr)} one-break rows, {ext_b} with an extension break")
 EOF
 }
 # =============================================================================
