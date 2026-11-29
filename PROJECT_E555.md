@@ -686,6 +686,51 @@ thread (below), so the output stays independent of the thread count; the first
 board after such a row is always kept. Dropped boards count as found and are
 reported as `near_dups`.
 
+**One-break stop rows (`--incomplete_top`).** With `--backtrack_row`, the flag
+no longer writes the beam's segment partials. Instead the search also writes
+stop rows with **exactly one** broken joint, a near-miss population far larger
+than the perfect one.
+
+- **Where the break goes.** It sits on stop-row column `c` in `K+1..15`. At an
+  inner cell it is a piece that matches the cell below but not its left
+  neighbour, or the left neighbour but not the cell below. At column 15 it is
+  the left joint only: the frame stays clean. A clue cell holds its clue.
+- **What stays clean.** Rows below the stop row and the rest of the row are
+  break-free.
+- **Search order.** At each cell the break candidates come after every matched
+  piece.
+- **The colour test.** The test (5.6) lets exactly the two colours of the
+  broken joint be odd. So every such board needs a second break touching them
+  later, and 479 is out of reach by parity.
+- **The extension.** It runs as for perfect boards, and the
+  `--backtrack_min_col` cut applies.
+- **The near-duplicate filter.** It skips these boards. The partial dedup
+  replaces it: a board is dropped when an earlier one has the same pieces
+  below the stop row and a stop row (columns 1..15, rotations ignored) that
+  differs in at most one cell. This runs when roots are written, in rank
+  order, so the output does not depend on the thread count.
+- **Output.** The boards go to `<...>_partial.csv` (no `_partial_B.csv`),
+  counted as kind `1brk` in `[sum] partials:`. `[sum] one-break stop rows:`
+  gives found, below min_col and written; `[dfs]` gives `breaks=` and
+  `breaks_below_min_col=`. Perfect-board counts (`found`, `below min_col`,
+  `emitting`) leave them out.
+- **Cost.** They cost far more than perfect boards. Measured at width 5000,
+  stop row 10, K = 3, on 4 threads:
+  - search: 18.7 M one-break rows per configuration, against 52 k perfect ones;
+  - min_col cut: 98% of them fall below it;
+  - dedup: 124 k are written after it;
+  - time: the backtrack took 43 s instead of 0.5 s.
+- **Under `--end_dive`.** Each configuration's one-break boards are dived (and
+  polished, with `--end_polish`) as a batch of their own, after the perfect boards. They are written
+  best first to `_partial.csv` as `config_id, matched, pos, rot` and are kept
+  out of the completions file's counts, `[sum] scores:` and best-board list.
+  Their histogram is its own `[sum]` line, and `[sweep]` shows
+  `partial_best=`. Both batches share the dive engine: the `--emit_score` keep
+  threshold, the `--max_emitted` cap on dived boards, `dived` in `[sum] boards:`
+  and the `[dive]` summary.
+
+Not with `--backtrack_unlock_right`.
+
 **Parallelism.** Threads claim roots in rank order within a window; a root's
 boards are written once it and all earlier roots are done. A thread that finds
 nothing to claim is *hungry*, and a search reaching a row boundary (rows
@@ -1409,7 +1454,7 @@ boards or roots they write the same file at any thread count.
 | `--lambda_exhaust_inner F` | 0.15 | the bias, in u_row per weighted face; 0 = off |
 | `--exhaust_check ROW:TOL,...` | S-1:6,S:2N | up to 16 entries; loose checkpoints below the stop row: marked-residual tolerances; `S:k` lets k marked faces stay at the stop row (`S:0` exact) |
 | `--blackwood` | off | Blackwood preset (5.9): marks c14 c22 with his schedule; sets `--exhaust_border_color --stop_row 10 --exhaust_check 10:3 --backtrack_min_col 3 --no_top_dedup --end_dive 5000 --end_polish 6000 --parent_cap 16` unless given |
-| `--incomplete_top` | off | also write stop-row boards with two of the three segments (`_partial.csv`) or segment B alone (`_partial_B.csv`); not with `--backtrack_row` |
+| `--incomplete_top` | off | also write stop-row boards with two of the three segments (`_partial.csv`) or segment B alone (`_partial_B.csv`); with `--backtrack_row`, stop rows with exactly one break in columns K+1..15 instead (`_partial.csv`, dived as their own batch under `--end_dive`; 5.9); not with `--backtrack_unlock_right` |
 | `--beam_width K` | 250000 | boards per row |
 | `--stop_row R` | 11 | last row filled, 1..13 |
 | `--backtrack_row N` | off | exhaustive search from row N (5.9) |
@@ -2537,7 +2582,7 @@ the identifier third; the run ends with the min/max/mean/std/median score), plus
 | annealer | rotations CSV | `# comment` (counts, `Score=`, optional `Score_dd=`, `Decker=`, `DeckerPool=`, `Board=`, `From=`), then `id, spin[0..255]`: 60 border spins, inner pieces 0 or a side code 1/2/3 |
 | annealer | `<stem>_decker.csv` | per border: `# <name> reserve SIDE=ids ...`, then `<name>, 0, pos[256], rot[256]` |
 | beamer | `beam_completions_<border row>_<stop>.csv`, or `beam_completions_random_<stop>.csv` | `config_id, index, pos, rot`; under `--end_dive`, `config_id, matched, pos, rot`; ids `[prefix_]r<row>b<bottom>l<column>` (`rndb<b>l<l>` when random) |
-| beamer | `..._partial.csv`, `..._partial_B.csv` | `--incomplete_top` boards |
+| beamer | `..._partial.csv`, `..._partial_B.csv` | `--incomplete_top` boards: `config_id, index, pos, rot`; one-break stop rows under `--backtrack_row`, as `config_id, matched, pos, rot` with `--end_dive` |
 | beamer, finalizer | `sweep_checkpoint.txt`, `outputs.txt` | resume state; files written by the run |
 | finalizer | `beam_completions_finalized_<stop>.csv` | as the beamer; ids `p<line>r<repeat>l<column>` |
 | roundhouse | the output CSV (third positional) | canonical; ids `<input>_<line><tag><n>`, tags `s d j f` |

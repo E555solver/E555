@@ -361,17 +361,22 @@ static uint64_t   g_solution_idx = 0;
 
 /* --incomplete_top: stop-row boards that fill only part of the stop row. Two
    segments (A+B, A+C, B+C) go to <...>_partial.csv, segment B alone to
-   <...>_partial_B.csv. Column 0 is always present. */
+   <...>_partial_B.csv. Column 0 is always present. Under --backtrack_row the
+   backtracker writes instead full stop rows with exactly one break (PART_BRK,
+   in <...>_partial.csv); the beam then writes no partials of its own. */
 static bool g_incomplete_top = false;
+static inline bool beam_partials(void) { return g_incomplete_top && !g_backtrack_row; }
+static inline bool bt_breaks(void)     { return g_incomplete_top && g_backtrack_row; }
 
 #define PARTMASK_B ((uint16_t)0x07C1u)  /* col 0 + cols 6..10 */
 _Static_assert((ROWMASK_AB & PARTMASK_B) == PARTMASK_B
             && (ROWMASK_BC & PARTMASK_B) == PARTMASK_B, "B mask");
 
-typedef enum { PART_AB = 0, PART_AC, PART_BC, PART_B, PART_N } PartialKind;
-static const char *const g_part_name[PART_N] = { "AB", "AC", "BC", "B" };
+typedef enum { PART_AB = 0, PART_AC, PART_BC, PART_B, PART_BRK, PART_N } PartialKind;
+static const char *const g_part_name[PART_N] = { "AB", "AC", "BC", "B", "1brk" };
+/* PART_BRK is never looked up by mask (partial_kind_from_mask finds AB..B first). */
 static const uint16_t g_part_mask[PART_N] = {
-    ROWMASK_AB, ROWMASK_AC, ROWMASK_BC, PARTMASK_B
+    ROWMASK_AB, ROWMASK_AC, ROWMASK_BC, PARTMASK_B, ROWMASK_FULL
 };
 enum { PFILE_TWO = 0, PFILE_B, PFILE_N };
 static FILE *g_partial_fp[PFILE_N];
@@ -635,6 +640,21 @@ static bool parity_ok(const BeamEntry *p) {
         int S = g_inner_color_total[c] - p->color_consumed[INNER_IDX(c)] - p->req_exposed[INNER_IDX(c)];
         if (S < 0) return false;
         if (demand_exact && (S & 1)) return false;
+    }
+    return true;
+}
+
+/* parity_ok for a stop row with one break between colours a and b (the
+   --incomplete_top boards of the backtracker): the broken joint spends one
+   half-edge of each without pairing it, so S_a and S_b are odd and the rest of
+   the board must break against them once more -- a single break overall is
+   impossible. Every other colour is held to the usual rule. */
+static bool parity_ok_break(const BeamEntry *p, int a, int b) {
+    const bool demand_exact = (!g_free_edges || g_free_demand);
+    for (int c = COLOR_MIN; c <= COLOR_MAX; c++) {
+        int S = g_inner_color_total[c] - p->color_consumed[INNER_IDX(c)] - p->req_exposed[INNER_IDX(c)];
+        if (S < 0) return false;
+        if (demand_exact && (S & 1) && c != a && c != b) return false;
     }
     return true;
 }
@@ -1426,14 +1446,19 @@ static void partial_outputs_open_base(const char *base) {
     static const char *const suffix[PFILE_N] = { "_partial", "_partial_B" };
     char path[1152];
     for (int k = 0; k < PFILE_N; k++) {
+        if (k == PFILE_B && g_backtrack_row) continue;   /* one-break boards only */
         snprintf(path, sizeof path, "%s%s.csv", base, suffix[k]);
         g_partial_fp[k] = fopen(path, "a");
         if (!g_partial_fp[k]) fatal("cannot open %s: %s", path, strerror(errno));
         setvbuf(g_partial_fp[k], NULL, _IOFBF, EMIT_FILE_BUF);
         manifest_add(path);
     }
-    printf("[out] incomplete-top partials -> %s_partial.csv (AB/AC/BC), "
-           "%s_partial_B.csv (append)\n", base, base);
+    if (g_backtrack_row)
+        printf("[out] incomplete-top partials -> %s_partial.csv (one-break stop rows, "
+               "append)\n", base);
+    else
+        printf("[out] incomplete-top partials -> %s_partial.csv (AB/AC/BC), "
+               "%s_partial_B.csv (append)\n", base, base);
 }
 
 /* Decimal conversion. A board line is 512 of these and almost nothing else, so
@@ -2950,7 +2975,7 @@ static void try_A(Expand *e, BeamCtx *ctx, uint32_t j, Scratch *sc) {
     const Cell *cB = color_is_inner(la_B) ? segB_cell(p, la_B) : NULL;
     /* No B cell at all. Below the stop row that kills the child; at the stop row
        a missing B is exactly what an A+C partial records, so fall through. */
-    if (!cB && !(e->at_stop && g_incomplete_top)) return;
+    if (!cB && !(e->at_stop && beam_partials())) return;
 
     uint64_t forbidA[4] = { p->used[0]|maskA[0], p->used[1]|maskA[1],
                             p->used[2]|maskA[2], p->used[3]|maskA[3] };
@@ -2964,13 +2989,13 @@ static void try_A(Expand *e, BeamCtx *ctx, uint32_t j, Scratch *sc) {
             if (!pick_segB(cB, jb, rt + 6, forbidA, ciB, la_B, &la_C)) continue;
             memcpy(&mv.ci[CHAIN_LEN], ciB, CHAIN_LEN * sizeof(uint16_t));
             if (!color_is_inner(la_C)) {
-                if (g_incomplete_top) emit_incomplete(ctx, p, &mv, e->row, ROWMASK_AB);
+                if (beam_partials()) emit_incomplete(ctx, p, &mv, e->row, ROWMASK_AB);
                 continue;
             }
             const Cell *cC = g_db[INNER_IDX(la_C)][INNER_IDX(rt[11])][INNER_IDX(rt[12])]
                                  [INNER_IDX(rt[13])][INNER_IDX(rt[14])][rt[15]];
             if (!cC) {
-                if (g_incomplete_top) emit_incomplete(ctx, p, &mv, e->row, ROWMASK_AB);
+                if (beam_partials()) emit_incomplete(ctx, p, &mv, e->row, ROWMASK_AB);
                 continue;
             }
             uint64_t maskB[4], forbidB[4];
@@ -2995,9 +3020,9 @@ static void try_A(Expand *e, BeamCtx *ctx, uint32_t j, Scratch *sc) {
                 ab_full = true;
             }
             /* Valid A+B but no completable C: keep the A+B partial if requested. */
-            if (g_incomplete_top && !ab_full) emit_incomplete(ctx, p, &mv, e->row, ROWMASK_AB);
+            if (beam_partials() && !ab_full) emit_incomplete(ctx, p, &mv, e->row, ROWMASK_AB);
         }
-        if (g_incomplete_top) emit_AC_partials(ctx, p, &mv, e->row, forbidA);
+        if (beam_partials()) emit_AC_partials(ctx, p, &mv, e->row, forbidA);
         return;
     }
     if (!cB) return;                    /* stop-row-only fall-through ends above */
@@ -3284,7 +3309,7 @@ static void expand_row(BeamCtx *ctx, const BeamEntry *beam, uint32_t beam_n,
         /* Before expand_prepare, whose guard would drop this parent when its
            segment-A cell is empty -- exactly the case a B+C partial records.
            Once per parent, not once per slice. */
-        if (at_stop && g_incomplete_top && sl == 0 && !clue_row)
+        if (at_stop && beam_partials() && sl == 0 && !clue_row)
             try_BC(ctx, &beam[pi], row);
         if (clue_row) {
             /* A clue row is expanded ONCE per parent, not once per slice: the
@@ -4657,6 +4682,8 @@ typedef struct BtNode {
     uint8_t  *cp;                         /* --cap_top: cap cells on row 15 */
     uint8_t  *ly;                         /* --backtrack_unlock_right: whole layers */
     uint16_t *sc;                         /* matched edges (no --end_dive) */
+    uint8_t  *pk;                         /* --incomplete_top: 1 = a one-break board */
+    uint64_t *pkey;                       /* ... its PART_BRK dedup keys, EDGE_LEN + 1 per board */
     uint32_t  n, ncap;
     struct BtNode **kid;
     uint32_t *kid_at;
@@ -4673,6 +4700,11 @@ typedef struct {
     uint64_t  nodes, fill[EDGE_LEN + 1], cut_parity, cut_corner;
     uint64_t  ext_nodes_cap, cut_mincol;  /* extensions the node cap cut; under --backtrack_min_col */
     uint64_t  cut_score;                  /* --backtrack_unlock_right: under --emit_score */
+    /* --incomplete_top: the stop row's one break, its column (-1: none yet) and
+       the two colours of the broken joint; one-break boards reaching the
+       stop-row checks. */
+    int       brk_col, brk_a, brk_b;
+    uint64_t  fill_brk, brk_mincol;
     /* --lambda_corners: alive live-block indices per level, slot and corner. */
     uint16_t  cn[EDGE_LEN + 1][4][2];
     uint16_t  cl[EDGE_LEN + 1][4][2][TC_MAX_BLOCKS];
@@ -4712,6 +4744,8 @@ static struct {
     uint64_t root_rep, cfg_root_rep;      /* --backtrack_unlock_right: roots dropped as
                                            repeats, the run's and this configuration's */
     uint64_t cut_score, cfg_cut_score;    /* boards under --emit_score, not written */
+    uint64_t brk, cfg_brk, brk_mincol;    /* --incomplete_top: one-break stop rows found,
+                                           and of them under --backtrack_min_col */
     uint64_t fill[EDGE_LEN + 1];
     double   t;
 } g_bt_run;
@@ -4783,6 +4817,7 @@ static void bt_node_free(BtNode *o) {
     if (!o) return;
     for (uint32_t i = 0; i < o->nkid; i++) bt_node_free(o->kid[i]);
     free(o->buf); free(o->off); free(o->fp); free(o->cc); free(o->rs); free(o->ex); free(o->cp); free(o->ly); free(o->sc);
+    free(o->pk); free(o->pkey);
     free(o->kid); free(o->kid_at);
     free(o);
 }
@@ -4845,7 +4880,7 @@ static void bt_spawn(BtCtx *x, int row) {
     bt_job_push(&j);
 }
 
-static void bt_out_push(BtNode *o, BtCtx *x, int stop) {
+static void bt_out_push(BtNode *o, BtCtx *x, int stop, bool brk) {
     if (o->len + EMIT_LINE_MAX > o->cap) {
         o->cap = o->cap ? o->cap * 2 : (size_t)64 * EMIT_LINE_MAX;
         while (o->len + EMIT_LINE_MAX > o->cap) o->cap *= 2;
@@ -4861,6 +4896,9 @@ static void bt_out_push(BtNode *o, BtCtx *x, int stop) {
         o->cp  = xrealloc(o->cp,  (size_t)o->ncap * sizeof *o->cp);
         o->ly  = xrealloc(o->ly,  (size_t)o->ncap * sizeof *o->ly);
         o->sc  = xrealloc(o->sc,  (size_t)o->ncap * sizeof *o->sc);
+        o->pk  = xrealloc(o->pk,  (size_t)o->ncap * sizeof *o->pk);
+        if (bt_breaks())
+            o->pkey = xrealloc(o->pkey, (size_t)o->ncap * (EDGE_LEN + 1) * sizeof *o->pkey);
     }
     const BeamEntry *t = &x->lvl[stop];
     const int orient = ENTRY_HAS_ORIENT(t) ? (int)ENTRY_ORIENT(t) : -1;
@@ -4872,7 +4910,10 @@ static void bt_out_push(BtNode *o, BtCtx *x, int stop) {
         if (layers < (int)(g_unlock_right - g_bt_min_col)) { x->cut_mincol++; return; }
     } else {
         if (extend_board(t->used, t->rtop, stop, orient, &ext)) x->ext_nodes_cap++;
-        if (g_bt_min_col && ext_columns(&ext, stop) < (int)g_bt_min_col) { x->cut_mincol++; return; }
+        if (g_bt_min_col && ext_columns(&ext, stop) < (int)g_bt_min_col) {
+            if (brk) x->brk_mincol++; else x->cut_mincol++;
+            return;
+        }
     }
     o->off[o->n] = o->len;
     o->fp[o->n]  = board_fingerprint(x->rows, stop);
@@ -4882,6 +4923,23 @@ static void bt_out_push(BtNode *o, BtCtx *x, int stop) {
     o->ex[o->n]  = (uint8_t)ext.n;
     o->cp[o->n]  = ext.cap.n;
     o->ly[o->n]  = (uint8_t)layers;
+    o->pk[o->n]  = brk;
+    if (brk) {
+        /* A one-break board: dedup keys over its stop row against the pieces
+           below it, and the text line -- or, under --end_dive, the slot its
+           own dive batch takes. */
+        uint16_t seq[EDGE_LEN + 1];
+        for (int c = 1; c < PUZZLE_SIDE; c++) { uint8_t rt; board_cell(x->rows, stop, c, &seq[c - 1], &rt); }
+        partial_keys(x->lvl[stop - 1].used, PART_BRK, orient, seq, EDGE_LEN + 1,
+                     &o->pkey[(size_t)o->n * (EDGE_LEN + 1)]);
+        o->sc[o->n] = 0;
+        const int len = g_end_dive
+            ? prepare_board(x->rows, stop, orient, &ext, o->buf + o->len, &o->sc[o->n])
+            : format_board_tail(x->rows, stop, ROWMASK_FULL, orient, &ext, o->buf + o->len);
+        o->len += (size_t)len;
+        o->n++;
+        return;
+    }
     const int len = prepare_board(x->rows, stop, orient, &ext, o->buf + o->len, &o->sc[o->n]);
     /* --backtrack_unlock_right without dives: --emit_score, when given, is a
        floor on the extended board's matched edges. */
@@ -4962,7 +5020,8 @@ static void bt_close_row(BtCtx *x, int row) {
     bt_commit(t, row, &x->rows[row]);
     t->depth = (uint16_t)row;
     t->flags = x->flags[row];
-    if (!parity_ok(t)) { x->cut_parity++; return; }
+    const bool brk = x->brk_col >= 0;     /* only ever set on the stop row */
+    if (!(brk ? parity_ok_break(t, x->brk_a, x->brk_b) : parity_ok(t))) { x->cut_parity++; return; }
     if (g_corners_on && !bt_corners_ok(x, row, t)) { x->cut_corner++; return; }
     if (g_exhaust_inner) {
         x->exin_ck[row]++;
@@ -4973,13 +5032,18 @@ static void bt_close_row(BtCtx *x, int row) {
         x->exin_res[row] += mean; x->exin_resn[row]++;
         if (g_blackwood) x->bw_q[row] += bw_count(t, row);
     }
+    if (brk) {                            /* the partial dedup at commit replaces the near-dup filter */
+        x->fill_brk++;
+        bt_out_push(bt_out(x), x, row, true);
+        return;
+    }
     x->fill[row]++;
     if ((uint32_t)row == g_stop_row) {
         if (g_top_dedup) {
             if (x->ref_ok && top_near_dup(&x->ref, &x->rows[row])) { x->near_dup++; return; }
             x->ref = x->rows[row]; x->ref_ok = true;
         }
-        bt_out_push(bt_out(x), x, row);
+        bt_out_push(bt_out(x), x, row, false);
         return;
     }
     if (row <= x->split_max) {
@@ -5049,6 +5113,12 @@ static bool bt_top_fits(BtCtx *x, int row, int c, int B) {
     return false;
 }
 
+/* --incomplete_top: may stop-row column `col` take the row's one break? */
+static inline bool bt_may_break(const BtCtx *x, int row, int col) {
+    return bt_breaks() && x->brk_col < 0 && (uint32_t)row == g_stop_row
+        && col > (int)g_bt_min_col;
+}
+
 /* Fill column `col` of row `row`, whose left neighbour exposes colour L. */
 static void bt_cell(BtCtx *x, int row, int col, int L) {
     if (x->abort) return;
@@ -5087,6 +5157,22 @@ static void bt_cell(BtCtx *x, int row, int col, int L) {
             bt_close_row(x, row);
             if (x->abort) return;
         }
+        /* The one break on the right edge: its left joint only (the bottom
+           one is frame against frame). */
+        if (!bt_may_break(x, row, col)) return;
+        for (int c2 = COLOR_MIN; c2 <= COLOR_MAX; c2++) {
+            if (c2 == L) continue;
+            for (int kt = 0; kt < g_edge_term_by_left_n[c2]; kt++) {
+                int ti = g_edge_term_by_left[c2][kt];
+                const Oriented *term = &g_edge_term[ti];
+                if (term->bottom != B || used_test(used, term->piece_id)) continue;
+                mv->rterm = (uint8_t)ti;
+                x->brk_col = col; x->brk_a = L; x->brk_b = c2;
+                bt_close_row(x, row);
+                x->brk_col = -1;
+                if (x->abort) return;
+            }
+        }
         return;
     }
     if (!color_is_inner(L) || !color_is_inner(B)) return;
@@ -5116,6 +5202,30 @@ static void bt_cell(BtCtx *x, int row, int col, int L) {
         used_clear(used, pid);
         if (x->abort) return;
     }
+    /* The stop row's one break, after every matched piece: a piece that
+       matches the cell below but not the left neighbour (side 0), then one
+       that matches the left neighbour but not the cell below (side 1). */
+    if (!bt_may_break(x, row, col)) return;
+    for (int side = 0; side < 2; side++)
+        for (int c2 = COLOR_MIN; c2 <= COLOR_MAX; c2++) {
+            if (c2 == (side ? B : L)) continue;
+            const int Lk = side ? L : c2, Bk = side ? c2 : B;
+            for (int k = 0; k < g_lb_count[Lk][Bk]; k++) {
+                const int ci = g_lb_bucket[Lk][Bk][k];
+                const Oriented *o = &g_cat[ci];
+                if (top_pin && o->top != x->pin_val[row][col]) continue;
+                if (right_pin && o->right != x->pin_val[row][col]) continue;
+                const uint16_t pid = o->piece_id;
+                if (used_test(used, pid)) continue;
+                used_set(used, pid);
+                mv->ci[col - 1] = (uint16_t)ci;
+                x->brk_col = col; x->brk_a = side ? B : L; x->brk_b = c2;
+                bt_cell(x, row, col + 1, o->right);
+                x->brk_col = -1;
+                used_clear(used, pid);
+                if (x->abort) return;
+            }
+        }
 }
 
 static void bt_set_pins(BtCtx *x, int row, const int pin_idx[3], const int pin_kind[3],
@@ -5208,6 +5318,40 @@ static void bt_row(BtCtx *x, int row) {
     bt_cell(x, row, 1, L);
 }
 
+/* --end_dive: the one-break boards of the configuration in flight, as dive
+   slots, for their own batch (dive_config). */
+static char  *g_brk_q = NULL;
+static size_t g_brk_qn = 0, g_brk_qcap = 0;
+/* ... and what their batches wrote: by score, in all, this configuration's
+   count and best; the perfect batch's best (dv_last_best is the last batch's). */
+static uint64_t g_brk_hist[DV_EDGES + 1], g_brk_written = 0, g_brk_cfg_written = 0;
+static int      g_brk_cfg_best = -1, g_dive_cfg_best = -1;
+static void brk_row_written(int score) {
+    g_brk_hist[score]++; g_brk_written++; g_brk_cfg_written++;
+    if (score > g_brk_cfg_best) g_brk_cfg_best = score;
+}
+
+/* One one-break board, in commit order: the partial dedup (the same pieces
+   below the stop row, at most one stop-row cell different), then the file or
+   the dive queue. */
+static void bt_emit_break(const BtNode *o, uint32_t i, size_t end) {
+    if (!partial_dedup_accept(&o->pkey[(size_t)i * (EDGE_LEN + 1)], EDGE_LEN + 1)) return;
+    g_part_total[PART_BRK]++; g_part_count[PART_BRK]++; g_partial_count++;
+    const uint64_t sol_idx = g_partial_total++;
+    if (g_end_dive) {
+        if (g_brk_qn == g_brk_qcap) {
+            g_brk_qcap = g_brk_qcap ? g_brk_qcap * 2 : 256;
+            g_brk_q = xrealloc(g_brk_q, g_brk_qcap * DIVE_SLOT_BYTES);
+        }
+        memcpy(g_brk_q + g_brk_qn++ * DIVE_SLOT_BYTES, o->buf + o->off[i], DIVE_SLOT_BYTES);
+        return;
+    }
+    FILE *fp = g_partial_fp[PFILE_TWO];
+    if (!fp) return;
+    fprintf(fp, "%s, %" PRIu64, g_board_id_str, sol_idx);
+    fwrite(o->buf + o->off[i], 1, end - o->off[i], fp);
+}
+
 /* Write one finished root: its boards and its hand-offs' boards, in DFS order.
    Called under g_bt.commit, so dedup, the file and the dive queue see the roots
    one at a time and in rank order. */
@@ -5217,9 +5361,10 @@ static void bt_emit_node(const BtNode *o, uint64_t *boards) {
     for (uint32_t i = 0; i <= o->n; i++) {
         while (k < o->nkid && o->kid_at[k] == i) bt_emit_node(o->kid[k++], boards);
         if (i == o->n) break;
+        const size_t end = (i + 1 < o->n) ? o->off[i + 1] : o->len;
+        if (o->pk[i]) { bt_emit_break(o, i, end); continue; }
         (*boards)++;
         if (!htable_insert(o->fp[i])) { g_bt.dup++; continue; }
-        const size_t end = (i + 1 < o->n) ? o->off[i + 1] : o->len;
         const uint64_t at = emit_board_line(o->buf + o->off[i], end - o->off[i]);
         g_stats.emitted_total++; g_bt.emitted++;
         if (!g_end_dive) { g_score_hist[o->sc[i]]++; top_add(&g_top_score, o->sc[i], at); }
@@ -5306,6 +5451,7 @@ static void bt_run_job(BtCtx *x, const BtJob *j) {
     x->out = j->out_slot ? j->out_slot : &handoff;
     x->deadline = g_bt.deadline; x->root = j->root;
     x->ref_ok = false;
+    x->brk_col = -1;
     if (x->col) col_forget(x->col);
     #pragma omp atomic read
     x->abort = g_bt.abort;
@@ -5393,6 +5539,7 @@ static void backtrack_emit(BeamCtx *ctx, const BeamEntry *beam, uint32_t kept,
         memset(x->exin_res, 0, sizeof x->exin_res); memset(x->exin_resn, 0, sizeof x->exin_resn); memset(x->bw_q, 0, sizeof x->bw_q);
         x->ext_nodes_cap = x->cut_mincol = x->cut_score = 0;
         x->cut_col = x->strip_unknown = x->near_dup = 0;
+        x->fill_brk = x->brk_mincol = 0;
         memset(x->fill, 0, sizeof x->fill);
         x->abort = false;
         x->split_max = split_max;
@@ -5456,7 +5603,7 @@ static void backtrack_emit(BeamCtx *ctx, const BeamEntry *beam, uint32_t kept,
     }
 
     uint64_t fill[EDGE_LEN + 1] = {0}, nodes = 0, cut_p = 0, cut_c = 0, ecap = 0, cut_m = 0;
-    uint64_t cut_col = 0, unknown = 0, near_dup = 0, cut_s = 0;
+    uint64_t cut_col = 0, unknown = 0, near_dup = 0, cut_s = 0, brk = 0, brk_m = 0;
     uint64_t exh_cut = 0;
     bool aborted = g_bt.abort;
     for (int t = 0; t < nt; t++) {
@@ -5464,7 +5611,7 @@ static void backtrack_emit(BeamCtx *ctx, const BeamEntry *beam, uint32_t kept,
         nodes += x->nodes; cut_p += x->cut_parity; cut_c += x->cut_corner;
         ecap += x->ext_nodes_cap; cut_m += x->cut_mincol;
         cut_col += x->cut_col; unknown += x->strip_unknown; near_dup += x->near_dup;
-        cut_s += x->cut_score;
+        cut_s += x->cut_score; brk += x->fill_brk; brk_m += x->brk_mincol;
         for (int r = 0; r <= EDGE_LEN; r++) fill[r] += x->fill[r];
         exh_cut += x->cut_exhaust;
         for (int r = 0; r <= PUZZLE_SIDE; r++) {
@@ -5493,6 +5640,7 @@ static void backtrack_emit(BeamCtx *ctx, const BeamEntry *beam, uint32_t kept,
     g_bt_run.cut_col += cut_col; g_bt_run.strip_unknown += unknown;
     g_bt_run.near_dup += near_dup; g_bt_run.cfg_near_dup = near_dup;
     g_bt_run.cut_score += cut_s; g_bt_run.cfg_cut_score = cut_s;
+    g_bt_run.brk += brk; g_bt_run.cfg_brk = brk; g_bt_run.brk_mincol += brk_m;
     for (int r = 0; r <= EDGE_LEN; r++) g_bt_run.fill[r] += fill[r];
 
     if (fill[g_stop_row]) {
@@ -5521,6 +5669,7 @@ static void backtrack_emit(BeamCtx *ctx, const BeamEntry *beam, uint32_t kept,
         if (g_col_check)    printf(" cut_col=%" PRIu64 " unknown=%" PRIu64, cut_col, unknown);
         if (g_exhaust_inner) printf(" cut_exhaust=%" PRIu64, exh_cut);
         if (g_top_dedup)    printf(" near_dups=%" PRIu64, near_dup);
+        if (bt_breaks())    printf(" breaks=%" PRIu64 " breaks_below_min_col=%" PRIu64, brk, brk_m);
         printf(" reached");
         for (int r = N + 1; r <= (int)g_stop_row; r++) printf(" r%d:%" PRIu64, r, fill[r]);
         printf(" emitted=%" PRIu64 "%s t=%.2fs\n", emitted,
@@ -6007,10 +6156,21 @@ static void print_summary(double wall_total, double init_s, double sweep_s) {
     if (g_end_dive)                           printf(", dived %" PRIu64, dv_boards());
     printf(", written %" PRIu64 "\n", g_written_total);
     if (g_incomplete_top) {
+        if (bt_breaks())
+            printf("[sum] one-break stop rows: found %" PRIu64 ", below min_col %" PRIu64
+                   ", written after the partial dedup %zu\n",
+                   g_bt_run.brk, g_bt_run.brk_mincol, g_part_total[PART_BRK]);
         printf("[sum] partials: %zu (", g_partial_total);
         for (int k = 0; k < PART_N; k++)
             printf("%s%s %zu", k ? ", " : "", g_part_name[k], g_part_total[k]);
         printf(")\n");
+        if (bt_breaks() && g_end_dive) {
+            printf("[sum] one-break boards dived, written %" PRIu64 ":", g_brk_written);
+            int shown = 0;
+            for (int sc = DV_EDGES; sc >= 0 && shown < 8; sc--)
+                if (g_brk_hist[sc]) { printf(" %d:%" PRIu64, sc, g_brk_hist[sc]); shown++; }
+            printf("\n");
+        }
     }
     if (g_exhaust) {
         printf("[sum] exhausted colour:");
@@ -6073,7 +6233,7 @@ static void print_summary(double wall_total, double init_s, double sweep_s) {
     bool more = false;
     uint64_t sn = 0; double ssum = 0.0;
     for (int sc = DV_EDGES; sc >= 0; sc--) {
-        const uint64_t n = g_end_dive ? dv_score_count(sc) : g_score_hist[sc];
+        const uint64_t n = g_end_dive ? dv_score_count(sc) - g_brk_hist[sc] : g_score_hist[sc];
         if (!n) continue;
         sn += n; ssum += (double)sc * (double)n;
         if (shown == SCORE_LINE_MAX) { more = true; continue; }
@@ -6117,6 +6277,23 @@ static void dive_config(void) {
     dv_frame(!g_free_edges && !g_random_edges && !g_unlock_right);
     dv_run(g_board_id_str);
     dv_flush(g_completions_fp);
+    g_dive_cfg_best = dv_last_best();
+    g_brk_cfg_written = 0; g_brk_cfg_best = -1;
+    /* --incomplete_top with --backtrack_row: the one-break boards are a batch
+       of their own, written to _partial.csv and kept out of the completions
+       file's row count and top list. */
+    if (!g_brk_qn) return;
+    for (size_t k = 0; k < g_brk_qn; k++) {
+        const char *slot = g_brk_q + k * DIVE_SLOT_BYTES;
+        uint16_t pid[NUM_PIECES];
+        memcpy(pid, slot, sizeof pid);
+        dv_add(pid, (const uint8_t *)slot + sizeof pid);
+    }
+    g_brk_qn = 0;
+    dv_set_row_hook(brk_row_written);
+    dv_run(g_board_id_str);
+    dv_flush(g_partial_fp[PFILE_TWO]);
+    dv_set_row_hook(dive_row_written);
 }
 
 static int cmp_u64(const void *a, const void *b) {
@@ -6308,7 +6485,10 @@ static void usage(const char *a0) {
 "                         marked edges left to the band count against S:k;\n"
 "                         --blackwood's schedule holds on the beam rows only\n"
 "  --incomplete_top       also write stop-row boards with only two segments, or only\n"
-"                         segment B, of the stop row (<...>_partial*.csv)\n"
+"                         segment B, of the stop row (<...>_partial*.csv); with\n"
+"                         --backtrack_row: stop rows with exactly one break in\n"
+"                         columns K+1..15 (<...>_partial.csv, dived on their own\n"
+"                         under --end_dive; not with --backtrack_unlock_right)\n"
 "  --beam_expand E        width multiplier late in the search (default 1)\n"
 "  --beam_expand_row R    row with the full E x K width (default 7)\n"
 "\n"
@@ -6543,7 +6723,8 @@ static const char *sweep_reason(const BeamResult *br) {
    totals of both. Set after the configuration's dives by cfg_count_written. */
 static void cfg_count_written(uint64_t dv_written_before) {
     g_cfg_found   = g_backtrack_row ? g_bt_run.cfg_found : (uint64_t)g_emit_count;
-    g_cfg_written = g_end_dive ? dv_written() - dv_written_before : (uint64_t)g_emit_count;
+    g_cfg_written = g_end_dive ? dv_written() - dv_written_before - g_brk_cfg_written
+                               : (uint64_t)g_emit_count;
     g_found_total += g_cfg_found; g_written_total += g_cfg_written;
 }
 
@@ -6600,7 +6781,8 @@ static void sweep_report(const char *group, long li, const BeamResult *br, doubl
            run's); run totals are in the summary. */
         const size_t strong_partials = g_part_count[PART_AB]
                                      + g_part_count[PART_AC]
-                                     + g_part_count[PART_BC];
+                                     + g_part_count[PART_BC]
+                                     + g_part_count[PART_BRK];
         const bool productive = g_cfg_found != 0 || strong_partials != 0;
         const bool exceptional = strcmp(br->reason, "extinct") != 0
                               && strcmp(br->reason, "stop_row") != 0 && !skipped;
@@ -6630,8 +6812,9 @@ static void sweep_report(const char *group, long li, const BeamResult *br, doubl
             if (g_unlock_right && g_bt_run.cfg_root_rep)
                 printf(" root_repeats=%" PRIu64, g_bt_run.cfg_root_rep);
             printf(" written=%" PRIu64, g_cfg_written);
-            if (g_end_dive && dv_last_best() >= 0) printf(" best=%d", dv_last_best());
+            if (g_end_dive && g_dive_cfg_best >= 0) printf(" best=%d", g_dive_cfg_best);
             if (g_incomplete_top && g_partial_count) printf(" partials=%zu", g_partial_count);
+            if (g_end_dive && g_brk_cfg_best >= 0) printf(" partial_best=%d", g_brk_cfg_best);
             if (exceptional) printf(" stopped=%s at row %u", sweep_reason(br), br->row);
             printf(" wall=%.1fs\n", wall);
             fflush(stdout);
@@ -6665,7 +6848,7 @@ static void sweep_report(const char *group, long li, const BeamResult *br, doubl
     sweep_flush();
     printf("[sweep] %sl%ld %s emitted=%zu", group, li, key, g_emit_count);
     if (g_incomplete_top) printf(" partials=%zu part_total=%zu", g_partial_count, g_partial_total);
-    if (g_end_dive) printf(" written=%" PRIu64 " wall=%.1fs\n", dv_written(), wall);
+    if (g_end_dive) printf(" written=%" PRIu64 " wall=%.1fs\n", dv_written() - g_brk_written, wall);
     else            printf(" sol_total=%" PRIu64 " wall=%.1fs\n", g_solution_idx, wall);
     fflush(stdout);
 }
@@ -6982,11 +7165,9 @@ int main(int argc, char *argv[]) {
         if (g_bt_min_col && !g_extend_nodes && !g_unlock_right)
             fatal("--backtrack_min_col %u needs the extension: --extend_nodes 0 turns it off",
                   g_bt_min_col);
-        if (g_incomplete_top) {
-            fprintf(stderr, "[warn] --incomplete_top has no effect with --backtrack_row: "
-                            "the backtracker emits only complete stop-row boards\n");
-            g_incomplete_top = false;
-        }
+        if (g_incomplete_top && g_unlock_right)
+            fatal("--incomplete_top with --backtrack_row breaks the stop row once in "
+                  "columns K+1..15: not with --backtrack_unlock_right");
     }
     if (g_bt_factor_set && !g_backtrack_row_set)
         fatal("--backtrack_row_factor sets how many roots the backtracker gets: "
@@ -7542,7 +7723,8 @@ int main(int argc, char *argv[]) {
                 partial_outputs_flush();
                 partials_budget_announce();
                 barren = (g_emit_count + g_part_count[PART_AB]
-                          + g_part_count[PART_AC] + g_part_count[PART_BC] > 0)
+                          + g_part_count[PART_AC] + g_part_count[PART_BC]
+                          + g_part_count[PART_BRK] > 0)
                          ? 0 : barren + 1;
                 if (g_bail_columns && barren >= g_bail_columns) {
                     sweep_flush();
@@ -7702,7 +7884,8 @@ int main(int argc, char *argv[]) {
                 const bool redo = cut && wrote == 0;
                 write_checkpoint(ckpath, cur_row, (uint32_t)bi, (uint32_t)(redo ? li : li + 1));
                 barren = (g_emit_count + g_part_count[PART_AB]
-                          + g_part_count[PART_AC] + g_part_count[PART_BC] > 0)
+                          + g_part_count[PART_AC] + g_part_count[PART_BC]
+                          + g_part_count[PART_BRK] > 0)
                          ? 0 : barren + 1;
                 if (g_bail_columns && barren >= g_bail_columns) {
                     sweep_flush();
