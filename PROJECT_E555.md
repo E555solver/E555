@@ -725,7 +725,8 @@ than the perfect one.
   best first to `_partial.csv` as `config_id, matched, pos, rot` and are kept
   out of the completions file's counts, `[sum] scores:` and best-board list.
   Their histogram is its own `[sum]` line, and `[sweep]` shows
-  `partial_best=`. Both batches share the dive engine: the `--emit_score` keep
+  `partial_best=`. Their extension, past column K, may also take one break
+  (5.10). Both batches share the dive engine: the `--emit_score` keep
   threshold, the `--max_emitted` cap on dived boards, `dived` in `[sum] boards:`
   and the `[dive]` summary.
 
@@ -1037,6 +1038,24 @@ cell of unknown orientation).
   shorter than with `--cap_top 0`, and "whole columns" (`--backtrack_min_col`,
   the extension lines) are the capped ones. The `top cap` figure of `[sum] extension` gives the row-15
   cells per board. The diver's `--cap_top` is still the older tie-break (9.2).
+
+**One break in the extension** (`--incomplete_top` with `--backtrack_row`).
+Some boards get a second pass of the extension:
+
+- **Which boards.** Every one-break stop row (5.9) that passes the min_col cut. Perfect stop rows get it only under `--end_dive`, whose dives add breaks anyway.
+- **The pass.**
+  1. Keep the first pass's cells in columns ≤ K (with their cap cells, and column 0 under `--random_edges`).
+  2. Search everything above them again, exhaustively, with a fresh `--extend_nodes` budget.
+  3. Let one joint break at any depth at or past the first pass's deepest one.
+- **Effect.** Every prefix that gets as far as the first pass tries every piece at the cell where it is stuck, then continues break-free above it. When the first pass was exhaustive, the break lands exactly on that frontier.
+- **What may break:**
+  - a left, bottom or clue-facing joint of an inner cell, or a clue placed with one joint off;
+  - a cap edge's inner or frame joint, or the corner's bottom;
+  - a column-0 edge's bottom, but only with K = 0, since column 0 is otherwise kept.
+- **What stays.** The row-14 top-border test and the cap's spin rule still apply.
+- **Result.** The deeper pass wins; on a tie, the first pass does. So the extension is never shorter, and a board that gains has exactly one break above the stop row.
+- **Counts.** `[dfs]` reports `ext_breaks=`. `[sum]` reports how many written boards used the break.
+- **Measured.** At width 5000, stop row 10, K = 3, on 4 threads, 136 k of 138 k one-break boards gained: mostly 2 to 4 cells, at most 13. The backtrack took 64 s instead of 50 s.
 
 **The column check** (always on with `--backtrack_min_col K >= 1`). Most
 stop-row boards are otherwise found only to fail the extension. A board can be
@@ -1454,12 +1473,12 @@ boards or roots they write the same file at any thread count.
 | `--lambda_exhaust_inner F` | 0.15 | the bias, in u_row per weighted face; 0 = off |
 | `--exhaust_check ROW:TOL,...` | S-1:6,S:2N | up to 16 entries; loose checkpoints below the stop row: marked-residual tolerances; `S:k` lets k marked faces stay at the stop row (`S:0` exact) |
 | `--blackwood` | off | Blackwood preset (5.9): marks c14 c22 with his schedule; sets `--exhaust_border_color --stop_row 10 --exhaust_check 10:3 --backtrack_min_col 3 --no_top_dedup --end_dive 5000 --end_polish 6000 --parent_cap 16` unless given |
-| `--incomplete_top` | off | also write stop-row boards with two of the three segments (`_partial.csv`) or segment B alone (`_partial_B.csv`); with `--backtrack_row`, stop rows with exactly one break in columns K+1..15 instead (`_partial.csv`, dived as their own batch under `--end_dive`; 5.9); not with `--backtrack_unlock_right` |
+| `--incomplete_top` | off | also write stop-row boards with two of the three segments (`_partial.csv`) or segment B alone (`_partial_B.csv`); with `--backtrack_row`, stop rows with exactly one break in columns K+1..15 instead (`_partial.csv`, dived as their own batch under `--end_dive`; 5.9), and their extension past column K searched again with one break, every board's under `--end_dive` (5.10); not with `--backtrack_unlock_right` |
 | `--beam_width K` | 250000 | boards per row |
 | `--stop_row R` | 11 | last row filled, 1..13 |
 | `--backtrack_row N` | off | exhaustive search from row N (5.9) |
 | `--backtrack_row_factor M` | 2 | roots = best M x width boards of row N; 0 = every candidate, raw (5.9) |
-| `--extend_nodes N` | 100000 | extension budget per board, column-major or layered; 0 = off (5.10) |
+| `--extend_nodes N` | 100000 | extension budget per board, column-major or layered; 0 = off; < 0 = no limit (5.10) |
 | `--cap_top [N]` | 1 | the extension places the top-left border: every row-14 cell it fills is closed above; 0 = off (5.10) |
 | `--backtrack_min_col K` | 0 | write only boards whose extension fills K columns; cuts partial rows whose column 1 cannot reach row 14 (5.10). Under `--backtrack_unlock_right R`: band columns left open, 0..R, default R (5.9) |
 | `--no_top_dedup` | -- | keep top-row near duplicates (5.9) |
