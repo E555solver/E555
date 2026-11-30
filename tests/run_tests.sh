@@ -129,7 +129,7 @@ ALL_STEPS=(
     "beamer_micro|extra|beamer|random_edges micro-run: builds the real 6.4 GB database; no border runs twice"
     "beamer_backtrack_dive|extra|beamer,diver|--backtrack_row then --end_dive/--end_polish: legal cores, scores that recount, E555_diver replays it exactly; --lambda_reserve keeps the reserve for last"
     "beamer_exhaust_exact|extra|beamer|--exhaust_inner_color with a stop-row tolerance: the edge rules drop no board the faces-left check alone keeps"
-    "beamer_min_col|extra|beamer|--backtrack_min_col: the column check drops no written board, random column 0 too; near-duplicate filter; --cap_top closes every filled row-14 cell; log and score line; --incomplete_top one-break rows"
+    "beamer_min_col|extra|beamer|--backtrack_min_col: the column check drops no written board, random column 0 too; near-duplicate filter; --cap_top closes every filled row-14 cell; log and score line; --incomplete_top one-break rows; --backtrack_unlock_right H,R block with --incomplete_top and --max_partials"
     "beamer_resume|extra|beamer|a sweep stopped in its second border row and resumed writes exactly the uninterrupted sweep's boards"
     "scripts_parse|core|scripts|every shipped script parses, and passes only flags that exist"
     "example_finalizer|extra|finalizer,scripts|examples/02 re-grows the synthetic board"
@@ -3692,6 +3692,11 @@ step_beamer_min_col() {
     # --incomplete_top at K=4: ~1400 one-break rows in ~14 s (at K=2 it writes 140 000).
     "${RND[@]}" --backtrack_min_col 4 --incomplete_top --out_dir "$OUT/mc_brk" > "$OUT/mc_brk.log" \
         || { tail -5 "$OUT/mc_brk.log"; fail "the --incomplete_top run exited non-zero"; }
+    # --backtrack_unlock_right 3 (R = 9, the row after the backtrack row) with one-break
+    # rows and both budgets: ~7 s.
+    "${RND[@]}" --backtrack_min_col 3 --backtrack_unlock_right 3 --incomplete_top --extend_nodes 2000 \
+        --max_emitted 100 --max_partials 100 --print_cmd --out_dir "$OUT/mc_ul" > "$OUT/mc_ul.log" \
+        || { tail -5 "$OUT/mc_ul.log"; fail "the --backtrack_unlock_right run exited non-zero"; }
     python3 - "$OUT" <<'EOF' || exit 1
 import glob, re, sys
 out = sys.argv[1]
@@ -3855,11 +3860,48 @@ assert om and int(om.group(1)) == len(pr) and int(om.group(2)) == ext_b, \
     f"the one-break line {om and om.groups()} vs the file: {len(pr)} rows, {ext_b} extension breaks"
 assert ext_b, "no one-break row used its extension break: the check would prove nothing"
 assert re.search(rf"^\[sum\] partials: {len(pr)} \(.*1brk {len(pr)}\)$", log("mc_brk"), re.M), "no 1brk count"
+# --backtrack_unlock_right 3 (mc_ul): rows 0..8 whole, rows 9..10 over columns 0..12;
+# band cells only outside that block; perfect boards break-free, one-break rows
+# with one break on row 10 at columns 1..12 and at most one more in the band.
+W, U = 12, 9
+assert re.search(r"--backtrack_unlock_right 3,9 ", log("mc_ul")), "print_cmd does not resolve R to 9"
+def block(x): return x < 16 * (STOP + 1) and (x < 16 * U or x % 16 <= W)
+ul = {False: list(rows("mc_ul")), True: list(rows("mc_ul", partial=True))}
+assert ul[False] and ul[True], "the unlock run wrote no perfect or no one-break board"
+ul_ext = 0
+for part, ls in ul.items():
+    assert len(ls) <= 100 or not part, f"--max_partials 100: {len(ls)} one-break rows"
+    seen = {}
+    for l in ls:
+        c = board(l)
+        assert len({p for p, _ in c.values()}) == len(c), "an unlock board places a piece twice"
+        assert all(x in c for x in range(256) if block(x)), "an unlock board with a hole in its block"
+        bs = breaks(c)
+        if not part:
+            assert not bs, "a perfect unlock board has a broken edge"
+            continue
+        stop = [b for b in bs if b[3] // 16 == STOP and block(b[0] * 16 + b[1]) and block(b[3])]
+        assert len(stop) == 1 and 1 <= stop[0][3] % 16 <= W, f"unlock one-break row: stop-row breaks {stop}"
+        rest = [b for b in bs if b not in stop]
+        assert len(rest) <= 1 and all(not block(b[3]) for b in rest), f"unlock breaks {bs}"
+        ul_ext += len(rest)
+        below = frozenset(p for x, (p, _) in c.items() if block(x) and x < 16 * STOP)
+        top = tuple(c[16 * STOP + k][0] for k in range(1, W + 1))
+        for t in seen.get(below, []):
+            assert sum(a != b for a, b in zip(t, top)) > 1, "two unlock one-break rows the dedup should merge"
+        seen.setdefault(below, []).append(top)
+um = re.search(r"^\[sum\] one-break stop rows: .*written after the partial dedup (\d+), (\d+) of them",
+               log("mc_ul"), re.M)
+assert um and int(um.group(1)) == len(ul[True]) and int(um.group(2)) == ul_ext, \
+    f"the unlock one-break line {um and um.groups()} vs the file: {len(ul[True])} rows, {ul_ext} band breaks"
+assert ul_ext, "no unlock one-break row used its band break: the check would prove nothing"
+assert re.search(r"^\[sum\] max_partials 100: reached", log("mc_ul"), re.M), "--max_partials 100 not reached"
 print(f"ok: --cap_top closes every filled row-14 cell ({capped} cap cells over {len(kc)} boards); "
       f"K=2 writes exactly the K=0 boards filling 2 columns (found {found('mc_k0')} -> "
       f"{found('mc_k2')}); {nd.group(1)} near-dups dropped; random edges: {len(rb)} boards, "
       f"{c0} column-0 edges, exhausted colour {xm.group(1)}; score lines recount; "
-      f"{len(pr)} one-break rows, {ext_b} with an extension break")
+      f"{len(pr)} one-break rows, {ext_b} with an extension break; unlock 3,9: {len(ul[False])} boards, "
+      f"{len(ul[True])} one-break rows, {ul_ext} with a band break")
 EOF
 }
 # =============================================================================

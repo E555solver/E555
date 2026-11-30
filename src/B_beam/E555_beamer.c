@@ -177,16 +177,28 @@ static bool     g_top_dedup       = true;
    its column 1 can no longer be stacked to row 14, and a stop-row cell of
    columns 2..K whose top nothing can sit on. Set from K; see col_reach. */
 static bool     g_col_check       = false;
-/* --backtrack_unlock_right R (0 = off): the backtracker's board is the block
-   rows 0..S x columns 0..W, W = 15-R. Each root gives back columns W+1..15 of
-   rows 1..N, rows N+1..S are searched over columns 1..W only, and the layered
-   extension (layer_extend) grows the band around the block. g_last_inner is
-   the last column a searched row fills (W; 14 when off) and g_block_mask the
-   columns a written board carries up to the stop row (all of them when off),
-   so the default path reads the values it always did. */
+/* --backtrack_unlock_right H,U (H = 0: off): the backtracker's board is the
+   block of rows 0..U-1 whole and rows U..S x columns 0..W, W = 15-H. A root
+   gives back columns W+1..15 of its rows U..N (none when U > N), rows N+1..S
+   are searched over columns 1..W from row U on and whole below it, and the
+   layered extension (layer_extend) grows the band around the block. U defaults
+   to N+1; U = 0 also gives back row 0's band part. g_last_inner is the last
+   column a narrow row fills (W; 14 when off) and g_block_mask the columns a
+   narrow row carries (all of them when off); last_inner(r) and block_mask(r)
+   give a row's own, so the default path reads the values it always did. */
 static uint32_t g_unlock_right    = 0;
+static uint32_t g_unlock_row      = 0;
+static bool     g_unlock_row_set  = false;
+static uint32_t g_unlock_noop     = 0;     /* H of an unlock row above the stop row: off */
 static int      g_last_inner      = EDGE_LEN;
 static uint16_t g_block_mask      = ROWMASK_FULL;
+static inline bool unlock_narrow(int r) { return g_unlock_right && r >= (int)g_unlock_row; }
+static inline int  last_inner(int r) { return unlock_narrow(r) ? g_last_inner : EDGE_LEN; }
+static inline uint16_t block_mask(int r) { return unlock_narrow(r) ? g_block_mask : ROWMASK_FULL; }
+/* Is cell (r, c) in the block (the searched board up to the stop row)? */
+static inline bool unlock_in_block(int r, int c) {
+    return r <= (int)g_stop_row && (!unlock_narrow(r) || c <= g_last_inner);
+}
 /* --clue_corners: the backtracker pins the row-13 clues too (bt_band_pins). */
 static bool     g_band_pins       = false;
 static bool     g_cap_top_set     = false;
@@ -292,6 +304,16 @@ static uint32_t g_samples          = 1;   /* --samples: random borders to try un
 static double   g_config_time_sec  = 600.0;
 static double   g_max_wall_sec     = 0.0;
 static uint64_t g_max_partials     = 0;   /* reported-board budget; 0 = unlimited */
+/* --max_partials N (0 = off): its own cap on the partials written to the
+   _partial*.csv files (under --end_dive, on the one-break boards dived), which
+   --max_emitted then leaves out. Past it a partial is dropped
+   (g_partial_dropped) and the backtracker stops looking for one-break rows
+   (g_partials_full). */
+static uint64_t g_partial_cap      = 0;
+static uint64_t g_partial_dropped  = 0;
+static int      g_partials_full    = 0;
+/* The partials --max_emitted counts: all of them, or none under --max_partials. */
+static inline uint64_t partials_in_budget(void);
 static long     g_top_bottoms      = 10;    /* leading bottoms per border row (<1 = all) */
 static long     g_top_columns      = 12;    /* leading left columns per bottom (<1 = all) */
 /* Selection temperature for the border ranks themselves, the same Gumbel knob
@@ -374,6 +396,9 @@ static uint64_t   g_solution_idx = 0;
 static bool g_incomplete_top = false;
 static inline bool beam_partials(void) { return g_incomplete_top && !g_backtrack_row; }
 static inline bool bt_breaks(void)     { return g_incomplete_top && g_backtrack_row; }
+/* The stop-row cells a one-break board's dedup keys cover: columns 1..15, or
+   1..W under --backtrack_unlock_right (the stop row ends at column W). */
+static inline int  brk_keys_n(void)     { return g_unlock_right ? g_last_inner : EDGE_LEN + 1; }
 
 #define PARTMASK_B ((uint16_t)0x07C1u)  /* col 0 + cols 6..10 */
 _Static_assert((ROWMASK_AB & PARTMASK_B) == PARTMASK_B
@@ -401,6 +426,15 @@ static size_t    g_pdedup_sz = 0, g_pdedup_n = 0;
 static size_t g_partial_count = 0;      /* this configuration, all kinds */
 static size_t g_part_count[PART_N];     /* this configuration by kind */
 static size_t g_partial_total = 0;      /* whole run, all kinds */
+static inline uint64_t partials_in_budget(void) { return g_partial_cap ? 0 : (uint64_t)g_partial_total; }
+/* Is --max_partials spent? Then the partial is dropped (counted). In the
+   emission critical section or under g_bt.commit only. */
+static inline bool partial_cap_drop(void) {
+    if (!g_partial_cap || (uint64_t)g_partial_total < g_partial_cap) return false;
+    g_partial_dropped++;
+    __atomic_store_n(&g_partials_full, 1, __ATOMIC_RELAXED);
+    return true;
+}
 static size_t g_part_total[PART_N];     /* whole run by kind */
 
 static volatile sig_atomic_t g_stop = 0;
@@ -455,7 +489,7 @@ static bool g_budget_hit = false;
 static bool partials_budget_spent(void) {
     /* With --end_dive the budget caps the sorted dived output instead. */
     if (g_max_partials == 0 || g_stop || g_end_dive) return false;
-    if (g_stats.emitted_total + (uint64_t)g_partial_total < g_max_partials) return false;
+    if (g_stats.emitted_total + partials_in_budget() < g_max_partials) return false;
     g_budget_hit = true;
     g_stop = 1;
     return true;
@@ -464,7 +498,7 @@ static void partials_budget_announce(void) {
     if (!g_budget_hit) return;
     g_budget_hit = false;
     printf("[sweep] max_emitted reached (%" PRIu64 " boards reported).\n",
-           g_stats.emitted_total + (uint64_t)g_partial_total);
+           g_stats.emitted_total + partials_in_budget());
     fflush(stdout);
 }
 
@@ -627,10 +661,10 @@ static void commit_row(BeamEntry *p, int row, const RowChoice *rc) {
 
 }
 
-/* A backtracker row: the whole row, or columns 1..W under --backtrack_unlock_right. */
+/* A backtracker row: the whole row, or columns 1..W from the unlock row on. */
 static inline void bt_commit(BeamEntry *p, int row, const RowChoice *rc) {
-    if (g_unlock_right) commit_row_narrow(p, row, rc);
-    else                commit_row(p, row, rc);
+    if (unlock_narrow(row)) commit_row_narrow(p, row, rc);
+    else                    commit_row(p, row, rc);
 }
 
 /* Color parity: every inner color's surplus must be non-negative, and even
@@ -1131,7 +1165,9 @@ static inline int exin_ok(const BeamEntry *t, int W, int row) {
         g_exin.left_s[left]++;
         return -1;
     }
-    if (exin_left4(g_exin_call, t) > g_last_inner * (S - row) + g_exin_tolS) return EXIN_CUT_CARRY;
+    int cells = 0;                            /* inner cells rows row+1..S still fill */
+    for (int r = row + 1; r <= S; r++) cells += last_inner(r);
+    if (exin_left4(g_exin_call, t) > cells + g_exin_tolS) return EXIN_CUT_CARRY;
     if (g_exin_tol[row] >= 0 && exin_worst(t, W, row, NULL) > g_exin_tol[row]) return EXIN_CUT_RES;
     return -1;
 }
@@ -1415,7 +1451,7 @@ static uint64_t board_fingerprint(const RowChoice rows[EDGE_LEN], int depth) {
     uint64_t fp = 14695981039346656037ULL;
     for (int r = 0; r <= depth; r++)
         for (int c = 0; c < PUZZLE_SIDE; c++) {
-            if (!((g_block_mask >> c) & 1u)) continue;   /* a band column: never read */
+            if (!((block_mask(r) >> c) & 1u)) continue;  /* a band column: never read */
             uint16_t pid; uint8_t rot; board_cell(rows, r, c, &pid, &rot);
             fp ^= pid; fp *= prime; fp ^= rot; fp *= prime;
         }
@@ -1483,7 +1519,7 @@ static inline char *u32a(char *p, uint32_t v) {
    top row is empty, which is what makes an attached row-13 clue isolated, and
    so is every band column under --backtrack_unlock_right. */
 static inline bool cell_is_placed(int r, int c, int row, uint16_t colmask) {
-    if (r < 0 || r > row || !((g_block_mask >> c) & 1u)) return false;
+    if (r < 0 || r > row || !((block_mask(r) >> c) & 1u)) return false;
     return (r < row) || ((colmask >> c) & 1u) != 0;
 }
 
@@ -1561,7 +1597,7 @@ static void board_arrays(const RowChoice rows[EDGE_LEN], int row, uint16_t colma
                          uint32_t pos[NUM_PIECES], uint32_t rot_arr[NUM_PIECES]) {
     for (int i = 0; i < NUM_PIECES; i++) { pos[i] = 999; rot_arr[i] = 0; }
     for (int r = 0; r <= row; r++) {
-        uint16_t m = ((r == row) ? colmask : ROWMASK_FULL) & g_block_mask;
+        uint16_t m = ((r == row) ? colmask : ROWMASK_FULL) & block_mask(r);
         for (int c = 0; c < PUZZLE_SIDE; c++) {
             if (!((m >> c) & 1u)) continue;
             uint16_t pid; uint8_t rot; board_cell(rows, r, c, &pid, &rot);
@@ -1707,7 +1743,7 @@ static void emit_incomplete(const BeamCtx *ctx, const BeamEntry *parent,
 
     #pragma omp critical(e555_incomplete)
     {
-        if (*fp && partial_dedup_accept(keys, n)) {
+        if (*fp && partial_dedup_accept(keys, n) && !partial_cap_drop()) {
             g_part_total[kind]++;
             g_part_count[kind]++;
             g_partial_count++;
@@ -3647,8 +3683,8 @@ static uint32_t select_roots(BeamCtx *ctx, uint32_t kept, uint32_t beam_n, int r
     return n;
 }
 
-/* --backtrack_unlock_right: candidates that differed only in the columns their
-   rows give back are now the same board, and would repeat the same search. The
+/* --backtrack_unlock_right (unlock row U <= N): candidates that differed only
+   in the columns their rows U..N give back are now the same board, and would repeat the same search. The
    first of each, in rank order, stays in ctx->keep[0..kept) (compacted in
    place); the count left is returned and the repeats go to *repeats. The
    fingerprints are computed in parallel and inserted serially in rank order,
@@ -3670,8 +3706,10 @@ static bool root_same(const BeamCtx *ctx, const BeamEntry *beam, uint32_t a, uin
     RowChoice ra[EDGE_LEN], rb[EDGE_LEN];
     root_rows(ctx, beam, a, N, ra);
     root_rows(ctx, beam, b, N, rb);
-    for (int r = 1; r <= N; r++)
-        if (memcmp(ra[r].ci, rb[r].ci, (size_t)g_last_inner * sizeof ra[r].ci[0])) return false;
+    for (int r = 1; r <= N; r++) {
+        if (memcmp(ra[r].ci, rb[r].ci, (size_t)last_inner(r) * sizeof ra[r].ci[0])) return false;
+        if (!unlock_narrow(r) && ra[r].rterm != rb[r].rterm) return false;
+    }
     return true;
 }
 
@@ -3687,8 +3725,10 @@ static uint32_t unique_roots(BeamCtx *ctx, const BeamEntry *beam, uint32_t kept,
         RowChoice rows[EDGE_LEN];
         root_rows(ctx, beam, pi, N, rows);
         uint64_t fp = 14695981039346656037ULL ^ ctx->pool[pi].flags;
-        for (int r = 1; r <= N; r++)
-            for (int c = 0; c < g_last_inner; c++) { fp ^= rows[r].ci[c]; fp *= 1099511628211ULL; }
+        for (int r = 1; r <= N; r++) {
+            for (int c = 0; c < last_inner(r); c++) { fp ^= rows[r].ci[c]; fp *= 1099511628211ULL; }
+            if (!unlock_narrow(r)) { fp ^= rows[r].rterm; fp *= 1099511628211ULL; }
+        }
         g_root_fp[i] = fp ? fp : 1;
     }
     size_t sz = 4;
@@ -4433,9 +4473,10 @@ static inline int ext_columns(const Ext *x, int stop) {
 
 /* -- The layered extension (--backtrack_unlock_right) ------------------------ *
 
-   The stop-row board is the block rows 0..S x columns 0..W; everything else is
-   the band. The extension grows the band in L-shaped layers hugging the block,
-   along one fixed path: layer k goes up column W+k from row 0 to row S+k, then
+   The stop-row board is the block, rows 0..U-1 whole and rows U..S x columns
+   0..W; everything else is the band. The extension grows the band in L-shaped
+   layers hugging the block, along one fixed path: layer k goes up column W+k
+   from row U (the unlock row) to row S+k, then
    left along row S+k to column 0 (an arm past column or row 15 is left out),
    and the next layer starts again at row 0. Every cell takes an unused piece
    that matches each placed neighbour -- an inner piece inside, an edge with its
@@ -4473,18 +4514,18 @@ static uint16_t g_rb_bucket[NUM_COLORS_TOTAL][NUM_COLORS_TOTAL][MAX_LB_BUCKET];
 static uint8_t  g_rb_count[NUM_COLORS_TOTAL][NUM_COLORS_TOTAL];
 
 static void lx_path_build(LxPath *P, int orient) {
-    const int S = (int)g_stop_row, W = g_last_inner;
+    const int S = (int)g_stop_row, W = g_last_inner, U = (int)g_unlock_row;
     bool clue[NUM_PIECES] = { false };
     if (orient >= 0 && (g_clue_mask & CLUE_CORNERS))
         for (int k = 1; k < CLUE_N; k++) {
             const ClueCell *cc = &g_clue[orient][k];
-            if (cc->row > S || cc->col > W) clue[cc->row * PUZZLE_SIDE + cc->col] = true;
+            if (!unlock_in_block(cc->row, cc->col)) clue[cc->row * PUZZLE_SIDE + cc->col] = true;
         }
     P->n = 0; P->nlayers = 0; P->done[0] = 0;
     for (int k = 1; W + k <= PUZZLE_SIDE - 1 || S + k <= PUZZLE_SIDE - 1; k++) {
         const int c = W + k, r = S + k;
         if (c <= PUZZLE_SIDE - 1)
-            for (int y = 0; y <= (r < PUZZLE_SIDE - 1 ? r : PUZZLE_SIDE - 1); y++)
+            for (int y = U; y <= (r < PUZZLE_SIDE - 1 ? r : PUZZLE_SIDE - 1); y++)
                 if (!clue[y * PUZZLE_SIDE + c]) P->cell[P->n++] = (uint8_t)(y * PUZZLE_SIDE + c);
         if (r <= PUZZLE_SIDE - 1)
             for (int x = (c - 1 < PUZZLE_SIDE - 1 ? c - 1 : PUZZLE_SIDE - 1); x >= 0; x--)
@@ -4540,6 +4581,14 @@ typedef struct {
     int      best;
     uint64_t nodes, cap;
     Ext     *out;
+    /* The second pass (--incomplete_top, lx_phase2): path cells 0..force_n-1
+       replay the first pass's pieces (fpid, frot), and one joint may break at
+       a depth >= brk_from (brk_at: the depth it broke at, -1 none; best_brk:
+       the best prefix's). */
+    bool     brk_on;
+    int      force_n, brk_from, brk_at, best_brk;
+    uint16_t fpid[NUM_PIECES];
+    uint8_t  frot[NUM_PIECES];
 } LxCtx;
 
 static void lx_dfs(LxCtx *e, int d);
@@ -4566,9 +4615,26 @@ static inline void lx_try_cat(LxCtx *e, int d, int x, const uint8_t need[4], int
     lx_try(e, d, x, need, o->piece_id, o->rotation, f);
 }
 
+/* The second pass's break: the piece shows every colour `need` asks for but
+   exactly one, and the path goes on with that joint broken. */
+static inline void lx_try_brk(LxCtx *e, int d, int x, const uint8_t need[4],
+                              uint16_t pid, uint8_t rot, const uint8_t f[4]) {
+    int miss = 0;
+    for (int s = 0; s < 4; s++) miss += need[s] != LX_EMPTY && need[s] != f[s];
+    if (miss != 1) return;
+    e->brk_at = d;
+    lx_try(e, d, x, f, pid, rot, f);      /* f as need: the miss is the point */
+    e->brk_at = -1;
+}
+
+static inline bool lx_may_break(const LxCtx *e, int d) {
+    return e->brk_on && e->brk_at < 0 && d >= e->brk_from && d >= e->force_n;
+}
+
 static void lx_dfs(LxCtx *e, int d) {
     if (d > e->best) {
         e->best = d;
+        e->best_brk = e->brk_at;
         memcpy(e->out->ci, e->pid, (size_t)d * sizeof e->pid[0]);
         memcpy(e->out->rot, e->rot, (size_t)d);
     }
@@ -4581,6 +4647,12 @@ static void lx_dfs(LxCtx *e, int d) {
         c == 0 ? 0 : e->face[x - 1][1] };
     const int kind = g_lx_kind[x];
     const int full = e->path->n;
+    if (d < e->force_n) {                 /* the second pass replays the first's prefix */
+        uint8_t f[4];
+        for (int s = 0; s < 4; s++) f[s] = (uint8_t)seed_side(e->fpid[d], e->frot[d], s);
+        lx_try(e, d, x, need, e->fpid[d], e->frot[d], f);
+        return;
+    }
     if (kind >= LX_CORNER) {
         const int j = kind - LX_CORNER;
         for (int k = 0; k < g_lx_corner_n[j] && e->best < full; k++)
@@ -4602,13 +4674,62 @@ static void lx_dfs(LxCtx *e, int d) {
     } else {
         for (int i = 0; i < g_cat_count && e->best < full; i++) lx_try_cat(e, d, x, need, i);
     }
+    /* The one break, after every matched piece: any piece of the cell's kind
+       that misses exactly one of the faces around it. */
+    if (!lx_may_break(e, d)) return;
+    if (kind >= LX_CORNER) {
+        const int j = kind - LX_CORNER;
+        for (int k = 0; k < g_lx_corner_n[j] && e->best < full; k++)
+            lx_try_brk(e, d, x, need, g_lx_corner[j][k].pid, g_lx_corner[j][k].rot, g_lx_corner[j][k].f);
+    } else if (kind >= LX_EDGE) {
+        const int s = kind - LX_EDGE;
+        for (int k = 0; k < g_lx_edge_n[s] && e->best < full; k++)
+            lx_try_brk(e, d, x, need, g_lx_edge[s][k].pid, g_lx_edge[s][k].rot, g_lx_edge[s][k].f);
+    } else {
+        for (int i = 0; i < g_cat_count && e->best < full; i++) {
+            const Oriented *o = &g_cat[i];
+            const uint8_t f[4] = { o->top, o->right, o->bottom, o->left };
+            lx_try_brk(e, d, x, need, o->piece_id, o->rotation, f);
+        }
+    }
+}
+
+/* The second pass (--incomplete_top): the first, break-free, reached depth
+   d0 = e->best along the path into out and completed layers 1..need (pK path
+   cells). Keep its first pK cells, search everything after them again,
+   exhaustively and with a fresh node budget, and let one joint break at any
+   depth >= d0: every prefix that gets as far as the first pass tries every
+   piece at the cell where it is stuck. The deeper result wins; on a tie the
+   first pass's. Returns whether the node cap cut this pass short. */
+static bool lx_phase2(LxCtx *e, Ext *out, int need) {
+    const LxPath *P = e->path;
+    const int pK = P->done[need], d0 = e->best;
+    if (d0 >= P->n || d0 < pK) return false;
+    memcpy(e->fpid, out->ci, (size_t)pK * sizeof e->fpid[0]);
+    memcpy(e->frot, out->rot, (size_t)pK);
+    static _Thread_local Ext tmp;
+    e->out = &tmp;
+    e->best = 0; e->nodes = 0;
+    e->brk_on = true; e->force_n = pK; e->brk_from = d0 > pK ? d0 : pK; e->brk_at = -1;
+    lx_dfs(e, 0);
+    const bool cut = e->best < P->n && e->nodes >= e->cap;
+    e->out = out;
+    if (e->best > d0 && e->best_brk >= 0) {
+        memcpy(out->ci, tmp.ci, (size_t)e->best * sizeof out->ci[0]);
+        memcpy(out->rot, tmp.rot, (size_t)e->best);
+        out->brk = (int16_t)P->cell[e->best_brk];
+    } else {
+        e->best = d0;
+    }
+    return cut;
 }
 
 /* Extend the stop-row board rows[0..stop] (orientation orient) along its path
-   into out; *layers gets the whole layers it fills. Returns whether the node
-   cap cut the search short. */
+   into out; *layers gets the whole layers it fills. brk_need >= 0 runs the
+   second pass (lx_phase2) when the first completes layers 1..brk_need.
+   Returns whether the node cap cut the search short. */
 static bool layer_extend(const RowChoice rows[EDGE_LEN], int stop, int orient,
-                         Ext *out, int *layers) {
+                         Ext *out, int *layers, int brk_need) {
     out->n = 0; out->raw = true; out->cap.n = 0; out->brk = -1;
     *layers = 0;
     const LxPath *P = &g_lx_path[orient + 1];
@@ -4624,11 +4745,14 @@ static bool layer_extend(const RowChoice rows[EDGE_LEN], int stop, int orient,
         for (int d = 0; d < 4; d++) e.face[pos[p]][d] = (uint8_t)seed_side((uint32_t)p, rot[p], d);
     }
     e.path = P; e.best = 0; e.nodes = 0; e.cap = ext_cap(); e.out = out;
+    e.brk_on = false; e.force_n = 0; e.brk_from = 0; e.brk_at = -1; e.best_brk = -1;
     lx_dfs(&e, 0);
+    bool cut = e.best < P->n && e.nodes >= e.cap;
+    if (brk_need >= 0 && brk_need <= P->nlayers) cut = lx_phase2(&e, out, brk_need) || cut;
     out->n = (uint16_t)e.best;
     for (int k = 0; k < e.best; k++) out->cell[k] = P->cell[k];
     while (*layers < P->nlayers && P->done[*layers + 1] <= e.best) (*layers)++;
-    return e.best < P->n && e.nodes >= e.cap;
+    return cut;
 }
 
 /* -- The column check (--backtrack_min_col K >= 1) --------------------------- *
@@ -5045,15 +5169,19 @@ static void bt_out_push(BtNode *o, BtCtx *x, int stop, bool brk) {
     const int orient = ENTRY_HAS_ORIENT(t) ? (int)ENTRY_ORIENT(t) : -1;
     Ext ext;
     int layers = 0;
+    /* --incomplete_top: the extension's second pass, with one break, for
+       one-break stop rows and, when the dives add breaks anyway, every board. */
+    const bool ext_brk = bt_breaks() && (brk || g_end_dive);
     if (g_unlock_right) {
-        /* K = --backtrack_min_col band columns may stay open: layers 1..R-K must be whole. */
-        if (layer_extend(x->rows, stop, orient, &ext, &layers)) x->ext_nodes_cap++;
-        if (layers < (int)(g_unlock_right - g_bt_min_col)) { x->cut_mincol++; return; }
+        /* K = --backtrack_min_col band columns may stay open: layers 1..H-K must be whole. */
+        const int need = (int)(g_unlock_right - g_bt_min_col);
+        if (layer_extend(x->rows, stop, orient, &ext, &layers, ext_brk ? need : -1)) x->ext_nodes_cap++;
+        if (layers < need) {
+            if (brk) x->brk_mincol++; else x->cut_mincol++;
+            return;
+        }
     } else {
-        /* --incomplete_top: the extension's second pass, with one break, for
-           one-break stop rows and, when the dives add breaks anyway, every
-           board. */
-        const int brk_K = (bt_breaks() && (brk || g_end_dive)) ? (int)g_bt_min_col : -1;
+        const int brk_K = ext_brk ? (int)g_bt_min_col : -1;
         if (extend_board(t->used, t->rtop, stop, orient, &ext, brk_K)) x->ext_nodes_cap++;
         if (g_bt_min_col && ext_columns(&ext, stop) < (int)g_bt_min_col) {
             if (brk) x->brk_mincol++; else x->cut_mincol++;
@@ -5076,8 +5204,8 @@ static void bt_out_push(BtNode *o, BtCtx *x, int stop, bool brk) {
            below it, and the text line -- or, under --end_dive, the slot its
            own dive batch takes. */
         uint16_t seq[EDGE_LEN + 1];
-        for (int c = 1; c < PUZZLE_SIDE; c++) { uint8_t rt; board_cell(x->rows, stop, c, &seq[c - 1], &rt); }
-        partial_keys(x->lvl[stop - 1].used, PART_BRK, orient, seq, EDGE_LEN + 1,
+        for (int c = 1; c <= brk_keys_n(); c++) { uint8_t rt; board_cell(x->rows, stop, c, &seq[c - 1], &rt); }
+        partial_keys(x->lvl[stop - 1].used, PART_BRK, orient, seq, brk_keys_n(),
                      &o->pkey[(size_t)o->n * (EDGE_LEN + 1)]);
         o->sc[o->n] = 0;
         const int len = g_end_dive
@@ -5172,10 +5300,10 @@ static void bt_close_row(BtCtx *x, int row) {
     if (g_corners_on && !bt_corners_ok(x, row, t)) { x->cut_corner++; return; }
     if (g_exhaust_inner) {
         x->exin_ck[row]++;
-        const int why = exin_ok(t, g_last_inner, row);
+        const int why = exin_ok(t, last_inner(row), row);
         if (why >= 0) { x->cut_exhaust++; x->exin_cut[why][row]++; return; }
         double mean;
-        (void)exin_worst(t, g_last_inner, row, &mean);
+        (void)exin_worst(t, last_inner(row), row, &mean);
         x->exin_res[row] += mean; x->exin_resn[row]++;
         if (g_blackwood) x->bw_q[row] += bw_count(t, row);
     }
@@ -5263,7 +5391,8 @@ static bool bt_top_fits(BtCtx *x, int row, int c, int B) {
 /* --incomplete_top: may stop-row column `col` take the row's one break? */
 static inline bool bt_may_break(const BtCtx *x, int row, int col) {
     return bt_breaks() && x->brk_col < 0 && (uint32_t)row == g_stop_row
-        && col > (int)g_bt_min_col;
+        && col > (g_unlock_right ? 0 : (int)g_bt_min_col)
+        && !__atomic_load_n(&g_partials_full, __ATOMIC_RELAXED);
 }
 
 /* Fill column `col` of row `row`, whose left neighbour exposes colour L. */
@@ -5292,8 +5421,8 @@ static void bt_cell(BtCtx *x, int row, int col, int L) {
     const int B = x->lvl[row - 1].rtop[col];
     RowChoice *mv = &x->rows[row];
     uint64_t *used = x->used[row];
-    if (col > g_last_inner) {
-        /* --backtrack_unlock_right: the row ends at column W, before the band. */
+    if (col > last_inner(row)) {
+        /* --backtrack_unlock_right: a narrow row ends at column W, before the band. */
         if (col != PUZZLE_SIDE - 1) { bt_close_row(x, row); return; }
         if (L < 0 || L >= NUM_COLORS_TOTAL) return;
         for (int kt = 0; kt < g_edge_term_by_left_n[L]; kt++) {
@@ -5382,7 +5511,7 @@ static void bt_set_pins(BtCtx *x, int row, const int pin_idx[3], const int pin_k
     for (int s = 0; s < 3; s++) {
         if (pin_idx[s] < 0) continue;
         int c = 1 + s * CHAIN_LEN + pin_idx[s];
-        if (c > g_last_inner) continue;       /* a band column: never searched */
+        if (c > last_inner(row)) continue;    /* a band column: never searched */
         x->pin_kind[row][c] = (int8_t)pin_kind[s];
         x->pin_val[row][c]  = pin_val[s];
     }
@@ -5397,19 +5526,19 @@ static void bt_set_pins(BtCtx *x, int row, const int pin_idx[3], const int pin_k
    is, so a pinned cell is its only place. */
 static void bt_band_pins(BtCtx *x, int row, int orient) {
     if (!g_band_pins || orient < 0) return;
-    const int S = (int)g_stop_row, W = g_last_inner;
+    const int W = g_last_inner;
     for (int k = CLUE_TOP_LEFT; k <= CLUE_TOP_RIGHT; k++) {
         const ClueCell *cc = &g_clue[orient][k];
         const int r = cc->row, c = cc->col;
-        const bool in_block = r <= S && c <= W;
+        const bool in_block = unlock_in_block(r, c);
         const Oriented *o = &g_cat[g_clue_ci[orient][k]];
         if (in_block && row == r) {
             x->pin_kind[row][c] = PIN_PIECE;
             x->pin_val[row][c]  = g_clue_ci[orient][k];
-        } else if (row == r - 1 && c <= W) {
+        } else if (row == r - 1 && unlock_in_block(row, c)) {
             x->pin_kind[row][c] = PIN_TOPCOLOR;
             x->pin_val[row][c]  = o->bottom;
-        } else if (!in_block && row == r && c == W + 1) {
+        } else if (!in_block && row == r && unlock_narrow(r) && c == W + 1) {
             x->pin_kind[row][c - 1] = PIN_RIGHTCOLOR;
             x->pin_val[row][c - 1]  = o->left;
         }
@@ -5482,7 +5611,8 @@ static void brk_row_written(int score) {
    below the stop row, at most one stop-row cell different), then the file or
    the dive queue. */
 static void bt_emit_break(const BtNode *o, uint32_t i, size_t end) {
-    if (!partial_dedup_accept(&o->pkey[(size_t)i * (EDGE_LEN + 1)], EDGE_LEN + 1)) return;
+    if (!partial_dedup_accept(&o->pkey[(size_t)i * (EDGE_LEN + 1)], brk_keys_n())) return;
+    if (partial_cap_drop()) return;       /* under --end_dive: the first N are dived */
     g_part_total[PART_BRK]++; g_part_count[PART_BRK]++; g_partial_count++;
     if (o->eb[i]) g_bt_run.ext_brk_part++;
     const uint64_t sol_idx = g_partial_total++;
@@ -5538,7 +5668,7 @@ static void bt_emit_node(const BtNode *o, uint64_t *boards) {
    output instead and never stops the search. */
 static inline bool bt_budget_spent(void) {
     return g_max_partials && !g_end_dive
-        && g_stats.emitted_total + (uint64_t)g_partial_total >= g_max_partials;
+        && g_stats.emitted_total + partials_in_budget() >= g_max_partials;
 }
 
 /* Write root r -- or, once the budget is spent, drop it: the written count then
@@ -5589,9 +5719,9 @@ static void bt_run_job(BtCtx *x, const BtJob *j) {
     collect_rows(g_bt.ctx, &g_bt.beam[pe->parent], x->rows);
     x->rows[N] = pe->mv;
     BeamEntry *r = &x->lvl[N];
-    if (g_unlock_right) {                 /* rows 1..N give back columns W+1..15 */
+    if (g_unlock_right && g_unlock_row <= (uint32_t)N) {   /* rows U..N give back columns W+1..15 */
         *r = g_bt.border;
-        for (int row = 1; row <= N; row++) commit_row_narrow(r, row, &x->rows[row]);
+        for (int row = 1; row <= N; row++) bt_commit(r, row, &x->rows[row]);
     } else {
         *r = g_bt.beam[pe->parent];
         commit_row(r, N, &pe->mv);
@@ -5673,7 +5803,7 @@ static void backtrack_emit(BeamCtx *ctx, const BeamEntry *beam, uint32_t kept,
     memset(g_bt.slot, 0, (size_t)g_bt.win * sizeof *g_bt.slot);
     g_bt.ctx = ctx; g_bt.beam = beam; g_bt.N = N; g_bt.kept = kept;
     g_bt.deadline = deadline;
-    if (g_unlock_right) beam_init_border(&g_bt.border, g_cur_bottom, g_cur_left);
+    if (g_unlock_right && g_unlock_row <= (uint32_t)N) beam_init_border(&g_bt.border, g_cur_bottom, g_cur_left);
     g_bt.qhead = g_bt.qn = 0;
     g_bt.next = g_bt.cursor = 0;
     g_bt.abort = false;
@@ -5898,7 +6028,7 @@ static BeamResult beam_search_config(BeamCtx *ctx, Scratch **scratch,
                             : dedup_and_rank(ctx, pool_n, nt);
         g_stats.row_retained[row] += kept;
         uint64_t root_rep = 0;
-        if (bt_row && g_unlock_right) {
+        if (bt_row && g_unlock_right && g_unlock_row <= g_backtrack_row) {
             kept = unique_roots(ctx, cur, kept, row, nt, &root_rep);
             g_bt_run.root_rep += root_rep; g_bt_run.cfg_root_rep = root_rep;
         }
@@ -6266,8 +6396,10 @@ static void print_summary(double wall_total, double init_s, double sweep_s) {
             printf(" r%d:%s", r, fmt_cnt(b1, sizeof b1, g_bt_run.fill[r]));
         printf("\n");
         if (g_unlock_right) {
-            printf("[sum] unlock_right %u: block rows 0..%u x columns 0..%d; %s roots searched, ",
-                   g_unlock_right, g_stop_row, g_last_inner, fmt_cnt(b1, sizeof b1, g_bt_run.roots));
+            printf("[sum] unlock_right %u,%u: block rows 0..%u x columns 0..%d", g_unlock_right,
+                   g_unlock_row, g_stop_row, g_last_inner);
+            if (g_unlock_row > 0) printf(" (rows 0..%u whole)", g_unlock_row - 1);
+            printf("; %s roots searched, ", fmt_cnt(b1, sizeof b1, g_bt_run.roots));
             printf("%s repeats dropped", fmt_cnt(b1, sizeof b1, g_bt_run.root_rep));
             if (mincol_cuts())
                 printf("; %s boards short of layer %u", fmt_cnt(b1, sizeof b1, g_bt_run.cut_mincol),
@@ -6318,6 +6450,10 @@ static void print_summary(double wall_total, double init_s, double sweep_s) {
         for (int k = 0; k < PART_N; k++)
             printf("%s%s %zu", k ? ", " : "", g_part_name[k], g_part_total[k]);
         printf(")\n");
+        if (g_partial_cap)
+            printf("[sum] max_partials %" PRIu64 ": %s\n", g_partial_cap,
+                   g_partial_dropped ? "reached; the partials found after it were dropped"
+                                     : "not reached");
         if (bt_breaks() && g_end_dive) {
             printf("[sum] one-break boards dived, written %" PRIu64 ":", g_brk_written);
             int shown = 0;
@@ -6427,10 +6563,17 @@ static void print_summary(double wall_total, double init_s, double sweep_s) {
    now, so a killed run loses at most the configuration in flight. Edge pieces
    keep the side their rotations row deals them, unless edges are free or the
    --backtrack_unlock_right band has given the frame back. */
+/* What a dive batch may still write under --max_partials (-1: no cap of its
+   own); written is that batch kind's count so far. */
+static int64_t batch_room(uint64_t cap, uint64_t written) {
+    if (!g_partial_cap || !cap) return -1;
+    return written >= cap ? 0 : (int64_t)(cap - written);
+}
+
 static void dive_config(void) {
     dv_frame(!g_free_edges && !g_random_edges && !g_unlock_right);
     dv_run(g_board_id_str);
-    dv_flush(g_completions_fp);
+    dv_flush_max(g_completions_fp, batch_room(g_max_partials, dv_written() - g_brk_written));
     g_dive_cfg_best = dv_last_best();
     g_brk_cfg_written = 0; g_brk_cfg_best = -1;
     /* --incomplete_top with --backtrack_row: the one-break boards are a batch
@@ -6578,6 +6721,25 @@ static void verify_segment_enumerator(void) {
     if (bad) fatal("segment enumerator disagrees with the database");
 }
 
+/* A time flag's value: seconds, or a number followed by s, m, h or d. */
+static double parse_secs(const char *flag, const char *v) {
+    char *end;
+    const double x = strtod(v, &end);
+    double mul = 1.0;
+    if (end != v && *end && !end[1]) {
+        switch (*end) {
+            case 's': mul = 1.0;     end++; break;
+            case 'm': mul = 60.0;    end++; break;
+            case 'h': mul = 3600.0;  end++; break;
+            case 'd': mul = 86400.0; end++; break;
+            default: break;
+        }
+    }
+    if (end == v || *end || !(x >= 0.0))
+        fatal("%s expects seconds, or a number with s, m, h or d (90, 1.5m, 2h), got '%s'", flag, v);
+    return x * mul;
+}
+
 static void usage(const char *a0) {
     fprintf(stderr,
 "Usage: %s seed.txt rotation.csv [options]\n"
@@ -6631,20 +6793,23 @@ static void usage(const char *a0) {
 "  --backtrack_min_col K  write only boards whose extension fills columns 1..K whole;\n"
 "                         the search prunes what cannot (default 0)\n"
 "  --no_top_dedup         keep stop-row boards that nearly repeat the previous one\n"
-"  --backtrack_unlock_right R\n"
-"                         leave the right R columns (2..13) and the top as a band\n"
-"                         grown by the extension (default 0 = off; not with\n"
-"                         --lambda_corners, --free_top_clue, --cap_top). With\n"
+"  --backtrack_unlock_right H[,R]\n"
+"                         leave the right H columns (2..13) of rows R..S and the\n"
+"                         top as a band grown by the extension (default 0 = off;\n"
+"                         R defaults to the backtrack row + 1, so no beam piece is\n"
+"                         given back; 0 = every row; not with --lambda_corners,\n"
+"                         --free_top_clue, --cap_top). With\n"
 "                         --exhaust_inner_color: 3x the left columns, and the\n"
 "                         marked edges left to the band count against S:k;\n"
 "                         --blackwood's schedule holds on the beam rows only\n"
 "  --incomplete_top       also write stop-row boards with only two segments, or only\n"
 "                         segment B, of the stop row (<...>_partial*.csv); with\n"
 "                         --backtrack_row: stop rows with exactly one break in\n"
-"                         columns K+1..15 (<...>_partial.csv, dived on their own\n"
-"                         under --end_dive; not with --backtrack_unlock_right), and\n"
-"                         their extension searched again past column K with one\n"
-"                         break (every board's, under --end_dive)\n"
+"                         columns K+1..15, or 1..W under --backtrack_unlock_right\n"
+"                         (<...>_partial.csv, dived on their own under --end_dive),\n"
+"                         and their extension searched again past column K (or the\n"
+"                         layers K asks for) with one break (every board's, under\n"
+"                         --end_dive); see --max_partials\n"
 "  --beam_expand E        width multiplier late in the search (default 1)\n"
 "  --beam_expand_row R    row with the full E x K width (default 7)\n"
 "\n"
@@ -6725,10 +6890,15 @@ static void usage(const char *a0) {
 "  --tau_columns T        the same for the left columns (default 0)\n"
 "  --bail_columns N       leave a bottom after N columns in a row emit nothing\n"
 "                         (default 0 = never)\n"
-"  --time_limit S         per-configuration time budget in s (default 600)\n"
-"  --wall_time S          total time budget in s (default 0 = unlimited)\n"
+"  --time_limit T         per-configuration time budget (default 600); T is seconds,\n"
+"                         or a number with s, m, h or d: 90, 90s, 1.5m, 2h, 1d\n"
+"  --wall_time T          total time budget, as --time_limit (default 0 = unlimited)\n"
 "  --max_emitted N        stop after N written boards (the configuration in flight\n"
-"                         finishes; under --end_dive it caps the written boards)\n"
+"                         finishes; under --end_dive it caps the written boards);\n"
+"                         with --max_partials, perfect boards only\n"
+"  --max_partials N       write at most N --incomplete_top partials (the run goes\n"
+"                         on; under --end_dive, dive the first N one-break boards);\n"
+"                         default 0: no cap of their own, --max_emitted counts them\n"
 "  --resume               continue from <out_dir>/sweep_checkpoint.txt (same\n"
 "                         --start_row/--num_rows). SIGINT/SIGTERM finish the current\n"
 "                         configuration; a second signal kills\n"
@@ -6798,7 +6968,7 @@ static void print_cmd(const char *a0, const char *seed_path, const char *csv_pat
     if (!g_cap_top && !g_unlock_right) printf(" --cap_top 0");
     if (g_backtrack_row) printf(" --backtrack_row %u --backtrack_row_factor %u --extend_nodes %lld",
                                 g_backtrack_row, g_bt_factor, ext_nodes_arg());
-    if (g_unlock_right)  printf(" --backtrack_unlock_right %u", g_unlock_right);
+    if (g_unlock_right)  printf(" --backtrack_unlock_right %u,%u", g_unlock_right, g_unlock_row);
     if (g_bt_min_col || g_unlock_right) printf(" --backtrack_min_col %u", g_bt_min_col);
     if (g_backtrack_row && !g_top_dedup) printf(" --no_top_dedup");
     if (g_end_dive) printf(" --end_dive %u", g_end_dive);
@@ -6807,6 +6977,7 @@ static void print_cmd(const char *a0, const char *seed_path, const char *csv_pat
     if (g_end_dive && g_corners_on && g_corner_seeds != 4) printf(" --corner_seeds %d", g_corner_seeds);
     printf(" --time_limit %g --wall_time %g --max_emitted %" PRIu64 " --threads %d",
            g_config_time_sec, g_max_wall_sec, g_max_partials, g_nthreads);
+    if (g_partial_cap) printf(" --max_partials %" PRIu64, g_partial_cap);
     printf(" --out_dir %s", g_out_dir);
     if (g_prefix[0])     printf(" --prefix %s", g_prefix);
     if (g_db_file)       printf(" --db_file %s", g_db_file);
@@ -7086,11 +7257,19 @@ int main(int argc, char *argv[]) {
             g_bt_min_col = (uint32_t)v; g_min_col_set = true;
         }
         else if (!strcmp(argv[i], "--backtrack_unlock_right") && i+1 < argc) {
-            char *end; long v = strtol(argv[++i], &end, 10);
-            if (*end || v < 0 || v == 1 || v > EDGE_LEN - 1)
-                fatal("--backtrack_unlock_right expects 0 (off) or an integer in 2..%d, got '%s'",
+            char *end; long v = strtol(argv[++i], &end, 10), u = -1;
+            if (*end == ',') {
+                char *e2; u = strtol(end + 1, &e2, 10);
+                if (e2 == end + 1 || *e2 || u < 0 || u > PUZZLE_SIDE - 1) u = -2;
+                end = e2;
+            }
+            if (end == argv[i] || *end || u == -2 || v < 0 || v == 1 || v > EDGE_LEN - 1)
+                fatal("--backtrack_unlock_right expects H or H,R: H = 0 (off) or 2..%d right "
+                      "columns, R = 0..15 the first row that gives them back; got '%s'",
                       EDGE_LEN - 1, argv[i]);
             g_unlock_right = (uint32_t)v;
+            g_unlock_row_set = u >= 0;
+            if (u >= 0) g_unlock_row = (uint32_t)u;
         }
         else if (!strcmp(argv[i], "--free_top_clue"))             g_free_top_clue = true;
         else if (!strcmp(argv[i], "--no_top_dedup"))              g_top_dedup = false;
@@ -7213,9 +7392,15 @@ int main(int argc, char *argv[]) {
         else if (!strcmp(argv[i], "--bail_columns") && i+1 < argc) g_bail_columns = (uint32_t)atoi(argv[++i]);
         else if (!strcmp(argv[i], "--threads")     && i+1 < argc) g_nthreads = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--rng_seed")    && i+1 < argc) { unsigned long long s; if (!parse_u64_token(argv[++i], &s)) fatal("--rng_seed needs an integer"); g_master_seed = (uint64_t)s; g_seed_given = true; }
-        else if (!strcmp(argv[i], "--time_limit")  && i+1 < argc) g_config_time_sec = atof(argv[++i]);
-        else if (!strcmp(argv[i], "--wall_time")       && i+1 < argc) g_max_wall_sec = atof(argv[++i]);
+        else if (!strcmp(argv[i], "--time_limit")  && i+1 < argc) { g_config_time_sec = parse_secs(argv[i], argv[i + 1]); i++; }
+        else if (!strcmp(argv[i], "--wall_time")       && i+1 < argc) { g_max_wall_sec = parse_secs(argv[i], argv[i + 1]); i++; }
         else if (!strcmp(argv[i], "--max_emitted")     && i+1 < argc) g_max_partials = strtoull(argv[++i], NULL, 10);
+        else if (!strcmp(argv[i], "--max_partials")    && i+1 < argc) {
+            char *end; long long v = strtoll(argv[++i], &end, 10);
+            if (end == argv[i] || *end || v < 0)
+                fatal("--max_partials expects a whole number, 0 (off) or more, got '%s'", argv[i]);
+            g_partial_cap = (uint64_t)v;
+        }
         else if (!strcmp(argv[i], "--resume"))          resume = true;
         else if (!strcmp(argv[i], "--print_cmd"))       g_print_cmd = true;
         else if (!strcmp(argv[i], "--verbose"))         g_verbose = true;
@@ -7282,11 +7467,16 @@ int main(int argc, char *argv[]) {
     if (g_beam_expand_row < 2) fatal("--beam_expand_row must be >= 2");
     if (g_stop_row == 0 || g_stop_row > (uint32_t)MAX_DRILL_DEPTH)
         fatal("--stop_row must be in 1..%d (rows 14-15 belong to Stage C)", MAX_DRILL_DEPTH);
+    if (g_unlock_right && !g_backtrack_row_set)
+        fatal("--backtrack_unlock_right gives back columns of the rows the backtracker "
+              "searches%s: add --backtrack_row N", g_incomplete_top ? " (and so does its "
+              "--incomplete_top: a beam grown straight to the top is not unlocked)" : "");
+    /* The unlock row: by default the first backtracked row, so no piece the beam
+       placed is given back. Above the stop row nothing is given back: off. */
+    if (g_unlock_right && !g_unlock_row_set) g_unlock_row = g_backtrack_row + 1;
+    if (g_unlock_right && g_unlock_row > g_stop_row) { g_unlock_noop = g_unlock_right; g_unlock_right = 0; }
     if (g_unlock_right) {
         const int W = PUZZLE_SIDE - 1 - (int)g_unlock_right;
-        if (!g_backtrack_row_set)
-            fatal("--backtrack_unlock_right gives back columns from the backtrack row on: "
-                  "add --backtrack_row N");
         if (g_min_col_set && g_bt_min_col > g_unlock_right)
             fatal("--backtrack_min_col counts the band columns left open under "
                   "--backtrack_unlock_right %u: it must be in 0..%u", g_unlock_right, g_unlock_right);
@@ -7305,7 +7495,7 @@ int main(int argc, char *argv[]) {
                   "--backtrack_unlock_right the layered extension places the frame itself");
         g_cap_top = false;
         if (g_clue_mask & CLUE_CORNERS) {
-            if (W < 13 && g_backtrack_row < 2)
+            if (W < 13 && g_unlock_row <= 2 && g_backtrack_row < 2)
                 fatal("--backtrack_unlock_right %u with --clue_corners needs --backtrack_row 2 or "
                       "more: the (2,13) clue goes home in the band, so the beam must place the "
                       "cell beside it", g_unlock_right);
@@ -7321,10 +7511,9 @@ int main(int argc, char *argv[]) {
         if (g_bt_min_col && !g_extend_nodes && !g_unlock_right)
             fatal("--backtrack_min_col %u needs the extension: --extend_nodes 0 turns it off",
                   g_bt_min_col);
-        if (g_incomplete_top && g_unlock_right)
-            fatal("--incomplete_top with --backtrack_row breaks the stop row once in "
-                  "columns K+1..15: not with --backtrack_unlock_right");
     }
+    if (g_partial_cap && !g_incomplete_top)
+        fatal("--max_partials caps the partials of --incomplete_top: add it, or drop --max_partials");
     if (g_bt_factor_set && !g_backtrack_row_set)
         fatal("--backtrack_row_factor sets how many roots the backtracker gets: "
               "add --backtrack_row N");
@@ -7449,9 +7638,9 @@ int main(int argc, char *argv[]) {
         for (int o = 0; o < 4; o++) {
             if (!(g_clue_orients & (1u << o))) continue;
             const ClueCell *cc = &g_clue[o][0];
-            if (cc->row > g_stop_row || cc->col > (uint32_t)g_last_inner)
+            if (!unlock_in_block((int)cc->row, (int)cc->col))
                 fatal("--backtrack_unlock_right %u leaves the centre clue's cell (%u,%u) outside "
-                      "the block rows 0..%u x columns 0..%d: lower R, raise --stop_row, or pin "
+                      "the block rows 0..%u x columns 0..%d: lower H, raise R or --stop_row, or pin "
                       "another frame with --pin_clue", g_unlock_right, cc->row, cc->col,
                       g_stop_row, g_last_inner);
         }
@@ -7482,18 +7671,24 @@ int main(int argc, char *argv[]) {
         printf("[cfg] backtrack_row=%u factor=0 (beam through row %u, then an exhaustive "
                "row-major search of every row-%u candidate to row %u)\n",
                g_backtrack_row, g_backtrack_row, g_backtrack_row, g_stop_row);
+    if (g_unlock_noop)
+        printf("[cfg] backtrack_unlock_right=%u,%u: the unlock row is above stop row %u, so "
+               "nothing is given back (off)\n", g_unlock_noop, g_unlock_row, g_stop_row);
     if (g_unlock_right) {
-        const int W = g_last_inner;
-        printf("[cfg] backtrack_unlock_right=%u (the roots give back columns %d..15 of rows 1..%u; "
-               "rows %u..%u are searched over columns 1..%d; the board is the block rows 0..%u x "
-               "columns 0..%d, the rest is the band, frame and corners included)\n",
-               g_unlock_right, W + 1, g_backtrack_row, g_backtrack_row + 1, g_stop_row, W,
-               g_stop_row, W);
+        const int W = g_last_inner, U = (int)g_unlock_row, N = (int)g_backtrack_row;
+        printf("[cfg] backtrack_unlock_right=%u,%d (rows %d..%u give back columns %d..15",
+               g_unlock_right, U, U, g_stop_row, W + 1);
+        if (U <= N) printf(", the roots' rows %d..%d included", U > 0 ? U : 1, N);
+        if (U > 0) printf("; rows 0..%d stay whole", U - 1);
+        printf("; the board is that block, the rest is the band, frame and corners "
+               "included)\n");
         if (g_extend_nodes)
             printf("[cfg] extend_nodes=%lld (each row-%u board grows the band in layers hugging the "
-                   "block: up column %d+k from row 0, then left along row %u+k to column 0; any "
+                   "block: up column %d+k from row %d, then left along row %u+k to column 0; any "
                    "edge on any side, up to %lld nodes (-1: no limit); written from its deepest "
-                   "zero-break prefix)\n", ext_nodes_arg(), g_stop_row, W, g_stop_row, ext_nodes_arg());
+                   "prefix%s)\n", ext_nodes_arg(), g_stop_row, W, U, g_stop_row, ext_nodes_arg(),
+                   g_incomplete_top ? ", which may hold one break past the layers min_col asks for"
+                                    : ", break-free");
         if (mincol_cuts())
             printf("[cfg] backtrack_min_col=%u (band columns left open: only boards whose "
                    "extension completes layers 1..%u, out to column %u, are written)\n",
@@ -7605,6 +7800,10 @@ int main(int argc, char *argv[]) {
     printf("[cfg] top_bottoms=%ld top_columns=%ld time_limit=%.0fs wall_time=%.0fs max_emitted=%" PRIu64 " db_file=%s\n",
            g_top_bottoms, g_top_columns, g_config_time_sec, g_max_wall_sec, g_max_partials,
            g_db_file ? g_db_file : "(none)");
+    if (g_partial_cap)
+        printf("[cfg] max_partials=%" PRIu64 " (%s; --max_emitted counts perfect boards only)\n",
+               g_partial_cap, g_end_dive ? "one-break boards dived, at most; past it the search "
+               "looks for none" : "partials written, at most; past it the search looks for none");
     printf("[cfg] tau_bottoms=%.2f tau_columns=%.2f bail_columns=%u\n",
            g_tau_bottoms, g_tau_columns, g_bail_columns);
     fflush(stdout);
@@ -7729,7 +7928,7 @@ int main(int argc, char *argv[]) {
             .dives = g_end_dive, .emit_score = g_emit_score, .polish = g_end_polish,
             .corner_seeds = g_corner_seeds, .seed_corners = g_corners_on,
             .master_seed = g_master_seed,
-            .max_written = g_max_partials,
+            .max_written = g_partial_cap ? 0 : g_max_partials,   /* else per batch: dive_config */
             .deadline = g_max_wall_sec > 0.0 ? t_start + g_max_wall_sec : 0.0,
             .threads = g_nthreads, .stop = &g_stop,
         };

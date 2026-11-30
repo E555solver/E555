@@ -636,11 +636,12 @@ under `--backtrack_row`, the column-major extension above the stop row (5.10).
 The right column and the top border above the stop row are left empty: the
 rotations file fixes which pieces go there, not their order.
 
-Under `--backtrack_unlock_right R` (5.9) a board carries only the block rows
-`0..stop_row` x columns `0..15-R` and the layered extension's prefix (5.10).
-With `--clue_corners` it also carries the corner clues whose cells lie in the
-band. Nothing else is written: not the rest of the bottom row, the right column,
-the left column above the block or the three other corners.
+Under `--backtrack_unlock_right H,R` (5.9) a board carries only the block (rows
+`0..R-1` whole, rows `R..stop_row` x columns `0..15-H`) and the layered
+extension's prefix (5.10). With `--clue_corners` it also carries the corner
+clues whose cells lie in the band. Nothing else is written: not the right
+column from row R, the left column above the block, the TL and TR corners, nor
+(R = 0 only) the rest of the bottom row and the BR corner.
 
 ### 5.9 Exhaustive search to the stop row (`--backtrack_row N`)
 
@@ -695,6 +696,9 @@ than the perfect one.
   inner cell it is a piece that matches the cell below but not its left
   neighbour, or the left neighbour but not the cell below. At column 15 it is
   the left joint only: the frame stays clean. A clue cell holds its clue.
+  Under `--backtrack_unlock_right` the stop row ends at column W, and the break
+  sits anywhere on columns 1..W (column 1's left joint included, against the
+  frame); K does not limit it there.
 - **What stays clean.** Rows below the stop row and the rest of the row are
   break-free.
 - **Search order.** At each cell the break candidates come after every matched
@@ -706,8 +710,8 @@ than the perfect one.
   `--backtrack_min_col` cut applies.
 - **The near-duplicate filter.** It skips these boards. The partial dedup
   replaces it: a board is dropped when an earlier one has the same pieces
-  below the stop row and a stop row (columns 1..15, rotations ignored) that
-  differs in at most one cell. This runs when roots are written, in rank
+  below the stop row and a stop row (columns 1..15, or 1..W under unlock;
+  rotations ignored) that differs in at most one cell. This runs when roots are written, in rank
   order, so the output does not depend on the thread count.
 - **Output.** The boards go to `<...>_partial.csv` (no `_partial_B.csv`),
   counted as kind `1brk` in `[sum] partials:`. `[sum] one-break stop rows:`
@@ -729,8 +733,15 @@ than the perfect one.
   (5.10). Both batches share the dive engine: the `--emit_score` keep
   threshold, the `--max_emitted` cap on dived boards, `dived` in `[sum] boards:`
   and the `[dive]` summary.
-
-Not with `--backtrack_unlock_right`.
+- **Their own budget (`--max_partials N`).** Without it `--max_emitted` counts
+  perfect and one-break boards together, and the far more numerous one-break
+  rows can fill it from the first roots. With it, `--max_emitted` counts perfect
+  boards only, and at most N one-break boards are written (under `--end_dive`:
+  the first N are dived, so their queue stays bounded). The cap is applied in
+  rank order when roots are written, so the files do not depend on the thread
+  count; once it is reached the search stops looking for one-break rows
+  (`[sum] max_partials N: reached`). It also caps the beam's segment partials
+  without `--backtrack_row`.
 
 **Parallelism.** Threads claim roots in rank order within a window; a root's
 boards are written once it and all earlier roots are done. A thread that finds
@@ -740,39 +751,53 @@ placeholder in its output. Outputs are flattened placeholder by placeholder, so
 file and counts equal the serial search's. On two-socket machines set
 `OMP_PROC_BIND=close OMP_PLACES=cores`.
 
-**L-band boards (`--backtrack_unlock_right R`, R = 2..13).** The search above
+**Band boards (`--backtrack_unlock_right H[,R]`, H = 2..13).** The search above
 stops at the right edge, which has to chain at the end of every row: that is
-what makes its tree die out. With this flag the board becomes a **block**, rows
-`0..S` x columns `0..W` with `W = 15-R`, and everything outside it is the
-**band** for the tail tools (the backtracker's `--holes ... --order frontier`,
-the ender):
+what makes its tree die out. With this flag the board becomes a **block** and
+everything outside it is the **band**, for the dives or the tail tools (the
+backtracker's `--holes ... --order frontier`, the ender). With `W = 15-H` and
+the **unlock row** R, the block is rows `0..R-1` whole and rows `R..S` x columns
+`0..W`:
 
-- The beam is unchanged through row N. Each root then gives back columns
-  W+1..15 of rows 1..N: their inner pieces and right edges return to the pool.
-  The root is rebuilt from the bare border with only columns 1..W committed.
-  The tops under the band stay owed, so do the column-W right faces and the
-  edges given back, and colour parity (5.6) applies as it is.
-- Rows N+1..S are searched exhaustively over columns 1..W, a row closing at
-  column W.
-- Roots that differed only in the columns given back are the same board. The
-  first of each, in rank order, is kept (`root_repeats` in the log) before the
-  roots are selected, so the search still gets M x width distinct roots.
+- R defaults to N+1, the first searched row, so no piece the beam placed is
+  given back and the band is the top-right `H` columns from row N+1 plus the
+  rows above S (`3,8` from `--backtrack_row 7` at stop row 12: the top-right
+  quadrant). R = 0 is the band of earlier versions: every row gives back its
+  right H columns, the bottom row's too (its BR corner included). An R above S
+  gives nothing back and turns the flag off (a `[cfg]` note says so).
+- The beam is unchanged through row N. When R <= N each root then gives back
+  columns W+1..15 of its rows R..N: their inner pieces and right edges return
+  to the pool. The root is rebuilt from the bare border, rows below R whole and
+  the others over columns 1..W. The tops under the band stay owed, so do the
+  column-W right faces and the edges given back, and colour parity (5.6)
+  applies as it is.
+- Rows N+1..S are searched exhaustively: whole below R, over columns 1..W from
+  R on, a row closing at column W.
+- When R <= N, roots that differed only in the columns given back are the same
+  board. The first of each, in rank order, is kept (`root_repeats` in the log)
+  before the roots are selected, so the search still gets M x width distinct
+  roots.
+- `--incomplete_top` writes one-break stop rows as without the flag, the break
+  anywhere on columns 1..W (above), and their layered extension may take one
+  more break (5.10).
 - Every stop-row board is grown by the layered extension (5.10), which replaces
   the column-major one. `--backtrack_min_col K` then counts the band columns a
   board may leave open: K = R, the default, writes every board with its
   longest extension; K < R writes only boards whose extension completes layers
-  1..R-K, out to column 15-K. Without `--end_dive`, a given `--emit_score S`
+  1..H-K, out to column 15-K. Without `--end_dive`, a given `--emit_score S`
   also drops boards whose extended board matches fewer than S edges. Both are
   checked before a board is buffered, so the boards that miss them never
   reach the disk.
 - **Written** (5.8): the block, the extension's prefix and the band corner
-  clues. The configuration's frame outside the block (the rest of the bottom
-  row with the BR corner, the left column above the block with the TL corner)
-  and the TR corner are given back: the extension may place any edge on any
-  side and any corner on any corner cell.
-- **Clues.** `--clue_corners` needs `--backtrack_row` 2 or more when R >= 3.
-  Every corner clue whose cell is in the band goes home: (2,13), whose left
-  neighbour comes from the beam, and (13,2) and (13,13) above a lower stop row.
+  clues. The configuration's frame outside the block (the right column from
+  row R, the left column above the block with the TL corner; under R = 0 also
+  the rest of the bottom row with the BR corner) and the TR corner are given
+  back: the extension may place any edge on any side and any corner on any
+  open corner cell.
+- **Clues.** `--clue_corners` needs `--backtrack_row` 2 or more when H >= 3 and
+  R <= 2. Every corner clue whose cell is in the band goes home: (2,13) when
+  R <= 2, whose left neighbour comes from the beam, and (13,2) and (13,13)
+  above a lower stop row or (13,13) in the band.
   The search also pins the row-13 clues, which the beam's pin schedule leaves
   out: at stop row 13 one in the block is placed on its cell, a block cell
   right under a clue shows its bottom colour, and a block cell right left of
@@ -787,7 +812,7 @@ the ender):
   in the beam only; its tally counts the pieces given back as free.
 - **Size.** Without the right edge the tree no longer dies out. Measured on
   border row 0 of `data/borders_annealed_fix12.csv` (width 2000, 2
-  configurations, R = 3), from `--backtrack_row 8`:
+  configurations, H = 3, R = 0), from `--backtrack_row 8`:
 
   | stop row | roots | row-S boards | written (near twins dropped) | extension |
   |---|---|---|---|---|
@@ -799,10 +824,16 @@ the ender):
   were extended after the near twins, and `--emit_score 365` wrote the 60 that
   completed layer 1 (best 379, 35 band cells) instead of 17 GB.
 
+  With the default R the band is narrower and the tree smaller. Random borders,
+  width 10000, 6 configurations, `3,8` from `--backtrack_row 7` to stop row 12,
+  `--extend_nodes 0`, 4 threads: ~9 s a configuration, 20,000 roots, ~5,100
+  row-12 boards and ~67,000 one-break stop rows a configuration.
+
   A root's boards are held in memory until the root is written. Use a high
   `--backtrack_row`, `--backtrack_min_col`, `--emit_score` or `--max_emitted`
-  (checked after each root) to bound a run, and a separate `--out_dir` per R:
-  runs with different R append to the same `beam_completions_*` file.
+  (checked after each root) to bound a run, and a separate `--out_dir` per
+  H,R: runs with different H or R append to the same `beam_completions_*`
+  file.
 
 **Used-up inner colours (`--exhaust_inner_color N`, N = 1..8).** The
 inner-colour counterpart of `--exhaust_border_color` (5.3), in the spirit of
@@ -1131,13 +1162,14 @@ dived with `E555_diver --end_dive 2000 --end_polish 200`:
 Use it with `--backtrack_min_col` for selection; use `--extend_nodes 0` when
 every stop-row board is dived anyway.
 
-**Layered extension** (under `--backtrack_unlock_right R`, 5.9). The stop-row
-board is the block rows 0..S x columns 0..W (W = 15-R); the extension grows the
-band around it in L-shaped layers along one fixed path:
+**Layered extension** (under `--backtrack_unlock_right H,R`, 5.9). The
+stop-row board is the block, rows 0..R-1 whole and rows R..S x columns 0..W
+(W = 15-H); the extension grows the band around it in L-shaped layers along
+one fixed path:
 
-1. layer k goes up column W+k from row 0 to row min(S+k, 15);
+1. layer k goes up column W+k from row R to row min(S+k, 15);
 2. then left along row S+k from column min(W+k-1, 15) to column 0;
-3. then back to row 0 for layer k+1.
+3. then back to row R for layer k+1.
 
 An arm past column or row 15 is left out, so the last layer of a square block
 is the frame's right column and top row; a block lower than wide ends in
@@ -1156,6 +1188,17 @@ path steps over them.
   and the result does not depend on the thread count. It goes on past the
   layers `--backtrack_min_col` asks for, as far as it can; it never changes
   the block, whose alternatives are the search's own boards.
+- **One break** (`--incomplete_top`), for one-break stop rows always and,
+  under `--end_dive`, for every board, as in the column-major extension: when
+  the first pass, break-free, reached depth d0 and completed the layers
+  `--backtrack_min_col` asks for (p_K path cells), a second pass keeps those
+  p_K cells, searches every cell after them again, exhaustively and with a
+  fresh node budget, and lets one joint break at any depth >= d0: after its
+  matched pieces such a cell may take any piece of its kind that misses
+  exactly one of the faces around it, block, band, clue or frame (grey sides
+  stay out). The deeper prefix wins, the first pass's on a tie; the break
+  cell is counted in `[sum] one-break stop rows: ... with a break in the
+  extension`.
 - The column check and `--cap_top` do not apply. The near-duplicate filter
   compares all of columns 1..W of the stop row.
 - `--end_dive`/`--end_polish` start from the extended board, with free edge
@@ -1473,16 +1516,16 @@ boards or roots they write the same file at any thread count.
 | `--lambda_exhaust_inner F` | 0.15 | the bias, in u_row per weighted face; 0 = off |
 | `--exhaust_check ROW:TOL,...` | S-1:6,S:2N | up to 16 entries; loose checkpoints below the stop row: marked-residual tolerances; `S:k` lets k marked faces stay at the stop row (`S:0` exact) |
 | `--blackwood` | off | Blackwood preset (5.9): marks c14 c22 with his schedule; sets `--exhaust_border_color --stop_row 10 --exhaust_check 10:3 --backtrack_min_col 3 --no_top_dedup --end_dive 5000 --end_polish 6000 --parent_cap 16` unless given |
-| `--incomplete_top` | off | also write stop-row boards with two of the three segments (`_partial.csv`) or segment B alone (`_partial_B.csv`); with `--backtrack_row`, stop rows with exactly one break in columns K+1..15 instead (`_partial.csv`, dived as their own batch under `--end_dive`; 5.9), and their extension past column K searched again with one break, every board's under `--end_dive` (5.10); not with `--backtrack_unlock_right` |
+| `--incomplete_top` | off | also write stop-row boards with two of the three segments (`_partial.csv`) or segment B alone (`_partial_B.csv`); with `--backtrack_row`, stop rows with exactly one break in columns K+1..15 instead (`_partial.csv`, dived as their own batch under `--end_dive`; 5.9), and their extension past column K searched again with one break, every board's under `--end_dive` (5.10); under `--backtrack_unlock_right`, the break anywhere on columns 1..W and the layered extension's second pass (5.9, 5.10); not unlocked without `--backtrack_row` |
 | `--beam_width K` | 250000 | boards per row |
 | `--stop_row R` | 11 | last row filled, 1..13 |
 | `--backtrack_row N` | off | exhaustive search from row N (5.9) |
 | `--backtrack_row_factor M` | 2 | roots = best M x width boards of row N; 0 = every candidate, raw (5.9) |
 | `--extend_nodes N` | 100000 | extension budget per board, column-major or layered; 0 = off; < 0 = no limit (5.10) |
 | `--cap_top [N]` | 1 | the extension places the top-left border: every row-14 cell it fills is closed above; 0 = off (5.10) |
-| `--backtrack_min_col K` | 0 | write only boards whose extension fills K columns; cuts partial rows whose column 1 cannot reach row 14 (5.10). Under `--backtrack_unlock_right R`: band columns left open, 0..R, default R (5.9) |
+| `--backtrack_min_col K` | 0 | write only boards whose extension fills K columns; cuts partial rows whose column 1 cannot reach row 14 (5.10). Under `--backtrack_unlock_right H,R`: band columns left open, 0..H, default H (5.9) |
 | `--no_top_dedup` | -- | keep top-row near duplicates (5.9) |
-| `--backtrack_unlock_right R` | 0 | from the backtrack row, the board is the block rows 0..S x columns 0..15-R; rows N+1..S are searched over those columns and the layered extension grows the band (5.9, 5.10). With `--exhaust_inner_color`: 3x the left columns are drawn, and the marked edges the band keeps count against `S:k`; `--blackwood`'s schedule holds on the beam rows only, and it leaves min_col and the dives alone |
+| `--backtrack_unlock_right H[,R]` | 0 | the board is the block rows 0..R-1 whole and rows R..S x columns 0..15-H (H = 2..13; R default N+1, so no beam piece is given back; 0 also gives back the beam rows and the bottom row's band part; above S: off); rows N+1..S are searched over the block's columns and the layered extension grows the band (5.9, 5.10). With `--exhaust_inner_color`: 3x the left columns are drawn, and the marked edges the band keeps count against `S:k`; `--blackwood`'s schedule holds on the beam rows only, and it leaves min_col and the dives alone |
 | `--beam_expand E`, `--beam_expand_row R` | 1, 7 | late width multiplier (1 = none) and its row |
 | `--lambda_J F` | 1.0 | closure weight |
 | `--lambda_Mahalanobis F` | 1.0 | Mahalanobis correction, in its own SD units |
@@ -1504,9 +1547,10 @@ boards or roots they write the same file at any thread count.
 | `--top_bottoms N`, `--top_columns N` | 10, 12 | bottoms per border row, columns per bottom; < 1 = all |
 | `--tau_bottoms T`, `--tau_columns T` | 0 | ranking temperatures |
 | `--bail_columns N` | 0 | abandon a bottom after N barren columns |
-| `--time_limit S` | 600 | per-row deadline within a configuration |
-| `--wall_time S` | 0 | total budget; SIGINT/SIGTERM also stop cleanly (current configuration, summary), a second signal kills |
-| `--max_emitted N` | 0 | stop after N boards written (with `--end_dive`: cap written boards, never stop the search) |
+| `--time_limit T` | 600 | per-row deadline within a configuration; T in seconds, or a number with `s`, `m`, `h` or `d` (`90`, `1.5m`, `2h`) |
+| `--wall_time T` | 0 | total budget, as `--time_limit` (`3600`, `60m` and `1h` are the same); SIGINT/SIGTERM also stop cleanly (current configuration, summary), a second signal kills |
+| `--max_emitted N` | 0 | stop after N boards written (with `--end_dive`: cap written boards, never stop the search); partials included, unless `--max_partials` is given |
+| `--max_partials N` | 0 | with `--incomplete_top`: write at most N partials, then drop them and stop searching for one-break rows; `--max_emitted` then counts perfect boards only. Under `--end_dive` the first N one-break boards are dived (5.9) |
 | `--resume` | off | continue from `sweep_checkpoint.txt`; give the original `--start_row/--num_rows` (and `--rng_seed` at tau > 0) |
 | `--threads N`, `--rng_seed S` | all, random | |
 | `--verbose`, `--print_cmd` | off | verbose log; echo the normalized command |
