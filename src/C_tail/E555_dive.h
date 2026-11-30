@@ -130,6 +130,9 @@ void     dv_run(const char *id);
 /* Write the kept boards, best first, as "id, score, pos[256], rot[256]", and
    forget them. Called after every batch, so a killed run loses at most one. */
 void     dv_flush(FILE *fp);
+/* dv_flush writing at most max rows (0: none, only forget them; -1: no cap
+   beyond DvParams.max_written). */
+void     dv_flush_max(FILE *fp, int64_t max);
 /* Optional: called with the score of each row dv_flush writes, in order
    (NULL, the default, for none). */
 void     dv_set_row_hook(void (*hook)(int score));

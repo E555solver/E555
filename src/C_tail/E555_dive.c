@@ -2417,8 +2417,11 @@ static inline char *dv_u32a(char *p, uint32_t v) {
 static void (*g_dv_row_hook)(int score) = NULL;
 void dv_set_row_hook(void (*hook)(int score)) { g_dv_row_hook = hook; }
 
-void dv_flush(FILE *fp) {
+void dv_flush(FILE *fp) { dv_flush_max(fp, -1); }
+
+void dv_flush_max(FILE *fp, int64_t max) {
     if (!g_dv_kn || !fp) return;
+    uint64_t n = 0;
     qsort(g_dv_keep, g_dv_kn, sizeof *g_dv_keep, dv_cmp_keep);
     size_t hsz = 64;
     while (hsz < 2 * g_dv_kn) hsz <<= 1;
@@ -2428,6 +2431,7 @@ void dv_flush(FILE *fp) {
     for (size_t i = 0; i < g_dv_kn; i++) {
         const DvKeep *kp = &g_dv_keep[i];
         if (g_p.max_written && g_dv_run.written >= g_p.max_written) break;
+        if (max >= 0 && n >= (uint64_t)max) break;
         size_t h = (size_t)kp->fp & (hsz - 1);
         bool dup = false;
         while (hs[h]) { if (hs[h] == kp->fp) { dup = true; break; } h = (h + 1) & (hsz - 1); }
@@ -2442,7 +2446,7 @@ void dv_flush(FILE *fp) {
         *p++ = '\n';
         fprintf(fp, "%s, %d", g_dv_cfg[kp->cfg], kp->score);
         fwrite(line, 1, (size_t)(p - line), fp);
-        g_dv_run.written++;
+        g_dv_run.written++; n++;
         g_dv_run.hist[kp->score]++;
         if (g_dv_row_hook) g_dv_row_hook(kp->score);
         if (kp->top_row < g_dv_run.top_min) g_dv_run.top_min = kp->top_row;
