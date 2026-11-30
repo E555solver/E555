@@ -151,7 +151,7 @@ EOF
         fi
         state=restored
     else
-        cp data/best_465.csv frontier/frontier.csv
+        head -n 1 data/best_465.csv > frontier/frontier.csv   # its first board: one board only
         python3 "$REPO/tools/E555_rank.py" data/best_46[345].csv --seed_file "$SEED" \
             --out frontier/elite.csv --rescore --quiet
         cat > scoreboard.json <<'JSON'
