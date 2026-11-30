@@ -16,7 +16,7 @@ settings here will make far more sense afterwards.
 | `run_board_farm.sh` | runs a pipeline pass in a loop forever, keeps only the best boards, and periodically re-attacks them | days |
 | `run_farm.py` | the same idea with a different chain, and boards that graduate: built, endered once, then deeply endered into `elite.csv` and never searched again | days |
 | `run_cycles.sh` | fresh boards in parallel cycles: a beam that only grows row-11 partials over many border configurations (no end dives), then the distiller on them; every cycle's best boards collect in `best.csv`. The route that made the 464s of `data/best_464.csv` (rows 4-8) | 25 min a cycle on 4 threads, as many slots as the cores allow |
-| `run_halo.sh` | L-band boards to row 12 (`--backtrack_unlock_right HALO`), all kept, each filled by diver dives or a frontier ratchet, as the beam left it or with the halo around its core lifted (`HALO=2`: two cells wide around 12 x 12; `HALO=3`: three wide around 10 x 10); the best complete boards of each round polished at length | hours |
+| `run_halo.sh` | boards to row 12 with the top-right quadrant open (`--backtrack_unlock_right 3,8`), perfect and one-break (`--incomplete_top`), each completed by diver dives; the best few of each round polished a few seconds | hours |
 | `topper_sweep.sh` | one plan of topper passes over a slice of a board file | minutes |
 | `slurm_wrapper.sh` | runs any of the above as a batch job | -- |
 
@@ -504,57 +504,65 @@ which the script fills with one sequential read before the first produce.
 
 ## The halo: `run_halo.sh`
 
-A loop until `TOTAL_TIME` is spent. The beam grows L-band boards to row 12,
-every one is kept, and each is filled to a complete board: by diver dives
-(`FILL=dive`, the default) or by a frontier ratchet (`FILL=ratchet`), on the
-board as the beam left it, with the halo around its core lifted first, or both
-(`LIFT=none|halo|both`). `HALO` (2, the default, or 3) is the halo's width:
-the beam leaves the right `HALO` columns open, and a lift empties
-`data/holes_halo<HALO>.csv`.
+A loop until `TOTAL_TIME` is spent. The beam grows boards to row 12 with the
+top-right quadrant left open, writes the perfect ones and, by default, the ones
+whose stop row has exactly one break, and every board is completed by diver
+dives. The best few of each round get a short polish.
 
 | step | tool | what it does |
 |---|---|---|
-| A | `E555_beamer --random_edges --backtrack_unlock_right HALO` | up to `SAMPLES` bottoms x `COLUMNS` left columns, a beam `BEAM_WIDTH` wide to `BACKTRACK_ROW` (8 for `HALO=2`, 10 for `HALO=3`), exhaustive to `STOP_ROW` (12): break-free blocks with the right band open, no extension. It stops once it has written `BOARDS` boards; `KEEP_BEAM=1` appends them all, as written, to `RUN_DIR/beam.csv.gz` |
-| B | `E555_diver --end_dive DIVES --end_polish DIVE_POLISH`, or `E555_backtracker --break_mode ratchet --order frontier` | every board, once per lift. `none` fills the open band (the right columns and the top); `halo` first lifts the halo (`HALO=2`: rows 0-1 and 14-15, columns 0-1 and 14-15, 112 cells around the 12 x 12 core; `HALO=3`: three wide around 10 x 10), and its boards are named `<id>_lift`. The dives complete every board; the ratchet stops when `BREAKS` breaks are spent or its cuts prove the rest cannot be finished within them |
-| C | `E555_diver --reopen auto`, `E555_rank.py` | the `POLISH_TOP` (2) best complete boards of the round polished for `POLISH_TIME` seconds each (50000 dives and 50000 polish rounds per copy, 8 copies a round); `complete.csv` keeps the `COMPLETE_KEEP` best complete boards, `best.csv` the `BEST_KEEP` best of every fill, complete or not |
+| A | `E555_beamer --random_edges --backtrack_unlock_right HALO,HALO_ROW` | up to `SAMPLES` bottoms x `COLUMNS` left columns, a beam `BEAM_WIDTH` wide to `BACKTRACK_ROW` (7), exhaustive to `STOP_ROW` (12). With `3,8`, rows 0-7 stay whole and rows 8-12 are searched over columns 0-12, so the band is the right 3 columns from row 8 up plus the top rows, and no piece the beam placed is given back. `INCOMPLETE_TOP=1` adds `--incomplete_top`: one-break stop rows too. It stops at `BOARDS` perfect boards (`--max_emitted`), and `PARTIAL_BOARDS` caps the one-break ones (`--max_partials`); `KEEP_BEAM=1` appends them all, as written, to `RUN_DIR/beam.csv.gz` |
+| B | `E555_diver --end_dive DIVES --end_polish DIVE_POLISH` | every board completed, about 0.1 s a board on 4 threads; one-break boards are named `<id>_p`, and `halo.log` gives each kind's mean and best (`fill_mean`, `fill_p_mean`, ...) |
+| C | `E555_diver --reopen auto`, `E555_rank.py` | the `POLISH_TOP` (4) best complete boards of the round polished `POLISH_TIME` (5) seconds each; `complete.csv` keeps the `COMPLETE_KEEP` best complete boards, `best.csv` the `BEST_KEEP` best of every fill |
 
 ```bash
-bash pipeline/run_halo.sh                                     # four hours, every core: dives, no lift
-bash pipeline/run_halo.sh LIFT=both                           # each board dived both ways
-bash pipeline/run_halo.sh FILL=ratchet BREAKS=64              # the ratchet, the halo lifted
+bash pipeline/run_halo.sh                                     # four hours, every core
+bash pipeline/run_halo.sh HALO=2 HALO_ROW=0                   # the old L band: right 2 columns of every row
+bash pipeline/run_halo.sh INCOMPLETE_TOP=0 EXHAUST_BORDER=1   # perfect boards only, a frame colour used up
 bash pipeline/run_halo.sh TOTAL_TIME=2d DB_FILE=/tmp/E555.db  # a shared database cache
 zcat halo_out/beam.csv.gz > beam.csv                          # the beam's boards, for any tool
 ```
 
-The idea: the beam fills its first rows and the side columns long before the
-pieces run short. Lifting them gives those pieces back, so one search can
-rebuild the frame, the band and the top together around a core the beam built
-well. Measured, the dives do better without the lift (below), so `LIFT` is
-`none` for `FILL=dive` and `halo` for `FILL=ratchet` unless set.
-
-- **The fills.** The dives complete every board, in about 0.1 s a board
-  unlifted and 0.17 s lifted on 4 threads. The ratchet is an exact search
-  outward from the core that breaks where it is stuck, each break kept for
-  good; it ends on its own, and under its node cap (`RATCHET_NODES`) a board's
-  result is the same at any thread count. `halo.log` records each lift's mean
-  and best per round (`fill_none_mean=...`), and the ratchet's endings.
-- **The beam writes what B takes.** Its `--max_emitted` is `BOARDS`, so it stops
-  after the configurations that fill it, and `SAMPLES` x `COLUMNS` is only an
-  upper bound. `beam.csv.gz` keeps them all, so any later fill or lift can be
-  tried on the same boards.
-- **The polish.** One diver call per polished board, so each board gets its own
-  clock. It never returns a worse board. It is off under `CLUES=all`, because an
-  auto band can lift a corner clue; `FILL=dive` is refused there, since the dives
-  do not put corner clues back.
-- **Rounds.** The beam, the fills and the polish stop cleanly before
+- **The band.** `HALO_ROW` empty means the beamer's default, `BACKTRACK_ROW + 1`;
+  0 unlocks every row, the bottom one included (PROJECT_E555.md 5.9).
+- **The beam writes what B takes.** `SAMPLES` x `COLUMNS` is only an upper
+  bound: a configuration gives ~5000 perfect and ~67000 one-break boards, so a
+  round's boards come from the best-ranked roots of its first configuration,
+  and the next round draws new ones. `beam.csv.gz` keeps them all.
+- **Used-up colours.** `EXHAUST_INNER=N` (`--exhaust_inner_color`),
+  `EXHAUST_BORDER=1` (`--exhaust_border_color`) and `BLACKWOOD=1`
+  (`--blackwood`) shape the beam as in the beamer (PROJECT_E555.md 5.3, 5.9).
+- **Clues.** `CLUES=center` or `none`: the dives do not put corner clues back.
+- **Rounds.** The beam, the dives and the polish stop cleanly before
   `TOTAL_TIME` ends, and Ctrl-C does the same. A rerun with the same `RUN_DIR`
   goes on with its round count, `complete.csv`, `best.csv` and `beam.csv.gz`.
+  `TOTAL_TIME` and `BEAM_WALL` take seconds or `90m`, `4h`, `2d`.
 - **The database.** Each round reads `DB_FILE` before its beam: ~1 s when it
   is in the page cache, ~20 s when it is not. Out of the cache, the beamer's
   memory-mapped lookups wait on the disk, and one configuration took 6 minutes
   instead of 8 s.
 
-**Measured** (4 threads, `CLUES=center`, width 10000). Boards the beam writes
+**Measured** (4 threads, the defaults with `CLUES=none`, 12 minutes, 7 rounds of
+~85 s: beam ~13 s, dives ~50 s, polish ~20 s):
+
+| boards | per round | dived mean | best of a round |
+|---|---|---|---|
+| perfect | 403-753 | 455.6-456.4 (456.0) | 459-461 |
+| one-break | 400 | 454.3-455.7 (454.8) | 457-459 |
+
+The 5 s polish improved 4 of 28 boards, by 5 edges in all; one of them became
+the run's best, 460 -> 462.
+
+### Earlier settings
+
+Before the unlock row, the band was the right `HALO` columns of every row
+(`HALO_ROW=0` now), from backtrack row 8 (`HALO=2`) or 10 (`HALO=3`), and the
+fill could also lift a halo ring around the core first (`LIFT`) or use a
+frontier ratchet instead of dives (`FILL=ratchet`). Both lost to plain dives on
+the same boards and were removed, on these measurements. The ring masks are
+still in `data/holes_halo<HALO>.csv`.
+
+Measured (4 threads, `CLUES=center`, width 10000). Boards the beam writes
 per configuration, at stop row 12 (~8 s a configuration):
 
 | `HALO`, backtrack row | boards |
