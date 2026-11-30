@@ -2576,10 +2576,15 @@ the identifier third; the run ends with the min/max/mean/std/median score), plus
   parsing) that the rank tool and the CP-SAT tools import.
 - **`tools/E555_rank.py`** -- ranks board CSVs by measures the score cannot see:
   `breaks`, `score`, `solid`, `placed`, `border`, `break_rows`, `break_cols`
-  (compactness), `clean_b/t/l/r` (break-free rows or columns from each border),
+  (compactness), `span` (bounding box of the breaks, `HxW`; as a key its area,
+  also the `span_area` column), `clusters` (8-connected groups of break cells),
+  `bad_cells` (cells touched by a break), `mismatches` and `open` (clashing vs
+  half-empty junctions), `clean_b/t/l/r` (break-free rows or columns from each
+  border) with their sum `clean` and maximum `clean_max`,
   `corner_d` (distance of the breaks to their nearest corner), `clues` (clue
   pieces in place, 0..5). `--sort` takes comma-separated keys (`--sort=-KEY`
-  inverts). `--out F` writes the rows re-ordered verbatim; `--rescore` rewrites
+  inverts); the table always shows the sort keys. With several inputs the `file`
+  column is each path below the deepest folder they share (`beam1/out.csv`). `--out F` writes the rows re-ordered verbatim; `--rescore` rewrites
   them canonically with the score recomputed. `--diverse K` picks K boards
   farthest-first on cell agreement; `--max_agree P` drops near-duplicates;
   `--diversity_box` and `--diversity_metric {cells,fraction}` set where and how

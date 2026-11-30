@@ -298,6 +298,25 @@ step_rank() {
         || fail "rank --out did not reproduce the input row verbatim"
     echo "ok: rank agrees with the viewer (18 breaks, 229 solid), --out is verbatim"
 
+    # Same file name in two folders: the file column names the folder too. The
+    # derived columns (appended after clues, so older positions hold): span 5x15
+    # sorts as area 75, clean = the four sides' sum, breaks = mismatches + open.
+    mkdir -p "$OUT/ra" "$OUT/rb"
+    cp data/board_example_462.csv "$OUT/ra/b.csv"
+    sed 's/^\([^,]*,[^,]*\),[^,]*,/\1,999,/' data/board_example_462.csv > "$OUT/rb/b.csv"
+    python3 tools/E555_rank.py "$OUT/ra/b.csv" "$OUT/rb/b.csv" --sort span,clean \
+        --csv > "$OUT/rank_span.csv"
+    # file,row,id,breaks,...,span=$11,clean_b..r=$12-15,..,span_area=$18,clean,clean_max,
+    # clusters,bad_cells,mismatches=$23,open=$24
+    awk -F, '$1=="ra/b.csv" && $18==75 && $19==$12+$13+$14+$15 && $20==11 && $4==$23+$24 && $24==0 {a=1}
+             $1=="rb/b.csv" && $24>0 && $4==$23+$24 {b=1}
+             END {exit !(a && b)}' "$OUT/rank_span.csv" \
+        || fail "rank: folder labels or span_area/clean/clean_max/mismatches/open are wrong"
+    python3 tools/E555_rank.py "$OUT/ra/b.csv" --split span 80 "$OUT/rank_hi.csv" "$OUT/rank_lo.csv" \
+        --quiet && [ ! -s "$OUT/rank_hi.csv" ] && [ -s "$OUT/rank_lo.csv" ] \
+        || fail "rank --split span 80 did not put the 5x15 board below 80"
+    echo "ok: rank labels folder/file, sorts and splits on span area and clean"
+
     # A region given as a mask file is the same region as the rectangle it draws;
     # --complete keeps a board only if it places every cell of the region.
     local r c line

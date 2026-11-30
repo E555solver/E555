@@ -37,13 +37,27 @@ THE MEASURES
     break_rows  how many distinct ROWS hold a break. Breaks confined to rows
                 14-15 give 2. THE compactness measure: lower is better.
     break_cols  the same for columns -- the one to watch after --side L/R.
-    span        bounding box of the break cells, "HxW".
+    span        bounding box of the break cells, "HxW". As a --sort or --split
+                key it means the box's AREA (H*W, 0 with no break, also the
+                `span_area` column): small means the breaks, and so the two
+                halves of each break, sit close together. Lower is better.
+    clusters    connected groups of break cells (8-neighbourhood). Two tight
+                knots in opposite corners give a board-wide span but only 2
+                clusters. Lower is better.
+    bad_cells   distinct cells touched by a break: the repair footprint.
+                Lower is better.
+    mismatches  junctions where two placed pieces clash, and
+    open        junctions beside an empty cell; breaks = mismatches + open.
+                Lower is better.
 
     clean_b     contiguous COMPLETE, mismatch-free rows from row 0 upward.
     clean_t     the same from row 15 downward.
     clean_l     contiguous complete, mismatch-free columns from col 0 rightward.
     clean_r     the same from col 15 leftward. An open frontier just beyond a
                 complete line does not invalidate it. Higher is better.
+    clean       clean_b + clean_t + clean_l + clean_r. Higher is better.
+    clean_max   the largest of the four: the deepest clean foundation from any
+                side (E555_rotate.py can turn that side to the bottom).
 
     corner_d    total distance the breaks still have to travel to reach their
                 nearest corner: the quantity E555_topper.py minimizes after
@@ -153,6 +167,8 @@ USAGE
 
     python3 tools/E555_rank.py boards.csv
     python3 tools/E555_rank.py step*.csv --sort breaks,break_rows --top 20
+    python3 tools/E555_rank.py beam*/*.csv --sort breaks,span --top 20
+    python3 tools/E555_rank.py boards.csv --sort clean,score
     python3 tools/E555_rank.py boards.csv --sort solid --out best.csv
     python3 tools/E555_rank.py boards.csv --border_only --out clean.csv
     python3 tools/E555_rank.py mixed*.csv --out pool.csv --rescore
@@ -171,8 +187,11 @@ USAGE
     needed. To invert one measure to worst-first write `--sort=-solid`,
     with the '=' (a bare `--sort -solid` looks like a flag to argparse).
     The default, `breaks,break_rows`, is "fewest breaks first, then most
-    compact". Several files can be ranked together; a `file` column then
-    appears and --out merges them into one ranked CSV.
+    compact". The table always shows the measures being sorted on. Several
+    files can be ranked together; a `file` column then appears (each file's
+    path below the deepest folder they share, so `beam*/out.csv` reads
+    `beam1/out.csv`, `beam2/out.csv`) and --out merges them into one ranked
+    CSV.
 """
 from __future__ import annotations
 import argparse, csv, heapq, os, re, sys
@@ -336,9 +355,28 @@ def measure(pos, rot, seed):
 
     if bad:
         rr = [c // SIDE for c in bad]; cc = [c % SIDE for c in bad]
-        span = f"{max(rr) - min(rr) + 1}x{max(cc) - min(cc) + 1}"
+        span_h, span_w = max(rr) - min(rr) + 1, max(cc) - min(cc) + 1
+        span = f"{span_h}x{span_w}"
+        span_area = span_h * span_w
     else:
-        span = "-"
+        span, span_area = "-", 0
+
+    # Connected groups of break cells, 8-neighbourhood: two tight knots in
+    # opposite corners give a board-wide span but only 2 clusters.
+    clusters = 0
+    unseen = set(bad)
+    while unseen:
+        clusters += 1
+        stack = [unseen.pop()]
+        while stack:
+            cell = stack.pop()
+            r0, c0 = divmod(cell, SIDE)
+            for dr in (-1, 0, 1):
+                for dc in (-1, 0, 1):
+                    r, c = r0 + dr, c0 + dc
+                    if 0 <= r < SIDE and 0 <= c < SIDE and r * SIDE + c in unseen:
+                        unseen.discard(r * SIDE + c)
+                        stack.append(r * SIDE + c)
 
     # How many of the five Eternity II clue pieces sit at their published cell
     # and spin, for whichever orientation the board matches. Always measured --
@@ -354,15 +392,18 @@ def measure(pos, rot, seed):
                 mismatch_rows=len(mismatch_rows), mismatch_cols=len(mismatch_cols),
                 span=span, clean_b=clean_b, clean_t=clean_t,
                 clean_l=clean_l, clean_r=clean_r, corner_d=corner_d,
-                clues=n_clues)
+                clues=n_clues, span_area=span_area,
+                clean=clean_b + clean_t + clean_l + clean_r,
+                clean_max=max(clean_b, clean_t, clean_l, clean_r),
+                clusters=clusters, bad_cells=len(bad))
 
 
-# Public measures. Real mismatch/open counts remain internal so clean-line
-# calculations stay correct, but they are not separate ranking columns: the
-# normal monitor table should fit on one line.
+# Public measures. Measures added later go at the END: scripts read --csv
+# columns by position.
 COLUMNS = ("breaks", "score", "solid", "placed", "border", "break_rows",
            "break_cols", "span", "clean_b", "clean_t", "clean_l",
-           "clean_r", "corner_d", "clues")
+           "clean_r", "corner_d", "clues", "span_area", "clean", "clean_max",
+           "clusters", "bad_cells", "mismatches", "open")
 
 # Compact monitor table. The omitted measures remain available to --sort,
 # --field and --csv; they simply do not make every ordinary row wrap.
@@ -373,8 +414,27 @@ SHOWN = ("score", "solid", "placed", "break_rows", "break_cols", "span",
 # --sort solid puts the most solid board on top without any extra syntax; a
 # '-' prefix (--sort=-solid) asks for worst-first instead.
 HIGH_IS_BETTER = {"score", "solid", "placed", "border", "clues",
-                  "clean_b", "clean_t", "clean_l", "clean_r"}
-SORTABLE = tuple(k for k in COLUMNS if k != "span")
+                  "clean_b", "clean_t", "clean_l", "clean_r", "clean", "clean_max"}
+# `span` is text (HxW); as a sort or split key it means its area, H*W.
+SORT_ALIAS = {"span": "span_area"}
+SORTABLE = COLUMNS
+
+
+def resolve_key(name):
+    """The integer measure a sort/split key names (`span` -> `span_area`)."""
+    return SORT_ALIAS.get(name, name)
+
+
+def file_labels(paths):
+    """How the `file` column names each input: its path relative to the deepest
+    folder all inputs share, so `beam*/out.csv` reads `beam1/out.csv`,
+    `beam2/out.csv`, ... and inputs from one folder keep their bare name."""
+    absp = [os.path.abspath(p) for p in paths]
+    try:
+        common = os.path.commonpath([os.path.dirname(a) for a in absp])
+    except ValueError:                          # different drives (Windows)
+        return {p: Path(p).name for p in paths}
+    return {p: os.path.relpath(a, common) for p, a in zip(paths, absp)}
 
 
 def parse_box(spec):
@@ -446,7 +506,7 @@ def fingerprint(line, cells=None):
 
 
 def read_boards(paths, seed, skipped, progress_every=0, group_cells=None,
-                complete_cells=None, group_id=False):
+                complete_cells=None, group_id=False, labels=None):
     """Yield one light record per board row of every input file.
 
     The record keeps the input LINE, not the parsed field list and not the
@@ -463,7 +523,8 @@ def read_boards(paths, seed, skipped, progress_every=0, group_cells=None,
     E555_finalizer.c).
 
     With `complete_cells`, each record also says whether the board places every
-    one of those cells (`complete`, for --complete).
+    one of those cells (`complete`, for --complete). `labels` maps an input
+    path to its `file` column (default: the bare file name).
     """
     n = 0
     for path in paths:
@@ -498,7 +559,8 @@ def read_boards(paths, seed, skipped, progress_every=0, group_cells=None,
                 if complete_cells is not None:
                     placed = {cell for cell in pos if cell != 999}
                     extra["complete"] = all(cell in placed for cell in complete_cells)
-                yield dict(file=Path(path).name, row=idx, id=cid,
+                label = labels.get(path) if labels else None
+                yield dict(file=label or Path(path).name, row=idx, id=cid,
                            canon_id=canon_id, line=line, **extra, **m)
                 idx += 1
 
@@ -592,7 +654,7 @@ def parse_sort_spec(spec):
         if name not in SORTABLE:
             raise SystemExit(f"[ERROR] unknown sort key '{name}'. "
                              f"Choose from: {', '.join(SORTABLE)}")
-        keys.append((name, worst_first))
+        keys.append((resolve_key(name), worst_first))
     return keys
 
 
@@ -814,7 +876,8 @@ def main():
     ap.add_argument("inputs", nargs="+", help="one or more canonical board CSVs")
     ap.add_argument("--sort", default="breaks,break_rows",
                     help="comma-separated measures, best board first "
-                         "(default: breaks,break_rows). Use --sort=-KEY "
+                         "(default: breaks,break_rows): " + ", ".join(SORTABLE) +
+                         ". span sorts by its area. Use --sort=-KEY "
                          "(with the '=') to invert one to worst-first.")
     ap.add_argument("--top", type=int, default=0, help="show only the best N rows")
     ap.add_argument("--out", metavar="FILE",
@@ -909,11 +972,9 @@ def main():
                              "with ranking, grouping, diversity, or --out options")
         key, threshold_text, at_least_path, below_path = args.split
         if key not in SORTABLE:
-            if key == "span":
-                raise SystemExit("[ERROR] span is text (HxW), not an integer measure; "
-                                 "use break_rows, break_cols, or another numeric key")
             raise SystemExit(f"[ERROR] unknown split key '{key}'; choose from: "
                              f"{', '.join(SORTABLE)}")
+        key = resolve_key(key)
         try:
             threshold = int(threshold_text, 10)
         except ValueError:
@@ -927,7 +988,7 @@ def main():
 
     if args.rescore and not args.out:
         raise SystemExit("[ERROR] --rescore only means something with --out FILE")
-    if args.field and args.field not in SORTABLE:
+    if args.field and args.field not in COLUMNS:
         raise SystemExit(f"[ERROR] unknown measure '{args.field}'; "
                          f"choose from: {', '.join(SORTABLE)}")
 
@@ -962,7 +1023,7 @@ def main():
     keys = parse_sort_spec(args.sort)
     stream = read_boards(args.inputs, seed, skipped, progress_every=12500,
                          group_cells=group_cells, complete_cells=complete_cells,
-                         group_id=args.group_id)
+                         group_id=args.group_id, labels=file_labels(args.inputs))
     # Counted as it streams, so --border_only can still report "N of M" without
     # a second pass and without holding the boards it rejects.
     seen = [0]
@@ -1043,7 +1104,8 @@ def main():
             write_emit(args.out, shown, args.rescore, True)
         return _status(skipped)
 
-    order = " then ".join(f"{n}{' (worst first)' if d else ''}" for n, d in keys) \
+    order = " then ".join(f"{'span (area)' if n == 'span_area' else n}"
+                          f"{' (worst first)' if d else ''}" for n, d in keys) \
             or "input order"
     print(f"E555 rank: {len(records)} board(s), sort: {order}")
 
@@ -1053,7 +1115,11 @@ def main():
     idw = 0 if args.no_id else min(20, max(len(r["id"]) for r in shown))
     idh = "" if args.no_id else f"{'id':<{idw}}  "
     fw = max((len(r["file"]) for r in shown), default=4) if multi else 0
-    cols = SHOWN + (("agree",) if args.diverse else ())
+    # The measures being sorted on are always visible, even the ones the
+    # compact table normally leaves out (but not breaks: score is 480 - breaks).
+    cols = SHOWN + tuple(dict.fromkeys(n for n, _ in keys
+                                       if n not in SHOWN and n != "breaks")) + \
+        (("agree",) if args.diverse else ())
     head = (f"{'file':<{fw}} " if multi else "") + f"{'row':>5}  " + idh + \
            "  ".join(f"{k:>{max(6, len(k))}}" for k in cols)
     print(head)
