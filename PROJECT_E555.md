@@ -2584,7 +2584,8 @@ the identifier third; the run ends with the min/max/mean/std/median score), plus
   `corner_d` (distance of the breaks to their nearest corner), `clues` (clue
   pieces in place, 0..5). `--sort` takes comma-separated keys (`--sort=-KEY`
   inverts); the table always shows the sort keys. With several inputs the `file`
-  column is each path below the deepest folder they share (`beam1/out.csv`). `--out F` writes the rows re-ordered verbatim; `--rescore` rewrites
+  column shows the fewest trailing path parts that tell the files apart, at least
+  folder/file (`beam1/out.csv`). `--out F` writes the rows re-ordered verbatim; `--rescore` rewrites
   them canonically with the score recomputed. `--diverse K` picks K boards
   farthest-first on cell agreement; `--max_agree P` drops near-duplicates;
   `--diversity_box` and `--diversity_metric {cells,fraction}` set where and how

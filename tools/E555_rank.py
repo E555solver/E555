@@ -188,9 +188,9 @@ USAGE
     with the '=' (a bare `--sort -solid` looks like a flag to argparse).
     The default, `breaks,break_rows`, is "fewest breaks first, then most
     compact". The table always shows the measures being sorted on. Several
-    files can be ranked together; a `file` column then appears (each file's
-    path below the deepest folder they share, so `beam*/out.csv` reads
-    `beam1/out.csv`, `beam2/out.csv`) and --out merges them into one ranked
+    files can be ranked together; a `file` column then appears (the fewest
+    trailing path parts that tell the files apart, at least folder/file, so
+    `beam*/out.csv` reads `beam1/out.csv`, `beam2/out.csv`) and --out merges them into one ranked
     CSV.
 """
 from __future__ import annotations
@@ -426,15 +426,20 @@ def resolve_key(name):
 
 
 def file_labels(paths):
-    """How the `file` column names each input: its path relative to the deepest
-    folder all inputs share, so `beam*/out.csv` reads `beam1/out.csv`,
-    `beam2/out.csv`, ... and inputs from one folder keep their bare name."""
-    absp = [os.path.abspath(p) for p in paths]
-    try:
-        common = os.path.commonpath([os.path.dirname(a) for a in absp])
-    except ValueError:                          # different drives (Windows)
+    """How the `file` column names each input: inputs from one folder keep their
+    bare name; otherwise every label is the same number of trailing path parts,
+    the fewest (at least folder/file) that tell the files apart, so
+    `beam*/out.csv` reads `beam1/out.csv`, `beam2/out.csv`, ... and
+    `data/a.csv ~/runs/b.csv` reads `data/a.csv`, `runs/b.csv`."""
+    parts = {p: Path(os.path.abspath(p)).parts for p in paths}
+    if len({q[:-1] for q in parts.values()}) <= 1:
         return {p: Path(p).name for p in paths}
-    return {p: os.path.relpath(a, common) for p, a in zip(paths, absp)}
+    distinct = set(parts.values())
+    for k in range(2, max(len(q) for q in distinct) + 1):
+        labels = {q: os.path.join(*q[-k:]) for q in distinct}
+        if len(set(labels.values())) == len(distinct):
+            break
+    return {p: labels[q] for p, q in parts.items()}
 
 
 def parse_box(spec):
