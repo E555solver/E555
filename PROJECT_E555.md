@@ -2582,7 +2582,10 @@ the identifier third; the run ends with the min/max/mean/std/median score), plus
   half-empty junctions), `clean_b/t/l/r` (break-free rows or columns from each
   border) with their sum `clean` and maximum `clean_max`,
   `corner_d` (distance of the breaks to their nearest corner), `clues` (clue
-  pieces in place, 0..5). `--sort` takes comma-separated keys (`--sort=-KEY`
+  pieces in place, 0..5), `scarce` (faces of the scarcest inner colour on the
+  unplaced pieces, plus those placed in `--scarce_box R0:R1,C0:C1` as if lifted;
+  frame colours ignored; 0 = a colour used up; `-`, sorted last, when nothing is
+  counted). `--sort` takes comma-separated keys (`--sort=-KEY`
   inverts); the table always shows the sort keys. With several inputs the `file`
   column shows the fewest trailing path parts that tell the files apart, at least
   folder/file (`beam1/out.csv`). `--out F` writes the rows re-ordered verbatim; `--rescore` rewrites

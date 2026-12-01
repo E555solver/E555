@@ -64,6 +64,18 @@ THE MEASURES
                 the break count. Fine-grained, so it breaks ties that the
                 integer measures leave. Lower is better.
 
+    scarce      faces of the scarcest inner colour on the pieces still to
+                place: the unplaced ones, plus the ones placed in
+                `--scarce_box R0:R1,C0:C1` (lifted, as if unplaced). Inner
+                colours only (those of the pieces with no grey side), the
+                inward face of edge pieces included, frame colours ignored.
+                0 means a colour is used up. Boards whose top is left with
+                fewer colours dive better, whichever colours they are; in an
+                unmarked stop-row-11 run, lower `scarce` above row 11 went
+                with higher dive scores. Shows `-`, and sorts last, when no
+                piece is counted (a complete board without --scarce_box).
+                Lower is better.
+
     clues       how many of the five Eternity II clue pieces sit at their
                 published cell and spin, 0..5, for whichever of the four
                 board orientations the board matches. Higher is better. A
@@ -180,6 +192,8 @@ USAGE
     python3 tools/E555_rank.py boards.csv --group_box frame.csv --out one_per_frame.csv
     python3 tools/E555_rank.py boards.csv --complete 0:8,0:15 --out rows_0_8.csv
     python3 tools/E555_rank.py boards.csv --split score 460 high.csv low.csv
+    python3 tools/E555_rank.py stop_rows.csv --sort scarce --top 200 --out pick.csv
+    python3 tools/E555_rank.py dived.csv --scarce_box 12:15,0:15 --sort scarce
 
     --sort takes a comma-separated list of measure names, applied in order,
     and always puts the BEST board first -- `--sort solid` gives the most
@@ -252,7 +266,18 @@ def _h(cell):
     return min(cell % SIDE, SIDE - 1 - cell % SIDE)
 
 
-def measure(pos, rot, seed):
+_INNER = {}
+
+def inner_colors(seed):
+    """The inner colours of a seed: those on the pieces with no grey side
+    (6..22 on both shipped seeds). Cached per seed."""
+    key = id(seed)
+    if key not in _INNER:
+        _INNER[key] = (seed, tuple(sorted({c for p in seed if GREY not in p for c in p})))
+    return _INNER[key][1]
+
+
+def measure(pos, rot, seed, scarce_cells=()):
     """All ranking measures of one board, from its pos/rot arrays.
 
     Raises ValueError if the board is not well formed -- a position outside
@@ -260,6 +285,9 @@ def measure(pos, rot, seed):
     cell. Measuring such a board silently loses one of the colliding pieces, and
     the numbers that come out then drive --sort, --rescore and --field as if
     they meant something; read_boards turns the exception into a skipped row.
+
+    `scarce_cells` (--scarce_box) adds the pieces placed there to the unplaced
+    ones that `scarce` counts.
     """
     board = V.build_board(pos, rot)             # the one strict board validator
     colors = {}
@@ -385,6 +413,20 @@ def measure(pos, rot, seed):
     # candidate still qualifies as a clue-satisfying solution.
     _clue_o, n_clues = V.clue_orient(pos, rot)
 
+    # The scarcest inner colour on the pieces still to place. Each face of a
+    # piece counts, whatever its spin; frame colours are left out.
+    inner = inner_colors(seed)
+    left = [p for p, cell in enumerate(pos) if cell == V.UNPLACED or cell in scarce_cells]
+    if left:
+        faces = dict.fromkeys(inner, 0)
+        for p in left:
+            for col in seed[p]:
+                if col in faces:
+                    faces[col] += 1
+        scarce = min(faces.values())
+    else:
+        scarce = "-"
+
     return dict(breaks=breaks, score=N_EDGES - breaks,
                 mismatches=mismatches, open=open_edges, solid=solid,
                 placed=n_placed, border=border,
@@ -395,7 +437,7 @@ def measure(pos, rot, seed):
                 clues=n_clues, span_area=span_area,
                 clean=clean_b + clean_t + clean_l + clean_r,
                 clean_max=max(clean_b, clean_t, clean_l, clean_r),
-                clusters=clusters, bad_cells=len(bad))
+                clusters=clusters, bad_cells=len(bad), scarce=scarce)
 
 
 # Public measures. Measures added later go at the END: scripts read --csv
@@ -403,7 +445,7 @@ def measure(pos, rot, seed):
 COLUMNS = ("breaks", "score", "solid", "placed", "border", "break_rows",
            "break_cols", "span", "clean_b", "clean_t", "clean_l",
            "clean_r", "corner_d", "clues", "span_area", "clean", "clean_max",
-           "clusters", "bad_cells", "mismatches", "open")
+           "clusters", "bad_cells", "mismatches", "open", "scarce")
 
 # Compact monitor table. The omitted measures remain available to --sort,
 # --field and --csv; they simply do not make every ordinary row wrap.
@@ -418,6 +460,9 @@ HIGH_IS_BETTER = {"score", "solid", "placed", "border", "clues",
 # `span` is text (HxW); as a sort or split key it means its area, H*W.
 SORT_ALIAS = {"span": "span_area"}
 SORTABLE = COLUMNS
+# Measures that may read "-" (nothing to measure): they always sort last.
+MAY_BE_EMPTY = {"scarce"}
+_EMPTY_KEY = 1 << 30
 
 
 def resolve_key(name):
@@ -511,7 +556,7 @@ def fingerprint(line, cells=None):
 
 
 def read_boards(paths, seed, skipped, progress_every=0, group_cells=None,
-                complete_cells=None, group_id=False, labels=None):
+                complete_cells=None, group_id=False, labels=None, scarce_cells=()):
     """Yield one light record per board row of every input file.
 
     The record keeps the input LINE, not the parsed field list and not the
@@ -529,7 +574,8 @@ def read_boards(paths, seed, skipped, progress_every=0, group_cells=None,
 
     With `complete_cells`, each record also says whether the board places every
     one of those cells (`complete`, for --complete). `labels` maps an input
-    path to its `file` column (default: the bare file name).
+    path to its `file` column (default: the bare file name). `scarce_cells`
+    goes to measure().
     """
     n = 0
     for path in paths:
@@ -543,7 +589,7 @@ def read_boards(paths, seed, skipped, progress_every=0, group_cells=None,
                     continue
                 cid, sol, pos, rot = rec
                 try:
-                    m = measure(pos, rot, seed)
+                    m = measure(pos, rot, seed, scarce_cells)
                 except ValueError as exc:
                     # idx still advances: the number in the message is the row's
                     # real position in the file, which is what the reader needs
@@ -589,8 +635,9 @@ def write_emit(path, records, rescore, quiet=False):
 
 
 def split_by_threshold(input_path, seed, key, threshold,
-                       at_least_path, below_path, skipped, quiet=False):
-    """Split one board file by an integer measure, preserving input order."""
+                       at_least_path, below_path, skipped, quiet=False, scarce_cells=()):
+    """Split one board file by an integer measure, preserving input order.
+    A board the measure reads `-` for goes to AT_LEAST, with the worse boards."""
     src = Path(input_path)
     high = Path(at_least_path)
     low = Path(below_path)
@@ -616,21 +663,26 @@ def split_by_threshold(input_path, seed, key, threshold,
     high_tmp.unlink(missing_ok=True)
     low_tmp.unlink(missing_ok=True)
 
-    n_high = n_low = 0
+    n_high = n_low = n_empty = 0
     try:
         with high_tmp.open("w", newline="") as out_high, \
              low_tmp.open("w", newline="") as out_low:
-            for record in read_boards([str(src)], seed, skipped):
+            for record in read_boards([str(src)], seed, skipped,
+                                      scarce_cells=scarce_cells):
                 line = record["line"]
                 if not line.endswith("\n"):
                     line += "\n"
-                if record[key] >= threshold:
+                n_empty += record[key] == "-"
+                if record[key] == "-" or record[key] >= threshold:
                     out_high.write(line)
                     n_high += 1
                 else:
                     out_low.write(line)
                     n_low += 1
 
+        if n_empty and n_empty == n_high + n_low:
+            raise SystemExit(f"[ERROR] {key}: no board has a piece to count; "
+                             "give --scarce_box R0:R1,C0:C1")
         # A rejected row is reported through the exit status, but the rows that
         # DID parse are still a correct split of what could be read, and
         # throwing them away silently left the caller with nothing at all.
@@ -644,6 +696,8 @@ def split_by_threshold(input_path, seed, key, threshold,
     if not quiet:
         print(f"[split] {key} >= {threshold}: {n_high} row(s) -> {high}")
         print(f"[split] {key} <  {threshold}: {n_low} row(s) -> {low}")
+        if n_empty:
+            print(f"[split] {key}: {n_empty} row(s) with nothing to count went to {high}")
     return n_high, n_low
 
 
@@ -672,7 +726,8 @@ def sort_key_of(keys, rec, seq):
     least-significant-first sort it replaces: ties keep input order, and the
     tuple is unique, so a heap never has to compare the records themselves.
     """
-    return tuple(-rec[n] if (n in HIGH_IS_BETTER) != worst_first else rec[n]
+    return tuple(_EMPTY_KEY if rec[n] == "-" else
+                 -rec[n] if (n in HIGH_IS_BETTER) != worst_first else rec[n]
                  for n, worst_first in keys) + (seq,)
 
 
@@ -941,6 +996,11 @@ def main():
     ap.add_argument("--diversity_metric", choices=("cells", "fraction"),
                     default="cells", help="farthest-first similarity: raw shared "
                          "cells (default) or fraction of the smaller placement")
+    ap.add_argument("--scarce_box", metavar="R0:R1,C0:C1",
+                    help="for the `scarce` measure: also count the pieces placed "
+                         "in this inclusive rectangle, as if lifted (on a complete "
+                         "board, e.g. 12:15,0:15 for the rows above a stop row 11). "
+                         "Without it `scarce` counts the unplaced pieces only")
     ap.add_argument("--max_mem", type=float, default=8.0, metavar="GB",
                     help="refuse an input projected to need more than this much "
                          "memory (default 8). A plain --top streams; --group_box "
@@ -980,6 +1040,7 @@ def main():
             raise SystemExit(f"[ERROR] unknown split key '{key}'; choose from: "
                              f"{', '.join(SORTABLE)}")
         key = resolve_key(key)
+        scarce_cells = frozenset(parse_box(args.scarce_box)) if args.scarce_box else ()
         try:
             threshold = int(threshold_text, 10)
         except ValueError:
@@ -988,7 +1049,8 @@ def main():
         seed = V.load_seed(V.find_seed(args.seed_file))
         skipped = []
         split_by_threshold(args.inputs[0], seed, key, threshold,
-                           at_least_path, below_path, skipped, args.quiet)
+                           at_least_path, below_path, skipped, args.quiet,
+                           scarce_cells)
         return _status(skipped)
 
     if args.rescore and not args.out:
@@ -1021,6 +1083,7 @@ def main():
                    parse_region(args.group_box) if args.group_box else None)
     diversity_cells = parse_region(args.diversity_box) if args.diversity_box else None
     complete_cells = parse_region(args.complete) if args.complete else None
+    scarce_cells = frozenset(parse_box(args.scarce_box)) if args.scarce_box else ()
 
     check_memory(args.inputs, args, group_cells)
     seed = V.load_seed(V.find_seed(args.seed_file))
@@ -1028,13 +1091,18 @@ def main():
     keys = parse_sort_spec(args.sort)
     stream = read_boards(args.inputs, seed, skipped, progress_every=12500,
                          group_cells=group_cells, complete_cells=complete_cells,
-                         group_id=args.group_id, labels=file_labels(args.inputs))
+                         group_id=args.group_id, labels=file_labels(args.inputs),
+                         scarce_cells=scarce_cells)
     # Counted as it streams, so --border_only can still report "N of M" without
     # a second pass and without holding the boards it rejects.
     seen = [0]
+    measured = set()                 # MAY_BE_EMPTY measures some board has a value for
     def _count(it):
         for r in it:
             seen[0] += 1
+            for n in MAY_BE_EMPTY:
+                if r[n] != "-":
+                    measured.add(n)
             yield r
     stream = _count(stream)
     border_kept = [0]
@@ -1077,6 +1145,11 @@ def main():
         if args.out:
             write_emit(args.out, [], args.rescore, args.quiet)
         return _status(skipped)
+    used = {n for n, _ in keys} | ({args.field} if args.field else set())
+    for n in sorted((used & MAY_BE_EMPTY) - measured):
+        if seen[0]:
+            raise SystemExit(f"[ERROR] {n}: no board has a piece to count; "
+                             "give --scarce_box R0:R1,C0:C1")
     if args.field:
         print(records[0][args.field])
         return _status(skipped)

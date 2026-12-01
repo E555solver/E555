@@ -317,6 +317,16 @@ step_rank() {
         || fail "rank --split span 80 did not put the 5x15 board below 80"
     echo "ok: rank labels folder/file, sorts and splits on span area and clean"
 
+    # scarce counts the unplaced pieces, or the ones --scarce_box lifts: rows
+    # 13-15 left unplaced and the same rows lifted from the whole board agree (2).
+    awk -F, 'BEGIN{OFS=","} {for (i = 3; i <= 258; i++) if ($i >= 208 && $i != 999) $i = 999; print}' \
+        data/board_example_462.csv > "$OUT/rank_top.csv"
+    [ "$(python3 tools/E555_rank.py "$OUT/rank_top.csv" --field scarce)" = 2 ] &&
+    [ "$(python3 tools/E555_rank.py data/board_example_462.csv --scarce_box 13:15,0:15 --field scarce)" = 2 ] &&
+        ! python3 tools/E555_rank.py data/board_example_462.csv --sort scarce > /dev/null 2>&1 \
+        || fail "rank scarce: unplaced rows 13-15 and --scarce_box 13:15,0:15 should both give 2"
+    echo "ok: rank scarce counts the unplaced pieces or the --scarce_box ones"
+
     # A region given as a mask file is the same region as the rectangle it draws;
     # --complete keeps a board only if it places every cell of the region.
     local r c line
