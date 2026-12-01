@@ -976,8 +976,10 @@ toward them, and every board is held to the rule.
     understates the share a real tolerance passes (the carriers rule loosens
     with it): auto1 at 4 faces 17% (at `S:4` itself), 38%, 32% unlocked; at 5
     faces 50% to 59%. auto2 at 8 faces (4N) 1.7%, 12 faces 25%, 13 faces 36%
-    (25% unlocked), 14 faces 49% (38%). `[sum] exhaust_inner_color` prints the
-    share that passed, to set `--exhaust_check S:k` from.
+    (25% unlocked), 14 faces 49% (38%). At the defaults themselves (another
+    seed): auto1 24% (37% unlocked), auto2 32% (53% unlocked, one
+    configuration). `[sum] exhaust_inner_color` prints the share that passed,
+    to set `--exhaust_check S:k` from.
     The 2-colour check tests the worse of the two colours, so it needs more
     room: on unmarked boards (run B; the random-edge boards of
     `data/best_463.csv`), 8:14 for the two colours voted passes the same share
