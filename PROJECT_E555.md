@@ -888,7 +888,7 @@ toward them, and every board is held to the rule.
   the right column (the bias below rewards it). At tau 0, 50 borders drawn
   this way were 50 distinct and marked 11 different colours. Rotations mode
   only marks.
-- **The rules** (exact; k the stop-row tolerance below, default 2N). At every
+- **The rules** (exact; k the stop-row tolerance below, default 4N). At every
   row r < S a board is dropped when
   - *edge fit:* the unplaced marked edges, all marked colours together, exceed
     the right-column cells r+1..S plus k minus the marked edges on the left
@@ -907,10 +907,15 @@ toward them, and every board is held to the rule.
   no edge, no left interface above S and no top of row S shows the colour. Needs exact demands (not with
   `--no_free_demand`).
 - **The stop-row tolerance** (`--exhaust_check S:k`, at most 32, default
-  `S:2N`; `S:0` is the exact rule): up to k marked faces may stay above S,
+  `S:4N`; `S:0` is the exact rule): up to k marked faces may stay above S,
   edges included. Measured with N = 2, S = 11, width 1000, 12
   configurations: `S:0` gives no board, `S:4` 31 boards from 3 configurations. `[sum] exhaust_inner_color`
-  then counts the stop-row boards by faces left, 0..k.
+  then counts the stop-row boards by faces left, 0..k. The default was `S:2N`
+  until long runs showed the limit binding: with N = 2 at `S:3`, 91% of the
+  stop-row boards had exactly 3 faces left and each face of tolerance gave
+  about 10x more of them, and 29 of 47 N = 1 boards that reached 464+ sat at
+  the limit of 2. Unmarked boards leave about 14 faces of each inner colour
+  above row 10, 3 to 10 of their scarcest.
 - **The loose checkpoints** (`--exhaust_check ROW:TOL[,ROW:TOL]`, rows below S,
   default `S-1:6`; up to 16 entries with S:k) prune earlier, heuristically, on the residual
   `residual_c = R_c - F_c - Q_c = S_c + T_c - Q_c`: `R_c` the faces of c on
@@ -1514,7 +1519,7 @@ boards or roots they write the same file at any thread count.
 | `--exhaust_border_color` | off | every random border uses up one frame colour within the bottom row and column 0 rows 1..S (5.3) |
 | `--exhaust_inner_color N` | 0 | use N inner colours up, inner and edge pieces, by the stop row: marked per border (edge commitment to bottom + left least likely by chance, hypergeometric p; best of (N+1)^3 lefts, x2 with `--exhaust_border_color`), beam bias, exact rules (5.9) |
 | `--lambda_exhaust_inner F` | 0.15 | the bias, in u_row per weighted face; 0 = off |
-| `--exhaust_check ROW:TOL,...` | S-1:6,S:2N | up to 16 entries; loose checkpoints below the stop row: marked-residual tolerances; `S:k` lets k marked faces stay at the stop row (`S:0` exact) |
+| `--exhaust_check ROW:TOL,...` | S-1:6,S:4N | up to 16 entries; loose checkpoints below the stop row: marked-residual tolerances; `S:k` lets k marked faces stay at the stop row (`S:0` exact) |
 | `--blackwood` | off | Blackwood preset (5.9): marks c14 c22 with his schedule; sets `--exhaust_border_color --stop_row 10 --exhaust_check 10:3 --backtrack_min_col 3 --no_top_dedup --end_dive 5000 --end_polish 6000 --parent_cap 16` unless given |
 | `--incomplete_top` | off | also write stop-row boards with two of the three segments (`_partial.csv`) or segment B alone (`_partial_B.csv`); with `--backtrack_row`, stop rows with exactly one break in columns K+1..15 instead (`_partial.csv`, dived as their own batch under `--end_dive`; 5.9), and their extension past column K searched again with one break, every board's under `--end_dive` (5.10); under `--backtrack_unlock_right`, the break anywhere on columns 1..W and the layered extension's second pass (5.9, 5.10); not unlocked without `--backtrack_row` |
 | `--beam_width K` | 250000 | boards per row |

@@ -748,7 +748,7 @@ static bool parity_ok_break(const BeamEntry *p, int a, int b) {
    colour's free supply: faces that will have to meet another inner face.
 
    THE EXACT RULES (exin_ok), k the stop-row tolerance (--exhaust_check S:k,
-   default 2N). At the stop row a board passes when at most k marked faces are
+   default 4N). At the stop row a board passes when at most k marked faces are
    left in all (sum over c of total_c - consumed_c). parity_ok has just shown
    S_c = R_c - D_c >= 0 with exact demands, and every marked edge still
    unplaced there -- in the right column or top above S, or on the left column
@@ -6828,7 +6828,7 @@ static void usage(const char *a0) {
 "                         up to 16 entries. Rows below S: a marked colour's residual\n"
 "                         (faces beyond the frame's needs) at most TOL (default\n"
 "                         S-1:6). S:K: at most K marked faces left at the stop row\n"
-"                         (default 2N; 0 = exact)\n"
+"                         (default 4N; 0 = exact)\n"
 "  --blackwood            preset after Joshua Blackwood's solver: marks c14 and c22,\n"
 "                         adds his colour schedule (a floor per row), and sets\n"
 "                         --exhaust_border_color --stop_row 10 --exhaust_check 10:3\n"
@@ -7549,8 +7549,8 @@ int main(int argc, char *argv[]) {
                       g_stop_row, g_exin_ck_tol[k], EXIN_TOLS_MAX);
             g_exin_tol[g_exin_ck_row[k]] = g_exin_ck_tol[k];
         }
-        if (g_exin_tol[g_stop_row] < 0)           /* the default: 2N marked faces may stay */
-            g_exin_tol[g_stop_row] = (int)(2 * g_exhaust_inner);
+        if (g_exin_tol[g_stop_row] < 0)           /* the default: 4N marked faces may stay */
+            g_exin_tol[g_stop_row] = (int)(4 * g_exhaust_inner);
         g_exin_tolS = g_exin_tol[g_stop_row];
         g_exin_notop_row = (int)g_stop_row;
         g_exin_K = exin_K(g_exhaust_inner);
