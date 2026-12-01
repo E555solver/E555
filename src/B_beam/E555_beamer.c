@@ -61,7 +61,9 @@
  *   --random_edges each bottom keeps the best of (N+1)^3 left columns, twice
  *   that many with --exhaust_border_color), biases
  *   the beam toward using them up, and keeps only boards that have used them
- *   up completely, inner and edge pieces, by the stop row (exin_*).
+ *   up completely, inner and edge pieces, by the stop row (exin_*). auto1 /
+ *   auto2 mark nothing from the border: after row 4 the beam votes for the
+ *   colours its boards already have fewest faces of (exin_auto_mark).
  *
  * END DIVES (--end_dive M --emit_score S)
  *   Instead of being written, each stop-row board is completed to 256 pieces
@@ -280,6 +282,14 @@ static bool     g_exhaust          = false;   /* --exhaust_border_color */
 #define EXIN_LAMBDA_DEFAULT 0.15
 #define EXIN_CK_MAX 16
 static uint32_t g_exhaust_inner    = 0;
+/* --exhaust_inner_color auto1|auto2: no marks from the border; after row
+   EXIN_AUTO_ROW the beam votes (each board for its N eligible colours with the
+   fewest faces left) and the N most voted become the configuration's marks
+   (exin_auto_mark). Default soft check at EXIN_AUTO_CK_ROW. */
+static bool     g_exin_auto        = false;
+#define EXIN_AUTO_ROW    4
+#define EXIN_AUTO_CK_ROW 8
+static int      g_exin_auto_pct[2] = {0, 0};   /* this configuration's vote shares, % */
 static double   g_lambda_exin      = EXIN_LAMBDA_DEFAULT;  /* --lambda_exhaust_inner */
 static int      g_exin_ck_row[EXIN_CK_MAX], g_exin_ck_tol[EXIN_CK_MAX];
 static int      g_exin_ck_n        = -1;    /* --exhaust_check entries; -1 = the default */
@@ -805,6 +815,8 @@ static struct {
     uint64_t dn[5];                                /* configurations by D_N (4 = 4 or more) */
     uint64_t short_marks;                          /* configurations with fewer than N eligible */
     uint64_t bw_skipped;                           /* --blackwood: borders where c14/c22 cannot be used up */
+    uint64_t auto_marked, auto_none;               /* auto: configurations marked; dead or no colour by row 4 */
+    double   auto_share;                           /* auto: vote shares of the marks, summed */
     uint64_t ck_checked[PUZZLE_SIDE + 1], ck_cut[EXIN_CUTS][PUZZLE_SIDE + 1];
     uint64_t left_s[EXIN_TOLS_MAX + 1];            /* stop-row boards passing, by marked faces left */
     double   res_sum[PUZZLE_SIDE + 1];             /* survivors' mean marked residual, summed */
@@ -987,7 +999,23 @@ static inline double exin_score(const BottomOrder *bot, const LeftOrder *lft, in
 /* Configuration start: mark the N eligible colours least likely committed by chance. */
 static void bw_config(const uint64_t root_used[4]);
 static bool clue_row_pinned(int row);
+static void exin_apply_marks(void) {
+    g_exin_dem_skip = g_exin_bias ? g_exin_mark : 0;
+    memset(g_exin_eall, 0, sizeof g_exin_eall);
+    memset(g_exin_call, 0, sizeof g_exin_call);
+    for (uint32_t m = g_exin_mark; m; m &= m - 1) {
+        const int ci = __builtin_ctz(m);
+        g_exin.marked[ci]++;
+        for (int k = 0; k < 4; k++) { g_exin_eall[k] |= g_exin_emask[ci][k]; g_exin_call[k] |= g_exin_cmask[ci][k]; }
+    }
+}
 static void exin_mark(uint64_t cfg_hash, const uint64_t root_used[4]) {
+    if (g_exin_auto) {          /* nothing marked until the vote after row EXIN_AUTO_ROW */
+        g_exin_mark = 0; g_exin_above = 0;
+        g_exin_auto_pct[0] = g_exin_auto_pct[1] = 0;
+        exin_apply_marks();
+        return;
+    }
     if (g_blackwood) bw_config(root_used);
     int d[NUM_INNER_COLORS], a[NUM_INNER_COLORS];
     const uint32_t ok = exin_deficits(g_cur_bottom, g_cur_left, d, a);
@@ -997,16 +1025,64 @@ static void exin_mark(uint64_t cfg_hash, const uint64_t root_used[4]) {
     (void)exin_pick(d, a, ok, tb, &g_exin_mark, &dn);
     g_exin_above = 0;
     for (uint32_t m = g_exin_mark; m; m &= m - 1) g_exin_above += a[__builtin_ctz(m)];
-    g_exin_dem_skip = g_exin_bias ? g_exin_mark : 0;
     if (dn >= 100) g_exin.short_marks++;
     g_exin.dn[dn % 100 < 4 ? dn % 100 : 4]++;
-    memset(g_exin_eall, 0, sizeof g_exin_eall);
-    memset(g_exin_call, 0, sizeof g_exin_call);
-    for (uint32_t m = g_exin_mark; m; m &= m - 1) {
-        const int ci = __builtin_ctz(m);
-        g_exin.marked[ci]++;
-        for (int k = 0; k < 4; k++) { g_exin_eall[k] |= g_exin_emask[ci][k]; g_exin_call[k] |= g_exin_cmask[ci][k]; }
+    exin_apply_marks();
+}
+
+/* auto1/auto2, once row EXIN_AUTO_ROW is the beam: every board votes for its N
+   eligible colours (exin_deficits: the left column above S, a clue above S and
+   a fixed top border rule colours out, as for border marks) with the fewest
+   faces left, R_c = total_c - consumed_c (ties by colour index); the N colours
+   with the most votes are marked (ties by a hash of the configuration), within
+   the stop-row budget for edges left on the left column above S. From the next
+   row on the rules, the bias and the colour-first candidates act on them. */
+static void exin_auto_mark(const BeamEntry *beam, uint32_t n, uint64_t cfg_hash) {
+    int d[NUM_INNER_COLORS], a[NUM_INNER_COLORS];
+    const uint32_t ok = exin_deficits(g_cur_bottom, g_cur_left, d, a);
+    uint64_t votes[NUM_INNER_COLORS] = {0};
+    for (uint32_t b = 0; b < n; b++) {
+        uint32_t took = 0;
+        for (uint32_t k = 0; k < g_exhaust_inner; k++) {
+            int best = -1, bestR = INT_MAX;
+            for (int ci = 0; ci < NUM_INNER_COLORS; ci++) {
+                if (!(ok >> ci & 1u) || (took >> ci & 1u)) continue;
+                const int R = g_inner_color_total[COLOR_MIN + ci] - beam[b].color_consumed[ci];
+                if (R < bestR) { bestR = R; best = ci; }
+            }
+            if (best < 0) break;
+            took |= 1u << best;
+            votes[best]++;
+        }
     }
+    uint32_t m = 0;
+    int above = 0, dsum = 0, short_n = 0;
+    double share = 0.0;
+    for (uint32_t k = 0; k < g_exhaust_inner; k++) {
+        int best = -1;
+        uint64_t best_tb = 0;
+        for (int ci = 0; ci < NUM_INNER_COLORS; ci++) {
+            if (!votes[ci] || (m >> ci & 1u) || above + exin_stay(d, a, ci) > g_exin_tolS) continue;
+            const uint64_t tb = splitmix64(cfg_hash ^ (0xE71Bull * (uint64_t)(ci + 1)));
+            if (best < 0 || votes[ci] > votes[best] || (votes[ci] == votes[best] && tb > best_tb)) {
+                best = ci; best_tb = tb;
+            }
+        }
+        if (best < 0) { short_n++; continue; }
+        m |= 1u << best;
+        above += exin_stay(d, a, best);
+        dsum += d[best] - a[best];
+        g_exin_auto_pct[k < 2 ? k : 1] = n ? (int)(100.0 * (double)votes[best] / (double)n + 0.5) : 0;
+        share += n ? (double)votes[best] / (double)n : 0.0;
+    }
+    g_exin_mark = m;
+    g_exin_above = above;
+    if (!m) { g_exin.auto_none++; return; }
+    if (short_n) g_exin.short_marks++;
+    g_exin.dn[dsum < 4 ? dsum : 4]++;
+    g_exin.auto_marked++;
+    g_exin.auto_share += share / (double)__builtin_popcount(m);
+    exin_apply_marks();
 }
 
 /* Faces of colour ci among the block frontier tops, columns 1..W. */
@@ -5977,7 +6053,15 @@ static void sweep_head(void) {
 static void sweep_beam_done(uint32_t kept) {
     if (g_verbose) return;
     sweep_head();
-    printf(" beam: %u %s |", kept, g_backtrack_row ? "roots" : "boards");
+    printf(" beam: %u %s", kept, g_backtrack_row ? "roots" : "boards");
+    if (g_exin_auto) {
+        printf(" auto=");
+        int k = 0;
+        for (uint32_t m = g_exin_mark; m; m &= m - 1, k++)
+            printf("%sc%d(%d%%)", k ? "," : "", COLOR_MIN + __builtin_ctz(m), g_exin_auto_pct[k < 2 ? k : 1]);
+        if (!g_exin_mark) printf("none");
+    }
+    printf(" |");
     fflush(stdout);
 }
 
@@ -6085,6 +6169,17 @@ static BeamResult beam_search_config(BeamCtx *ctx, Scratch **scratch,
         g_stats.t_mat += omp_get_wtime() - t0;
         BeamEntry *tmp = cur; cur = nxt; nxt = tmp;
         beam_n = n_sel; res.width = beam_n;
+        if (g_exin_auto && row == EXIN_AUTO_ROW) {
+            exin_auto_mark(cur, beam_n, cfg_hash);
+            if (g_verbose) {
+                printf("[beam] %s auto marks after row %d:", g_config_id_str, row);
+                int k = 0;
+                for (uint32_t m = g_exin_mark; m; m &= m - 1, k++)
+                    printf(" c%d (%d%% of the beam)", COLOR_MIN + __builtin_ctz(m), g_exin_auto_pct[k < 2 ? k : 1]);
+                printf("%s\n", g_exin_mark ? "" : " none eligible");
+                fflush(stdout);
+            }
+        }
         if (g_exhaust_inner && g_exin_mark) {
             double sum = 0.0;
             double q = 0.0;
@@ -6471,8 +6566,16 @@ static void print_summary(double wall_total, double init_s, double sweep_s) {
         printf(" configs\n");
     }
     if (g_exhaust_inner) {
-        printf("[sum] exhaust_inner_color %u (best of %d left columns, lambda %.3f): marked",
-               g_exhaust_inner, g_random_edges ? g_exin_K : 1, g_exin_bias ? g_lambda_exin : 0.0);
+        if (g_exin_auto)
+            printf("[sum] exhaust_inner_color auto%u (voted after row %d, lambda %.3f): %" PRIu64
+                   " configs marked, mean vote share %.0f%%, %" PRIu64 " not (died by row %d or no "
+                   "colour eligible); marked", g_exhaust_inner, EXIN_AUTO_ROW,
+                   g_exin_bias ? g_lambda_exin : 0.0, g_exin.auto_marked,
+                   g_exin.auto_marked ? 100.0 * g_exin.auto_share / (double)g_exin.auto_marked : 0.0,
+                   g_stats.configs - g_exin.auto_marked, EXIN_AUTO_ROW);
+        else
+            printf("[sum] exhaust_inner_color %u (best of %d left columns, lambda %.3f): marked",
+                   g_exhaust_inner, g_random_edges ? g_exin_K : 1, g_exin_bias ? g_lambda_exin : 0.0);
         int k = 0;
         for (int ci = 0; ci < NUM_INNER_COLORS; ci++)
             if (g_exin.marked[ci]) printf("%s c%d %" PRIu64, k++ ? "," : "", COLOR_MIN + ci, g_exin.marked[ci]);
@@ -6820,7 +6923,10 @@ static void usage(const char *a0) {
 "                         likely by chance to have so many edges on the bottom and\n"
 "                         left; --random_edges keeps the best of (N+1)^3 left columns\n"
 "                         (x2 with --exhaust_border_color). Exact cuts drop boards\n"
-"                         that can no longer make it\n"
+"                         that can no longer make it. auto1 / auto2: no marks from the\n"
+"                         border; after row 4 the beam votes for the 1 or 2 colours\n"
+"                         its boards have the fewest faces of left (default soft check\n"
+"                         8:10 / 8:14; needs the beam past row 4)\n"
 "  --lambda_exhaust_inner F\n"
 "                         bias toward the marked colours, in row score SDs per face\n"
 "                         (default 0.15; 0 = off)\n"
@@ -6958,8 +7064,8 @@ static void print_cmd(const char *a0, const char *seed_path, const char *csv_pat
     printf(" --stop_row %u", g_stop_row);
     if (g_blackwood) printf(" --blackwood");
     if (g_exhaust_inner) {
-        printf(" --exhaust_inner_color %u --lambda_exhaust_inner %g --exhaust_check ",
-               g_exhaust_inner, g_lambda_exin);
+        printf(" --exhaust_inner_color %s%u --lambda_exhaust_inner %g --exhaust_check ",
+               g_exin_auto ? "auto" : "", g_exhaust_inner, g_lambda_exin);
         int k = 0;
         for (int r = 1; r <= PUZZLE_SIDE; r++)
             if (g_exin_tol[r] >= 0) printf("%s%d:%d", k++ ? "," : "", r, g_exin_tol[r]);
@@ -7275,10 +7381,17 @@ int main(int argc, char *argv[]) {
         else if (!strcmp(argv[i], "--no_top_dedup"))              g_top_dedup = false;
         else if (!strcmp(argv[i], "--exhaust_border_color"))      g_exhaust = true;
         else if (!strcmp(argv[i], "--exhaust_inner_color") && i+1 < argc) {
-            char *end; long v = strtol(argv[++i], &end, 10);
-            if (*end || v < 0 || v > 8)
-                fatal("--exhaust_inner_color expects an integer in 0..8, got '%s'", argv[i]);
-            g_exhaust_inner = (uint32_t)v;
+            const char *v = argv[++i];
+            if (!strcmp(v, "auto1") || !strcmp(v, "auto2")) {
+                g_exin_auto = true;
+                g_exhaust_inner = (uint32_t)(v[4] - '0');
+            } else {
+                char *end; long n = strtol(v, &end, 10);
+                if (end == v || *end || n < 0 || n > 8)
+                    fatal("--exhaust_inner_color expects an integer in 0..8, auto1 or auto2, got '%s'", v);
+                g_exin_auto = false;
+                g_exhaust_inner = (uint32_t)n;
+            }
         }
         else if (!strcmp(argv[i], "--lambda_exhaust_inner") && i+1 < argc) {
             char *end; g_lambda_exin = strtod(argv[++i], &end);
@@ -7408,6 +7521,8 @@ int main(int argc, char *argv[]) {
     }
     if (g_blackwood) {                   /* the preset: explicit flags win */
         if (!g_random_edges) fatal("--blackwood samples its borders: it needs --random_edges");
+        if (g_exin_auto) fatal("--blackwood fixes its marks (c%d, c%d): not with --exhaust_inner_color auto%u",
+                               BW_C1, BW_C2, g_exhaust_inner);
         if (g_exhaust_inner && g_exhaust_inner != 2)
             fatal("--blackwood marks two colours (c%d, c%d): not with --exhaust_inner_color %u",
                   BW_C1, BW_C2, g_exhaust_inner);
@@ -7537,9 +7652,25 @@ int main(int argc, char *argv[]) {
             fatal("--exhaust_inner_color checks row stop_row-1: it needs --stop_row 2 or more");
         if (g_free_edges && !g_free_demand)
             fatal("--exhaust_inner_color needs exact demands: not with --no_free_demand");
+        if (g_exin_auto) {
+            if (g_unlock_right)
+                fatal("--exhaust_inner_color auto%u is not combined with --backtrack_unlock_right", g_exhaust_inner);
+            if (gen_stop_row() <= EXIN_AUTO_ROW)
+                fatal("--exhaust_inner_color auto%u votes after beam row %d: the beam must run past it "
+                      "(--backtrack_row, or --stop_row without it, above %d)", g_exhaust_inner,
+                      EXIN_AUTO_ROW, EXIN_AUTO_ROW);
+        }
         if (g_exin_ck_n < 0) {                    /* the default: S-1 loose (S itself is exact) */
             g_exin_ck_n = 0;
-            g_exin_ck_row[g_exin_ck_n] = (int)g_stop_row - 1; g_exin_ck_tol[g_exin_ck_n++] = 6;
+            if (g_exin_auto) {                    /* a soft check in the search: row 8, or S-1 below it */
+                const int r = (int)g_stop_row - 1 < EXIN_AUTO_CK_ROW ? (int)g_stop_row - 1 : EXIN_AUTO_CK_ROW;
+                if (r > EXIN_AUTO_ROW) {
+                    g_exin_ck_row[g_exin_ck_n] = r;
+                    g_exin_ck_tol[g_exin_ck_n++] = g_exhaust_inner == 1 ? 10 : 14;
+                }
+            } else {
+                g_exin_ck_row[g_exin_ck_n] = (int)g_stop_row - 1; g_exin_ck_tol[g_exin_ck_n++] = 6;
+            }
         }
         for (int k = 0; k < g_exin_ck_n; k++) {
             if (g_exin_ck_row[k] < 1 || g_exin_ck_row[k] > (int)g_stop_row)
@@ -7721,12 +7852,20 @@ int main(int argc, char *argv[]) {
     if (g_free_top_clue)
         printf("[cfg] free_top_clue=1 (the extension may place the top-left row-13 clue on any "
                "cell; the top-right one is left for the dives)\n");
-    if (g_exhaust_inner) {
+    if (g_exhaust_inner && g_exin_auto) {
+        printf("[cfg] exhaust_inner_color=auto%u (after row %d the beam votes: each board for its N "
+               "eligible colours with the fewest faces left, the N most voted marked; from row %d "
+               "beam bias lambda=%.3f; by row %u ",
+               g_exhaust_inner, EXIN_AUTO_ROW, EXIN_AUTO_ROW + 1,
+               g_exin_bias ? g_lambda_exin : 0.0, g_stop_row);
+    } else if (g_exhaust_inner) {
         printf("[cfg] exhaust_inner_color=%u (marks the N colours whose edge commitment to bottom + left is "
                "least likely by chance, smallest hypergeometric p; the edges left go to the "
                "right column%s; beam bias lambda=%.3f; by row %u ",
                g_exhaust_inner, g_random_edges ? ", best of K left columns per bottom" : "",
                g_exin_bias ? g_lambda_exin : 0.0, g_stop_row);
+    }
+    if (g_exhaust_inner) {
         if (g_exin_tolS) printf("at most %d marked faces left, edges included", g_exin_tolS);
         else printf("every marked colour used up, inner and edge pieces");
         for (int r = 1; r < (int)g_stop_row; r++)
@@ -7992,7 +8131,8 @@ int main(int argc, char *argv[]) {
                    first drawn on ties (no randomness of its own, so tau 0
                    runs repeat). Without the flag want is 1 and the loop is the
                    plain one, draw for draw. */
-                const unsigned want = g_exhaust_inner ? (unsigned)g_exin_K : 1u;
+                const bool exin_left = g_exhaust_inner && !g_exin_auto;   /* auto: marks come later */
+                const unsigned want = exin_left ? (unsigned)g_exin_K : 1u;
                 unsigned left_tries = ((g_clue_mask & CLUE_CORNERS) ? 64u : 1u) * want;
                 unsigned dup = 0, got = 0;
                 double best_sc = DBL_MAX;
@@ -8026,14 +8166,14 @@ int main(int argc, char *argv[]) {
                         g_border_stats.columns_clue_compatible++;
                         got_left = true;
                         got++;
-                        if (g_exhaust_inner) {
+                        if (exin_left) {
                             int dn;
                             const double sc = exin_score(&bot, &lft, &dn);
                             if (sc < best_sc) { best_sc = sc; best_dn = dn; best_key = bkey; exin_keep_left(&lft, &best_lft); }
                         }
                     }
                 }
-                if (g_exhaust_inner && got_left) { lft = best_lft; bkey = best_key; }
+                if (exin_left && got_left) { lft = best_lft; bkey = best_key; }
                 if (g_blackwood && got_left && best_dn >= 100) {
                     /* c14 or c22 has more edges on the left column above the stop
                        row than its tolerance on every column drawn: the stop row

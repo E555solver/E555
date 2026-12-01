@@ -951,6 +951,33 @@ toward them, and every board is held to the rule.
   Without the flag nothing changes: the database order already is the plain
   beam's ranking, and there is no colour to sort by. `E555_EXIN_PROBE=1`
   turns the orderings off and prints the probe and the bonus spread by row.
+- **Auto marks (`--exhaust_inner_color auto1` / `auto2`).** Instead of
+  marking from the border, the run follows the colours the beam is already
+  running low on.
+  - The border is drawn as without the flag (one left column, no best of K)
+    and nothing is marked, so rows 1..4 run as a plain beam.
+  - After row 4 (a beam row: the beam must run past it, `--backtrack_row` or
+    `--stop_row` above 4) every board votes for its N eligible colours with
+    the fewest faces left on the inner pieces (eligible as above: the left
+    column above S, a clue above S and a fixed top border rule colours out).
+    The N most voted are marked; from row 5 the bias, the colour-first
+    candidates and every rule act on them as on border marks.
+  - Why row 4: on run B's boards (no marks) the colour a board had fewest
+    faces of after row 4 ended among its 2 scarcest at the stop row in 56% of
+    them (62% after row 5, 12% by chance), and within a configuration a median
+    66% of the boards agree on it. With `--backtrack_row 6` it leaves rows 5-6
+    for the bias.
+  - The default checks are a soft residual check at row 8 (or S-1 when S is 9
+    or less), `8:10` for auto1 and `8:14` for auto2, plus the stop row at 4N.
+    The 2-colour check tests the worse of the two colours, so it needs more
+    room: on unmarked boards (run B; the random-edge boards of
+    `data/best_463.csv`), 8:14 for the two colours voted passes the same share
+    as 8:10 for one (84% and about 45%). Explicit `--exhaust_check` wins.
+  - Not with `--blackwood` (fixed marks) or `--backtrack_unlock_right`.
+  - The `[sweep]` line shows the marks and their vote shares
+    (`auto=c13(70%),c21(44%)`), `--verbose` a `[beam] ... auto marks` line, and
+    `[sum] exhaust_inner_color autoN` the configurations marked, the mean vote
+    share and those left unmarked (dead by row 4, or no colour eligible).
 - `[sum] exhaust_inner_color N` gives the marks, the D_N histogram of the
   borders run and the stop-row boards by marked faces left; `[sum] exhaust
   cuts by row` the boards tested and those cut by the edge fit, the carriers,
@@ -1517,9 +1544,9 @@ boards or roots they write the same file at any thread count.
 | `--random_edges`, `--samples N` | off, 1 | sample borders (5.3); 0 = unlimited bottoms |
 | `--BL/--BR/--TL/--TR P` | -- | pin a corner piece (`--random_edges`) |
 | `--exhaust_border_color` | off | every random border uses up one frame colour within the bottom row and column 0 rows 1..S (5.3) |
-| `--exhaust_inner_color N` | 0 | use N inner colours up, inner and edge pieces, by the stop row: marked per border (edge commitment to bottom + left least likely by chance, hypergeometric p; best of (N+1)^3 lefts, x2 with `--exhaust_border_color`), beam bias, exact rules (5.9) |
+| `--exhaust_inner_color N` | 0 | use N inner colours up, inner and edge pieces, by the stop row: marked per border (edge commitment to bottom + left least likely by chance, hypergeometric p; best of (N+1)^3 lefts, x2 with `--exhaust_border_color`), beam bias, exact rules (5.9). `auto1` / `auto2`: marked after row 4 by the beam's vote, default soft check `8:10` / `8:14` |
 | `--lambda_exhaust_inner F` | 0.15 | the bias, in u_row per weighted face; 0 = off |
-| `--exhaust_check ROW:TOL,...` | S-1:6,S:4N | up to 16 entries; loose checkpoints below the stop row: marked-residual tolerances; `S:k` lets k marked faces stay at the stop row (`S:0` exact) |
+| `--exhaust_check ROW:TOL,...` | S-1:6,S:4N (auto: 8:10 or 8:14, S:4N) | up to 16 entries; loose checkpoints below the stop row: marked-residual tolerances; `S:k` lets k marked faces stay at the stop row (`S:0` exact) |
 | `--blackwood` | off | Blackwood preset (5.9): marks c14 c22 with his schedule; sets `--exhaust_border_color --stop_row 10 --exhaust_check 10:3 --backtrack_min_col 3 --no_top_dedup --end_dive 5000 --end_polish 6000 --parent_cap 16` unless given |
 | `--incomplete_top` | off | also write stop-row boards with two of the three segments (`_partial.csv`) or segment B alone (`_partial_B.csv`); with `--backtrack_row`, stop rows with exactly one break in columns K+1..15 instead (`_partial.csv`, dived as their own batch under `--end_dive`; 5.9), and their extension past column K searched again with one break, every board's under `--end_dive` (5.10); under `--backtrack_unlock_right`, the break anywhere on columns 1..W and the layered extension's second pass (5.9, 5.10); not unlocked without `--backtrack_row` |
 | `--beam_width K` | 250000 | boards per row |
