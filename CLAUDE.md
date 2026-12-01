@@ -99,3 +99,4 @@ tools/   viewer, rank (--rescore), rotate (--sink), distiller (dive screen -> fi
 - **Docs:** PROJECT_E555.md documents behaviour and flags concisely. Small internal details stay in code comments.
 - **Output:** every stdout line must be useful to the user running the tool. Diagnostics go behind `--verbose` or a test-only environment variable.
 - **Before blaming a change for a failing check,** run that check against a binary built from the base commit.
+- `experiments/command_scratch.txt` is scratch space for recommended run commands for the user: stack new ones in it, each with a one-sentence `#` header (date and objective). It is a minor convenience: don't document it anywhere else.

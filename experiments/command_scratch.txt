@@ -1,0 +1,11 @@
+# 2026-12-01 -- 10 h, 6 threads: test auto1 inner-colour exhaustion with --emit_hinges, greedy bottoms and 4 columns per bottom for more border diversity.
+bin/E555_beamer data/seed_Edge5.txt --random_edges --samples 0 --exhaust_border_color \
+  --exhaust_inner_color auto1 --clue_center \
+  --top_columns 4 --tau_bottoms 0 --tau_columns 0.1 \
+  --beam_width 60000 --backtrack_row 6 --backtrack_row_factor 4 --stop_row 10 \
+  --extend_nodes 100000000 --backtrack_min_col 5 \
+  --emit_hinges 100 \
+  --end_dive 35000 --end_polish 50000 \
+  --time_limit 300 --wall_time 10h --threads 6 \
+  --db_file E555.db --out_dir beam_out_auto1_hinges --verbose --print_cmd \
+  > beamer_auto1_hinges_s10_b6_c5_w60k.out 2>&1
