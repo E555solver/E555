@@ -23,8 +23,8 @@ bash examples/01_beamer_quickstart.sh  # borders sampled from the seed
 python3 tools/E555_viewer.py beam_out/beam_completions_random_10.csv
 ```
 
-The viewer prints the board as ASCII (with `#` marking mismatched junctions)
-and a ready-to-open [e2.bucas.name](https://e2.bucas.name) URL. To compare many
+The viewer prints the board as ASCII (with `#` marking mismatched junctions),
+and with `--url_bucas` a ready-to-open [e2.bucas.name](https://e2.bucas.name) URL. To compare many
 boards instead of one, `python3 tools/E555_rank.py *.csv` ranks them by how *compact* their breaks
 are, not just how many there are. When a corpus grows past what you can hand to CP-SAT,
 `python3 tools/E555_distiller.py boards.csv.gz --top 25` screens every board with

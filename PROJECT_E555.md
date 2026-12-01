@@ -2670,19 +2670,25 @@ the identifier third; the run ends with the min/max/mean/std/median score), plus
 
 ## 10. Tools
 
-- **`tools/E555_viewer.py`** -- ASCII board (`#` marks broken junctions),
-  placement and match statistics, frame check, an e2.bucas.name URL; `--diff A B`
-  compares two rows; `--row N`, `--all` (one URL per row), `--name`, `--no_board`,
-  `--no_url`, `--seed_file` (default `./seed_Edge5.txt`, then `data/`). It is also
-  the shared Python module (clue table, board
-  parsing) that the rank tool and the CP-SAT tools import.
+- **`tools/E555_viewer.py`** -- ASCII board (`#` marks broken junctions; rows and
+  columns numbered from 0), placement and match statistics, solid pieces with the
+  span of the breaks, frame check; `--url_bucas` adds an e2.bucas.name URL;
+  `--diff A B` compares two rows; `--row N`, `--all` (one URL per row), `--name`,
+  `--no_board`, `--seed_file` (default `./seed_Edge5.txt`, then `data/`). The
+  retired `--no_url` is accepted and ignored. It is also the shared Python module
+  (clue table, board parsing, junctions, the solid count) that the rank tool and
+  the CP-SAT tools import.
 - **`tools/E555_rank.py`** -- ranks board CSVs by measures the score cannot see:
-  `breaks`, `score`, `solid`, `placed`, `border`, `break_rows`, `break_cols`
+  `breaks`, `score`, `solid` (the most placed pieces that can stay with no
+  mismatch between any two: placed minus a minimum cover of the mismatches, exact
+  by bipartite matching; pieces beside holes count, a frame piece with a non-grey
+  outward face does not), `placed`, `border`, `break_rows`, `break_cols`
   (compactness), `span` (bounding box of the breaks, `HxW`; as a key its area,
   also the `span_area` column), `clusters` (8-connected groups of break cells),
   `bad_cells` (cells touched by a break), `mismatches` and `open` (clashing vs
-  half-empty junctions), `clean_b/t/l/r` (break-free rows or columns from each
-  border) with their sum `clean` and maximum `clean_max`,
+  half-empty junctions), `clean_b/t/l/r` (complete rows or columns from each
+  border with no mismatch inside the block: a break on the seam just beyond it
+  counts against the next line only) with their sum `clean` and maximum `clean_max`,
   `corner_d` (distance of the breaks to their nearest corner), `clues` (clue
   pieces in place, 0..5), `scarce` (faces of the scarcest inner colour on the
   unplaced pieces, plus those placed in `--scarce_box R0:R1,C0:C1` as if lifted;
@@ -2704,7 +2710,8 @@ the identifier third; the run ends with the min/max/mean/std/median score), plus
   Output: a table (`--no_id`, `--quiet`) or CSV (`--csv`); `--count`,
   `--field NAME` and `--split KEY N A.csv B.csv` serve scripts; `--seed_file`.
   `--top N` streams with bounded
-  memory; `--max_mem` (8 GB) refuses larger inputs up front.
+  memory (the table header then reads `N of M board(s)`, M the boards read);
+  `--max_mem` (8 GB) refuses larger inputs up front.
 - **`tools/E555_rotate.py`** -- turns every board by N quarter-turns clockwise
   (`--all` writes all four), losslessly and re-scored; `--holes` turns a mask
   with it (`--holes_out`; `--out` names the board file; `--seed_file`); `--rotations` turns a Stage A rotations file (a border piece's spin

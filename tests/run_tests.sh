@@ -261,14 +261,20 @@ step_compile() {
 
 step_viewer() {
     python3 tools/E555_viewer.py data/synth_solution_480.csv --seed_file data/synth_seed.txt \
-        --no_board --no_url > /dev/null   # parse check
+        --no_board --no_url > /dev/null   # parse check; the retired --no_url is ignored
     # Not piped into `grep -q`: the match is on line 5 of 43, so grep exits at
     # once, the viewer takes SIGPIPE on the rest of the board, and `pipefail`
     # turns that into a failed check -- a gate that goes red on a passing tool.
     python3 tools/E555_viewer.py data/synth_solution_480.csv --seed_file data/synth_seed.txt \
-        --no_url > "$OUT/viewer.txt"
+        --url_bucas > "$OUT/viewer.txt"
     grep -q "Correct edges : 480 / 480" "$OUT/viewer.txt" || fail "expected 480/480"
-    echo "ok: 480/480"
+    grep -q "Solid pieces  : 256 / 256   (100.0%) , span -" "$OUT/viewer.txt" \
+        || fail "expected 256/256 solid and no span"
+    grep -q "^https://e2.bucas.name/#" "$OUT/viewer.txt" || fail "--url_bucas printed no URL"
+    python3 tools/E555_viewer.py data/synth_solution_480.csv --seed_file data/synth_seed.txt \
+        > "$OUT/viewer_nourl.txt"
+    ! grep -q "bucas" "$OUT/viewer_nourl.txt" || fail "the URL is printed without --url_bucas"
+    echo "ok: 480/480, 256 solid, URL only with --url_bucas"
 }
 
 # --rescore is the only writer in the repo that rewrites field 2 as the true
@@ -291,12 +297,20 @@ step_rank() {
     python3 tools/E555_rank.py data/board_example_462.csv --csv > "$OUT/rank.csv"
     rscore=$(awk -F, 'NR==2{print $5}' "$OUT/rank.csv")   # solid
     rbreak=$(awk -F, 'NR==2{print $3}' "$OUT/rank.csv")   # breaks
-    [ "$rscore" = "229" ] || fail "rank solid=$rscore, viewer says 229"
+    # solid: 18 breaks, 12 pieces cover them all (exact minimum cover); clean_b:
+    # rows 0..11 hold no mismatch, the breaks on the seam above row 11 count
+    # against row 12 only
+    [ "$rscore" = "244" ] || fail "rank solid=$rscore, want 244"
     [ "$rbreak" = "18" ] || fail "rank breaks=$rbreak, want 18"
+    rclean=$(awk -F, 'NR==2{print $11}' "$OUT/rank.csv")  # clean_b
+    [ "$rclean" = "12" ] || fail "rank clean_b=$rclean, want 12"
+    python3 tools/E555_viewer.py data/board_example_462.csv > "$OUT/view_462.txt"
+    grep -q "Solid pieces  : 244 / 256   (95.3%) , span 5x15" "$OUT/view_462.txt" \
+        || fail "the viewer's solid line does not read 244 solid, span 5x15"
     python3 tools/E555_rank.py data/board_example_462.csv --out "$OUT/rank_emit.csv" > /dev/null
     cmp -s data/board_example_462.csv "$OUT/rank_emit.csv" \
         || fail "rank --out did not reproduce the input row verbatim"
-    echo "ok: rank agrees with the viewer (18 breaks, 229 solid), --out is verbatim"
+    echo "ok: rank agrees with the viewer (18 breaks, 244 solid, span 5x15, clean_b 12), --out is verbatim"
 
     # Same file name in two folders: the file column names the folder too. The
     # derived columns (appended after clues, so older positions hold): span 5x15
@@ -308,7 +322,7 @@ step_rank() {
         --csv > "$OUT/rank_span.csv"
     # file,row,id,breaks,...,span=$11,clean_b..r=$12-15,..,span_area=$18,clean,clean_max,
     # clusters,bad_cells,mismatches=$23,open=$24
-    awk -F, '$1=="ra/b.csv" && $18==75 && $19==$12+$13+$14+$15 && $20==11 && $4==$23+$24 && $24==0 {a=1}
+    awk -F, '$1=="ra/b.csv" && $18==75 && $19==$12+$13+$14+$15 && $20==12 && $4==$23+$24 && $24==0 {a=1}
              $1=="rb/b.csv" && $24>0 && $4==$23+$24 {b=1}
              END {exit !(a && b)}' "$OUT/rank_span.csv" \
         || fail "rank: folder labels or span_area/clean/clean_max/mismatches/open are wrong"
@@ -3272,7 +3286,7 @@ step_cpsat_chain() {
     for f in chain1 chain2 chain3; do
         nf=$(awk -F, '{print NF; exit}' "$OUT/$f.csv")
         [ "$nf" = "514" ] || fail "$f.csv has $nf fields (want 514)"
-        python3 tools/E555_viewer.py "$OUT/$f.csv" --no_board --no_url
+        python3 tools/E555_viewer.py "$OUT/$f.csv" --no_board
     done
     # the topper beam ranks must be genuinely different boards, not near-duplicates
     diffs=$(awk -F, 'NR<=2{for(i=3;i<=258;i++)a[NR,i]=$i}
@@ -3383,7 +3397,7 @@ step_beamer_micro() {
         || { grep "^\[colv\]" "$OUT/beamer.log"; fail "column rotation self-check did not pass"; }
     comp="$OUT/beam/beam_completions_random_10.csv"
     if [ -s "$comp" ]; then
-        python3 tools/E555_viewer.py "$comp" --no_board --no_url
+        python3 tools/E555_viewer.py "$comp" --no_board
         echo "ok: run complete, emissions parse"
     else
         echo "ok: run complete (this config went extinct -- normal for a micro-run)"

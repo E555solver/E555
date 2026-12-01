@@ -107,7 +107,7 @@ banner() { echo; echo "=========================================================
            echo "  $*"; echo "==============================================================="; echo; }
 rows()   { python3 "$TOOLS/E555_rank.py" "$1" --count; }
 best()   { python3 "$TOOLS/E555_rank.py" "$1" --seed_file "$SEED" --field score; }
-show()   { echo; python3 "$TOOLS/E555_viewer.py" "$1" --seed_file "$SEED" --no_url --row 0; echo; }
+show()   { echo; python3 "$TOOLS/E555_viewer.py" "$1" --seed_file "$SEED" --row 0; echo; }
 
 # rank FILE -- rewrite a board CSV in place, best board first. --rescore
 # recomputes field 2 as the number of matched edges (0..480) whatever tool wrote

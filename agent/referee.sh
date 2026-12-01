@@ -37,7 +37,7 @@ python3 "$REPO/tools/E555_rank.py" "$1" --seed_file "$SEED" --top 1 --csv \
 id=$(awk -F, 'NR == 2 {print $2}' "$TMP/rank.csv")
 ranked=$(awk -F, 'NR == 2 {print $4}' "$TMP/rank.csv")
 
-python3 "$REPO/tools/E555_viewer.py" "$TMP/best.csv" --seed_file "$SEED" --no_url > "$TMP/view.txt"
+python3 "$REPO/tools/E555_viewer.py" "$TMP/best.csv" --seed_file "$SEED" > "$TMP/view.txt"
 placed=$(sed -n 's/^  Placed cells  : *\([0-9]*\) \/ 256.*/\1/p' "$TMP/view.txt")
 score=$(sed -n 's/^  Correct edges : *\([0-9]*\) \/ 480.*/\1/p' "$TMP/view.txt")
 viol=$(sed -n 's/^  Border check  : *\([0-9]*\) frame VIOLATIONS.*/\1/p' "$TMP/view.txt")

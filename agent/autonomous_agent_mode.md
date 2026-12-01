@@ -139,7 +139,7 @@ index there without `--end_dive`. Never trust field 2: ask the referee.
 bash ../../referee.sh FILE                       # official: REFEREE verdict=VALID score=465 breaks=15 ...
 python3 tools/E555_rank.py FILE --top 5       # where the breaks are
 python3 tools/E555_rank.py FILE --diverse 10 --out x.csv   # 10 mutually distinct boards
-python3 tools/E555_viewer.py FILE --row 0 --no_url         # the picture ('#' = break)
+python3 tools/E555_viewer.py FILE --row 0                  # the picture ('#' = break)
 ```
 The `rank` columns: `score`, `placed`, `break_rows`, `break_cols`, `span`,
 `clean_b/clean_t/clean_l/clean_r` (clean complete rows/columns from each edge),
@@ -502,7 +502,7 @@ repo-correct as written. The condition is under the 4,000-character limit of
   `bash agent/referee.sh agent/labs/<id>/frontier/frontier.csv` from the repo root.
 - The frontier board is always `agent/labs/<id>/frontier/frontier.csv`. View it with
   `python3 tools/E555_viewer.py agent/labs/<id>/frontier/frontier.csv` from the repo
-  root (the viewer's URL opens it on e2.bucas.name).
+  root (add `--url_bucas` for a URL that opens it on e2.bucas.name).
 - **A usage limit** pauses the campaign until the window resets, then Claude
   Code continues it (section 4.2). Nothing is lost: the clocks count run time.
 - **Resume another day:** `cd agent/labs/<id>` and relaunch with the same command

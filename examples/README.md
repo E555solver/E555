@@ -65,7 +65,7 @@ script. Between steps:
 
 ```bash
 python3 tools/E555_rank.py   FILE --seed_file data/seed_Edge5.txt --top 10   # ranked, rescored
-python3 tools/E555_viewer.py FILE --seed_file data/seed_Edge5.txt            # ASCII board + web URL
+python3 tools/E555_viewer.py FILE --seed_file data/seed_Edge5.txt --url_bucas   # ASCII board + web URL
 ```
 
 `E555_rank.py` recomputes the score from the seed and shows where the breaks

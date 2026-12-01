@@ -22,8 +22,13 @@ THE MEASURES
                 Lower is better. It is sortable but omitted from the human
                 table because score carries the same information.
     score       matched internal edges, 0..480. Higher is better.
-    solid       pieces with all four sides satisfied (the viewer's "Solid
-                pieces"), 0..256. Higher is better.
+    solid       the most placed pieces that can stay on the board with no
+                mismatch between any two of them: placed minus the fewest
+                pieces to lift so that no clash is left (exact, a bipartite
+                matching). A piece beside an empty cell can be solid; a frame
+                piece showing a non-grey outward face is always lifted. One
+                isolated break costs 1, a piece with four bad sides costs 1.
+                The viewer's "Solid pieces". 0..256. Higher is better.
     placed      pieces on the board, 0..256.
     border      longest unbroken run of the external frame, walked from the
                 bottom-left corner counter-clockwise, stopping at the first frame
@@ -50,9 +55,12 @@ THE MEASURES
     open        junctions beside an empty cell; breaks = mismatches + open.
                 Lower is better.
 
-    clean_b     contiguous COMPLETE, mismatch-free rows from row 0 upward.
+    clean_b     contiguous COMPLETE rows from row 0 upward with no mismatch
+                inside the block: rows 0..k-1 count when every junction with
+                both pieces in them matches. A break on the seam above the
+                block is the next row's fault and does not count against it.
     clean_t     the same from row 15 downward.
-    clean_l     contiguous complete, mismatch-free columns from col 0 rightward.
+    clean_l     the same for columns from col 0 rightward.
     clean_r     the same from col 15 leftward. An open frontier just beyond a
                 complete line does not invalidate it. Higher is better.
     clean       clean_b + clean_t + clean_l + clean_r. Higher is better.
@@ -214,27 +222,15 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import E555_viewer as V                      # seed loading, row parsing, board build
 
-SIDE, N_PIECES, N_EDGES, GREY = V.SIDE, V.N_PIECES, V.N_EDGES, 0
-NORTH, EAST, SOUTH, WEST = 0, 1, 2, 3
+SIDE, N_PIECES, N_EDGES, GREY = V.SIDE, V.N_PIECES, V.N_EDGES, V.GREY
+NORTH, EAST, SOUTH, WEST = V.NORTH, V.EAST, V.SOUTH, V.WEST
 
-# Every internal junction as (cell_a, cell_b, side_of_a, side_of_b), the same
-# construction Stage C uses.
-ALL_JUNCTIONS = []
-for _cell in range(N_PIECES):
-    _r, _c = divmod(_cell, SIDE)
-    if _c + 1 < SIDE: ALL_JUNCTIONS.append((_cell, _cell + 1, EAST, WEST))
-    if _r + 1 < SIDE: ALL_JUNCTIONS.append((_cell, _cell + SIDE, NORTH, SOUTH))
-
-# Which outward sides a cell must show as grey, by position on the frame.
-FRAME_SIDES = {}
-for _cell in range(N_PIECES):
-    _r, _c = divmod(_cell, SIDE)
-    _s = []
-    if _r == SIDE - 1: _s.append(NORTH)
-    if _r == 0:        _s.append(SOUTH)
-    if _c == SIDE - 1: _s.append(EAST)
-    if _c == 0:        _s.append(WEST)
-    if _s: FRAME_SIDES[_cell] = tuple(_s)
+# Every internal junction as (cell_a, cell_b, side_of_a, side_of_b), and the
+# outward sides each frame cell must show as grey. Defined in the viewer (the
+# same construction Stage C uses); re-exported here for the scripts that
+# import them from this module.
+ALL_JUNCTIONS = V.ALL_JUNCTIONS
+FRAME_SIDES = V.FRAME_SIDES
 
 # Frame cells as a ring from the bottom-left corner, counter-clockwise: bottom
 # row L->R, right column up, top row R->L, left column down. 60 cells; a board's
@@ -298,14 +294,17 @@ def measure(pos, rot, seed, scarce_cells=()):
     n_placed = len(colors)
 
     # One pass separates real color mismatches from unresolved junctions.
-    # `bad` retains the viewer's solidity semantics: a piece beside a hole is not
-    # solid. Deficit rows/columns still describe the whole unresolved region.
+    # Deficit rows/columns describe the whole unresolved region. A mismatch is
+    # also filed by its far side from each border (`hi_*`: its upper row and
+    # right column, `lo_*`: its lower row and left column): seen from the
+    # bottom, a break on the seam above row k is the row above's fault, so rows
+    # 0..k stay a clean foundation.
     breaks = mismatches = open_edges = 0
     corner_d = 0
-    bad = set()
     rows, cols = set(), set()
     mismatch_rows, mismatch_cols = set(), set()
-    for a, b, da, db in ALL_JUNCTIONS:
+    hi_rows, lo_rows, hi_cols, lo_cols = set(), set(), set(), set()
+    for a, b, da, db in ALL_JUNCTIONS:          # b is a's right neighbour or above it
         ca, cb = colors.get(a), colors.get(b)
         if ca is not None and cb is not None:
             if ca[da] == cb[db]:
@@ -313,30 +312,25 @@ def measure(pos, rot, seed, scarce_cells=()):
             mismatches += 1
             mismatch_rows.update((a // SIDE, b // SIDE))
             mismatch_cols.update((a % SIDE, b % SIDE))
+            hi_rows.add(b // SIDE); lo_rows.add(a // SIDE)
+            hi_cols.add(b % SIDE);  lo_cols.add(a % SIDE)
         else:
             open_edges += 1
         breaks += 1
         corner_d += _v(a) + _v(b) + _h(a) + _h(b)
-        bad.add(a); bad.add(b)
         rows.update((a // SIDE, b // SIDE))
         cols.update((a % SIDE, b % SIDE))
 
     # A mis-seated frame face is not an internal junction, but it still makes the
     # corresponding complete row/column unusable as a locked foundation.
-    frame_bad_rows, frame_bad_cols = set(), set()
-    for cell, col in colors.items():
-        for side in FRAME_SIDES.get(cell, ()):
-            if col[side] != GREY:
-                frame_bad_rows.add(cell // SIDE)
-                frame_bad_cols.add(cell % SIDE)
-                bad.add(cell)
+    fbad = V.frame_bad(colors)
+    frame_bad_rows = {cell // SIDE for cell in fbad}
+    frame_bad_cols = {cell % SIDE for cell in fbad}
 
-    solid = 0
-    for cell, col in colors.items():
-        if cell in bad:
-            continue
-        if all(col[s] == GREY for s in FRAME_SIDES.get(cell, ())):
-            solid += 1
+    # Cells touched by a break (span, clusters, bad_cells) and the solid count
+    # come from the viewer, so the two tools always agree.
+    bad = V.break_cells(colors)
+    solid = V.solid_count(colors)
 
     occupied = set(colors)
     row_full = [all(r * SIDE + c in occupied for c in range(SIDE))
@@ -345,7 +339,8 @@ def measure(pos, rot, seed, scarce_cells=()):
                 for c in range(SIDE)]
 
     def leading_clean(order, full, mismatched, frame_bad):
-        """Complete lines from one side before the first hole or true mismatch."""
+        """Complete lines from one side before the first hole, bad frame face,
+        or line holding the far side of a mismatch."""
         n = 0
         for k in order:
             if not full[k] or k in mismatched or k in frame_bad:
@@ -354,10 +349,10 @@ def measure(pos, rot, seed, scarce_cells=()):
         return n
 
     up, down = range(SIDE), range(SIDE - 1, -1, -1)
-    clean_b = leading_clean(up, row_full, mismatch_rows, frame_bad_rows)
-    clean_t = leading_clean(down, row_full, mismatch_rows, frame_bad_rows)
-    clean_l = leading_clean(up, col_full, mismatch_cols, frame_bad_cols)
-    clean_r = leading_clean(down, col_full, mismatch_cols, frame_bad_cols)
+    clean_b = leading_clean(up, row_full, hi_rows, frame_bad_rows)
+    clean_t = leading_clean(down, row_full, lo_rows, frame_bad_rows)
+    clean_l = leading_clean(up, col_full, hi_cols, frame_bad_cols)
+    clean_r = leading_clean(down, col_full, lo_cols, frame_bad_cols)
 
     # Clean-border arc: walk the frame ring from the bottom-left corner, counting
     # consecutive frame cells that are placed and whose seam to the previous frame
@@ -381,13 +376,9 @@ def measure(pos, rot, seed, scarce_cells=()):
         if colors[BORDER_RING[-1]][sa] != colors[BORDER_RING[0]][sb]:
             border = N_BORDER - 1
 
-    if bad:
-        rr = [c // SIDE for c in bad]; cc = [c % SIDE for c in bad]
-        span_h, span_w = max(rr) - min(rr) + 1, max(cc) - min(cc) + 1
-        span = f"{span_h}x{span_w}"
-        span_area = span_h * span_w
-    else:
-        span, span_area = "-", 0
+    span_h, span_w = V.break_span(bad)
+    span = f"{span_h}x{span_w}" if span_h else "-"
+    span_area = span_h * span_w
 
     # Connected groups of break cells, 8-neighbourhood: two tight knots in
     # opposite corners give a board-wide span but only 2 clusters.
@@ -1185,7 +1176,8 @@ def main():
     order = " then ".join(f"{'span (area)' if n == 'span_area' else n}"
                           f"{' (worst first)' if d else ''}" for n, d in keys) \
             or "input order"
-    print(f"E555 rank: {len(records)} board(s), sort: {order}")
+    total = f" of {seen[0]}" if len(records) != seen[0] else ""
+    print(f"E555 rank: {len(records)}{total} board(s), sort: {order}")
 
     # --no_id drops the widest column of all: board ids run to 44 characters and
     # are the main reason a row wraps. `row` still identifies the board, and it

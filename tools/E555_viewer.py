@@ -4,10 +4,15 @@ E555_viewer.py -- view (or diff) Eternity II boards from a solutions CSV.
 
 For a chosen row of a partial/solution CSV this prints:
 
-  1. an ASCII picture of the 16x16 board (piece id : rotation in each cell),
-     with placement and edge-match statistics (including correct edges / 480
-     and fully-connected "solid" pieces / 256), and
-  2. a ready-to-open URL for the e2.bucas.name web viewer.
+  1. an ASCII picture of the 16x16 board (piece id : rotation in each cell,
+     rows and columns numbered from 0 as in the beamer), with placement and
+     edge-match statistics (correct edges / 480, solid pieces / 256 and the
+     span of the breaks), and
+  2. with --url_bucas, a ready-to-open URL for the e2.bucas.name web viewer.
+
+Solid pieces: the most placed pieces that can stay on the board with no
+mismatch between any two of them (see solid_count). A piece beside an empty
+cell can be solid; a frame piece showing a non-grey outward face cannot.
 
 With --diff it instead compares two rows of the same CSV.
 
@@ -38,12 +43,12 @@ Board convention (same as seed_Edge5.txt and the solver):
 ------------------------------------------------------------------------
 USAGE
 ------------------------------------------------------------------------
-  python3 E555_viewer.py SOLUTIONS.csv                 # row 0, board + URL
+  python3 E555_viewer.py SOLUTIONS.csv                 # row 0, ASCII board
   python3 E555_viewer.py SOLUTIONS.csv --row 5         # the 6th data row
   python3 E555_viewer.py SOLUTIONS.csv --diff 3 7      # compare rows 3 and 7
   python3 E555_viewer.py SOLUTIONS.csv --name my_try   # label in board + URL
   python3 E555_viewer.py SOLUTIONS.csv --all           # just a URL per row
-  python3 E555_viewer.py SOLUTIONS.csv --no_url        # ASCII board only
+  python3 E555_viewer.py SOLUTIONS.csv --url_bucas     # board + bucas URL
 
 The seed is taken from --seed_file PATH; without the option the viewer tries
 ./seed_Edge5.txt in the current directory, then data/seed_Edge5.txt next to
@@ -108,6 +113,31 @@ def load_seed(path):
 def rotate_edges(edges, spin):
     """Edges (N,E,S,W) of a piece after rotating by `spin` quarter-turns."""
     return tuple(edges[(d + spin) & 3] for d in range(4))
+
+
+# -- board geometry shared with the rank tool ---------------------------------
+
+GREY = 0
+NORTH, EAST, SOUTH, WEST = 0, 1, 2, 3
+
+# Every internal junction as (cell_a, cell_b, side_of_a, side_of_b): a's right
+# neighbour or the cell above it.
+ALL_JUNCTIONS = []
+for _cell in range(N_PIECES):
+    _r, _c = divmod(_cell, SIDE)
+    if _c + 1 < SIDE: ALL_JUNCTIONS.append((_cell, _cell + 1, EAST, WEST))
+    if _r + 1 < SIDE: ALL_JUNCTIONS.append((_cell, _cell + SIDE, NORTH, SOUTH))
+
+# Which outward sides a cell must show as grey, by position on the frame.
+FRAME_SIDES = {}
+for _cell in range(N_PIECES):
+    _r, _c = divmod(_cell, SIDE)
+    _s = []
+    if _r == SIDE - 1: _s.append(NORTH)
+    if _r == 0:        _s.append(SOUTH)
+    if _c == SIDE - 1: _s.append(EAST)
+    if _c == 0:        _s.append(WEST)
+    if _s: FRAME_SIDES[_cell] = tuple(_s)
 
 
 # -- Eternity II clue pieces -------------------------------------------------
@@ -269,44 +299,78 @@ def build_board(pos, rot):
 
 # -- statistics  ----------------------------------------------------------------
 
-def piece_is_solid(board, seed, r, c):
-    """True if the piece at (r,c) has all 4 sides satisfied: interior sides match
-    the placed neighbour, exterior (frame) sides are grey (0). Unplaced neighbours
-    leave the piece unsatisfied."""
-    cell = board[r][c]
-    if cell is None:
+def board_colors(board, seed):
+    """{cell: (N, E, S, W)} of every placed piece, as it sits on the board."""
+    return {r * SIDE + c: rotate_edges(seed[board[r][c][0]], board[r][c][1])
+            for r in range(SIDE) for c in range(SIDE) if board[r][c] is not None}
+
+
+def frame_bad(colors):
+    """Placed frame cells showing a non-grey outward face."""
+    return {cell for cell, col in colors.items()
+            if any(col[s] != GREY for s in FRAME_SIDES.get(cell, ()))}
+
+
+def break_cells(colors):
+    """Cells touched by a break: both cells of every junction that is not a
+    match between two placed pieces (a mismatch, or any junction with an empty
+    side, as the score counts it), and frame cells with a non-grey outward
+    face. On a partial board this covers the whole empty region."""
+    bad = frame_bad(colors)
+    for a, b, da, db in ALL_JUNCTIONS:
+        ca, cb = colors.get(a), colors.get(b)
+        if ca is None or cb is None or ca[da] != cb[db]:
+            bad.add(a); bad.add(b)
+    return bad
+
+
+def break_span(bad):
+    """Bounding box of a set of break cells: (rows, cols), (0, 0) when empty."""
+    if not bad:
+        return 0, 0
+    rr = [c // SIDE for c in bad]; cc = [c % SIDE for c in bad]
+    return max(rr) - min(rr) + 1, max(cc) - min(cc) + 1
+
+
+def solid_count(colors):
+    """The most placed pieces that can stay with no mismatch between any two of
+    them: placed - (fewest pieces to lift so that no mismatch is left).
+
+    Frame cells with a non-grey outward face are always lifted. The other
+    mismatches form a graph on the cells; the cells lifted must cover every
+    mismatch. The board is a checkerboard (every junction joins an even cell,
+    row+col even, to an odd one), so by Konig's theorem the smallest cover has
+    the size of a maximum matching, found here by augmenting paths. The count
+    is exact; which pieces are lifted is not unique and is not reported.
+    Junctions beside an empty cell cost nothing."""
+    forced = frame_bad(colors)
+    adj = {}
+    for a, b, da, db in ALL_JUNCTIONS:
+        ca, cb = colors.get(a), colors.get(b)
+        if ca is None or cb is None or ca[da] == cb[db] or a in forced or b in forced:
+            continue
+        even, odd = (a, b) if (a // SIDE + a % SIDE) % 2 == 0 else (b, a)
+        adj.setdefault(even, []).append(odd)
+    match = {}                                  # odd cell -> its even partner
+
+    def augment(u, seen):
+        for v in adj[u]:
+            if v in seen:
+                continue
+            seen.add(v)
+            if v not in match or augment(match[v], seen):
+                match[v] = u
+                return True
         return False
-    n, e, s, w = rotate_edges(seed[cell[0]], cell[1])   # N, E, S, W
-    # top side
-    if r == SIDE - 1:
-        if n != 0: return False
-    else:
-        nb = board[r + 1][c]
-        if nb is None or rotate_edges(seed[nb[0]], nb[1])[2] != n: return False
-    # right side
-    if c == SIDE - 1:
-        if e != 0: return False
-    else:
-        nb = board[r][c + 1]
-        if nb is None or rotate_edges(seed[nb[0]], nb[1])[3] != e: return False
-    # bottom side
-    if r == 0:
-        if s != 0: return False
-    else:
-        nb = board[r - 1][c]
-        if nb is None or rotate_edges(seed[nb[0]], nb[1])[0] != s: return False
-    # left side
-    if c == 0:
-        if w != 0: return False
-    else:
-        nb = board[r][c - 1]
-        if nb is None or rotate_edges(seed[nb[0]], nb[1])[1] != w: return False
-    return True
+
+    matching = sum(1 for u in sorted(adj) if augment(u, set()))
+    return len(colors) - len(forced) - matching
 
 
 def board_stats(board, seed):
     """Counts of placed pieces, filled rows, and (if seed given) edge matches,
-    correct edges out of 480, and solid (fully-connected) pieces out of 256."""
+    correct edges out of 480, solid pieces out of 256 (solid_count) and the
+    span of the break cells, "HxW" or "-"."""
     placed = [(r, c, *board[r][c])
               for r in range(SIDE) for c in range(SIDE) if board[r][c] is not None]
     placed_ids = {pid for _, _, pid, _ in placed}
@@ -346,10 +410,12 @@ def board_stats(board, seed):
                 else:
                     border_bad += 1
 
-    solid = sum(1 for r, c, _, _ in placed if piece_is_solid(board, seed, r, c))
+    colors = board_colors(board, seed)
+    span_h, span_w = break_span(break_cells(colors))
 
     stats.update(h_ok=h_ok, h_tot=h_tot, v_ok=v_ok, v_tot=v_tot,
-                 correct_edges=h_ok + v_ok, solid=solid,
+                 correct_edges=h_ok + v_ok, solid=solid_count(colors),
+                 span=f"{span_h}x{span_w}" if span_h else "-",
                  border_ok=border_ok, border_bad=border_bad)
     return stats
 
@@ -382,7 +448,7 @@ def print_board(board, seed):
     indent = "        "
     outer_rule = indent + "+-----" * SIDE + "+"   # outer border: no junctions
     print()
-    print(indent + "".join(f" ({c + 1:2d}) " for c in range(SIDE)))
+    print(indent + "".join(f" ({c:2d}) " for c in range(SIDE)))
     print(outer_rule)
     for r in range(SIDE - 1, -1, -1):
         # cell line: each cell preceded by its left edge (`|`, or `#` if that
@@ -392,7 +458,7 @@ def print_board(board, seed):
             sep = "#" if c > 0 and h_mismatch(board, seed, r, c) else "|"
             text = "  ???" if board[r][c] is None else f"{board[r][c][0] + 1:3d}:{board[r][c][1]}"
             cells += sep + text
-        print(f"  ({r + 1:2d})  {cells}|")
+        print(f"  ({r:2d})  {cells}|")
         # rule below this row = the vertical junctions with the row beneath it.
         if r == 0:
             print(outer_rule)
@@ -412,7 +478,7 @@ def print_info(name, row_idx, stats):
     print(f"  Placed cells  : {n_pl:3d} / {N_PIECES}   ({n_pl * 100 / N_PIECES:.1f}%)")
     if stats["partial_rows"]:
         print("  Partial rows  : "
-              + "  ".join(f"row{r + 1}:{n}" for r, n in stats["partial_rows"]))
+              + "  ".join(f"row{r}:{n}" for r, n in stats["partial_rows"]))
     if stats["unplaced"]:
         ids = stats["unplaced"]
         shown = " ".join(str(p) for p in ids[:20])
@@ -423,7 +489,8 @@ def print_info(name, row_idx, stats):
         ok = stats["correct_edges"]
         print(f"  Correct edges : {ok:3d} / {N_EDGES}   ({ok * 100 / N_EDGES:.1f}%)")
         sp = stats["solid"]
-        print(f"  Solid pieces  : {sp:3d} / {N_PIECES}   ({sp * 100 / N_PIECES:.1f}%)")
+        print(f"  Solid pieces  : {sp:3d} / {N_PIECES}   ({sp * 100 / N_PIECES:.1f}%)"
+              f" , span {stats['span']}")
         if stats["border_bad"]:
             print(f"  Border check  : {stats['border_bad']} frame VIOLATIONS")
     else:
@@ -481,15 +548,15 @@ def print_diff(boardA, boardB, seed, ia, ib, recA, recB):
     print(f"  {len(diffs)} cells differ: "
           f"piece-changed {changed}, rotation-only {rot_only}, "
           f"added-in-B {added}, only-in-A {removed}")
-    print(f"  identical through row {agree + 1}" if agree >= 0
-          else "  differ from row 1 up")
+    print(f"  identical through row {agree}" if agree >= 0
+          else "  differ from row 0 up")
     print("=" * W)
 
     # overlay grid: '.' identical, '*' changed, '+' added in B, '-' only in A
     indent = "        "
     rule = indent + "+-----" * SIDE + "+"
     print()
-    print(indent + "".join(f" ({c + 1:2d}) " for c in range(SIDE)))
+    print(indent + "".join(f" ({c:2d}) " for c in range(SIDE)))
     print(rule)
     for r in range(SIDE - 1, -1, -1):
         cells = ""
@@ -504,7 +571,7 @@ def print_diff(boardA, boardB, seed, ia, ib, recA, recB):
             else:
                 text = f"*{a[0] + 1:3d} "
             cells += "|" + text
-        print(f"  ({r + 1:2d})  {cells}|")
+        print(f"  ({r:2d})  {cells}|")
         print(rule if r == 0 else indent + ("+-----" * SIDE) + "+")
     print("  legend: . identical   * changed   + added in B   - only in A")
     print()
@@ -513,7 +580,7 @@ def print_diff(boardA, boardB, seed, ia, ib, recA, recB):
     def fmt(cell):
         return "----" if cell is None else f"{cell[0] + 1}:{cell[1]}"
     for r, c, a, b in diffs:
-        print(f"  (row {r + 1:2d}, col {c + 1:2d})   A={fmt(a):>7}   B={fmt(b):>7}")
+        print(f"  (row {r:2d}, col {c:2d})   A={fmt(a):>7}   B={fmt(b):>7}")
     print()
 
 
@@ -564,7 +631,9 @@ def main(argv=None):
     ap.add_argument("--all", action="store_true",
                     help="print one URL per row and exit (no ASCII board)")
     ap.add_argument("--no_board", action="store_true", help="skip the ASCII board")
-    ap.add_argument("--no_url", action="store_true", help="skip the bucas URL")
+    ap.add_argument("--url_bucas", action="store_true",
+                    help="also print the e2.bucas.name URL of the board")
+    ap.add_argument("--no_url", action="store_true", help=argparse.SUPPRESS)  # retired: the URL is off by default
     args = ap.parse_args(argv)
 
     seed = load_seed(find_seed(args.seed_file))
@@ -593,7 +662,7 @@ def main(argv=None):
         print_info(name, args.row, board_stats(board, seed))
         print_board(board, seed)
 
-    if not args.no_url:
+    if args.url_bucas:
         print(f"# {name}")
         print(make_bucas_url(seed, name, board))
 
