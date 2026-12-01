@@ -6585,6 +6585,12 @@ static void print_summary(double wall_total, double init_s, double sweep_s) {
         if (g_exin.bw_skipped) printf("; %" PRIu64 " borders skipped (c%d/c%d cannot be used up)", g_exin.bw_skipped, BW_C1, BW_C2);
         printf("; stop-row boards by marked faces left:");
         for (int k = 0; k <= g_exin_tolS; k++) printf(" %d:%" PRIu64, k, g_exin.left_s[k]);
+        if (g_exin.ck_checked[g_stop_row]) {      /* of the boards tested at the stop row */
+            uint64_t pass = 0;
+            for (int k = 0; k <= g_exin_tolS; k++) pass += g_exin.left_s[k];
+            printf(" (%.1f%% of the %" PRIu64 " tested pass)",
+                   100.0 * (double)pass / (double)g_exin.ck_checked[g_stop_row], g_exin.ck_checked[g_stop_row]);
+        }
         printf("\n[sum] exhaust cuts by row (tested: %sedge fit / carriers / residual / not used up at row %u):",
                g_blackwood ? "schedule / " : "", g_stop_row);
         for (int r = 1; r <= PUZZLE_SIDE; r++) {
@@ -7653,8 +7659,6 @@ int main(int argc, char *argv[]) {
         if (g_free_edges && !g_free_demand)
             fatal("--exhaust_inner_color needs exact demands: not with --no_free_demand");
         if (g_exin_auto) {
-            if (g_unlock_right)
-                fatal("--exhaust_inner_color auto%u is not combined with --backtrack_unlock_right", g_exhaust_inner);
             if (gen_stop_row() <= EXIN_AUTO_ROW)
                 fatal("--exhaust_inner_color auto%u votes after beam row %d: the beam must run past it "
                       "(--backtrack_row, or --stop_row without it, above %d)", g_exhaust_inner,

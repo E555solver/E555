@@ -973,7 +973,8 @@ toward them, and every board is held to the rule.
     room: on unmarked boards (run B; the random-edge boards of
     `data/best_463.csv`), 8:14 for the two colours voted passes the same share
     as 8:10 for one (84% and about 45%). Explicit `--exhaust_check` wins.
-  - Not with `--blackwood` (fixed marks) or `--backtrack_unlock_right`.
+  - Not with `--blackwood` (fixed marks). Under `--backtrack_unlock_right` the
+    vote and eligibility count the band's edges against `S:k` as border marks do.
   - The `[sweep]` line shows the marks and their vote shares
     (`auto=c13(70%),c21(44%)`), `--verbose` a `[beam] ... auto marks` line, and
     `[sum] exhaust_inner_color autoN` the configurations marked, the mean vote
@@ -981,7 +982,8 @@ toward them, and every board is held to the rule.
 - `[sum] exhaust_inner_color N` gives the marks, the D_N histogram of the
   borders run and the stop-row boards by marked faces left; `[sum] exhaust
   cuts by row` the boards tested and those cut by the edge fit, the carriers,
-  the residual and the stop-row rule (the schedule first under `--blackwood`);
+  the residual and the stop-row rule (the schedule first under `--blackwood`),
+  and `[sum] exhaust_inner_color` the share of the boards tested at the stop row that pass;
   `[sum] exhaust residual by row` the surviving boards' mean marked residual.
   `E555_EXIN_MEASURE=K` prints the D_N table above for K bottoms and exits.
 - **Measured** (12 `--random_edges` configurations, width 1000,
