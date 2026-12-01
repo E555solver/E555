@@ -984,6 +984,12 @@ toward them, and every board is held to the rule.
     as 8:10 for one (84% and about 45%). Explicit `--exhaust_check` wins.
   - Not with `--blackwood` (fixed marks). Under `--backtrack_unlock_right` the
     vote and eligibility count the band's edges against `S:k` as border marks do.
+    Unlocked runs find far more stop-row boards (hundreds of millions in two
+    configurations at width 2000), and the looser auto stop row passes a
+    quarter to a third of them: bound the dives with `--max_emitted` (or
+    `--emit_score`). With millions of boards queued, the dive stage alone can
+    outlast `--time_limit` (which it does not check) and `--wall_time` (checked
+    only between its blocks of work).
   - The `[sweep]` line shows the marks and their vote shares
     (`auto=c13(70%),c21(44%)`), `--verbose` a `[beam] ... auto marks` line, and
     `[sum] exhaust_inner_color autoN` the configurations marked, the mean vote
