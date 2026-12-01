@@ -137,6 +137,11 @@ void     dv_flush_max(FILE *fp, int64_t max);
    (NULL, the default, for none). */
 void     dv_set_row_hook(void (*hook)(int score));
 uint64_t dv_written(void);
+/* Move the deadline (absolute omp_get_wtime(), 0 = none) for the batches run
+   next: a front-end with a budget per batch sets it before each dv_run. */
+void     dv_set_deadline(double t);
+/* Boards of the last dv_run batch that the deadline left without a dive. */
+uint64_t dv_last_undived(void);
 /* The best score of the last dv_run batch, -1 when it dived nothing. */
 int      dv_last_best(void);
 uint64_t dv_boards(void);

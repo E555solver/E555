@@ -129,7 +129,7 @@ ALL_STEPS=(
     "beamer_micro|extra|beamer|random_edges micro-run: builds the real 6.4 GB database; no border runs twice"
     "beamer_backtrack_dive|extra|beamer,diver|--backtrack_row then --end_dive/--end_polish: legal cores, scores that recount, E555_diver replays it exactly; --lambda_reserve keeps the reserve for last"
     "beamer_exhaust_exact|extra|beamer|--exhaust_inner_color with a stop-row tolerance: the edge rules drop no board the faces-left check alone keeps"
-    "beamer_min_col|extra|beamer|--backtrack_min_col: the column check drops no written board, random column 0 too; near-duplicate filter; --cap_top closes every filled row-14 cell; log and score line; --incomplete_top one-break rows; --backtrack_unlock_right H,R block with --incomplete_top and --max_partials"
+    "beamer_min_col|extra|beamer|--backtrack_min_col: the column check drops no written board, random column 0 too; near-duplicate filter; --cap_top closes every filled row-14 cell; log and score line; --incomplete_top one-break rows; --backtrack_unlock_right H,R block with --incomplete_top and --max_partials; --emit_hinges"
     "beamer_resume|extra|beamer|a sweep stopped in its second border row and resumed writes exactly the uninterrupted sweep's boards"
     "scripts_parse|core|scripts|every shipped script parses, and passes only flags that exist"
     "example_finalizer|extra|finalizer,scripts|examples/02 re-grows the synthetic board"
@@ -3709,6 +3709,11 @@ step_beamer_min_col() {
         "${CMD[@]}" --backtrack_min_col "$k" --no_top_dedup --out_dir "$OUT/mc_k$k" > "$OUT/mc_k$k.log" \
             || { tail -5 "$OUT/mc_k$k.log"; fail "--backtrack_min_col $k run exited non-zero"; }
     done
+    # --emit_hinges at 4 and 2 threads: the K=0 run's boards, and the same hinges.
+    "${CMD[@]}" --backtrack_min_col 0 --no_top_dedup --emit_hinges 1 --out_dir "$OUT/mc_hg4" > "$OUT/mc_hg4.log" \
+        || { tail -5 "$OUT/mc_hg4.log"; fail "the --emit_hinges run exited non-zero"; }
+    "${CMD[@]}" --backtrack_min_col 0 --no_top_dedup --emit_hinges 1 --threads 2 --out_dir "$OUT/mc_hg2" \
+        > "$OUT/mc_hg2.log" || { tail -5 "$OUT/mc_hg2.log"; fail "the 2-thread --emit_hinges run exited non-zero"; }
     "${CMD[@]}" --backtrack_min_col 0 --no_top_dedup --cap_top 0 --out_dir "$OUT/mc_nocap" > "$OUT/mc_nocap.log" \
         || { tail -5 "$OUT/mc_nocap.log"; fail "the --cap_top 0 run exited non-zero"; }
     "${CMD[@]}" --backtrack_min_col 2 --out_dir "$OUT/mc_dd" > "$OUT/mc_dd.log" \
@@ -3925,12 +3930,33 @@ assert um and int(um.group(1)) == len(ul[True]) and int(um.group(2)) == ul_ext, 
     f"the unlock one-break line {um and um.groups()} vs the file: {len(ul[True])} rows, {ul_ext} band breaks"
 assert ul_ext, "no unlock one-break row used its band break: the check would prove nothing"
 assert re.search(r"^\[sum\] max_partials 100: reached", log("mc_ul"), re.M), "--max_partials 100 not reached"
+# --emit_hinges: nothing else changes, the files repeat at any thread count, and each
+# hinge is its legal rows 0..r (plus the left column and top-right corner every board
+# carries) with counts that add up. With K=0 and no near-dup filter every stop row is kept.
+assert list(rows("mc_hg4")) == list(rows("mc_k0")), "--emit_hinges changed the written boards"
+for f in ("beam_hinges_10.csv", "beam_hinges_10_best.csv"):
+    assert open(f"{out}/mc_hg4/{f}").read() == open(f"{out}/mc_hg2/{f}").read(), f"{f}: 4 and 2 threads differ"
+hg = [l for l in open(f"{out}/mc_hg4/beam_hinges_10_best.csv") if l[0] != "#"]
+assert hg, "--emit_hinges wrote no hinge"
+for l in hg:
+    v = [x.strip() for x in l.split(",")]
+    r, sets, stop, distinct, kept, cut = (int(v[k]) for k in (1, 2, 3, 4, 5, 7))
+    lv = [int(x) for x in v[8].split("/")]
+    assert len(lv) == STOP - r and sum(lv) == sets and lv[-1] == stop, f"hinge counts do not add up: {v[:9]}"
+    assert distinct <= stop and kept == stop and cut == 0, f"hinge counts: {v[:9]}"
+    c = board(l)
+    assert matched_broken(c)[1] == 0, "a hinge board has a break"
+    assert all(x in c for x in range(16 * (r + 1))), "a hinge board misses a cell of its rows"
+    assert all(x < 16 * (r + 1) or x % 16 == 0 or x == 255 for x in c), "a hinge board holds a cell above its row"
+assert max(int(l.split(",")[3]) for l in hg if int(l.split(",")[1]) == 7) <= found("mc_k0"), \
+    "a root hinge has more stop rows than the configuration found"
+assert re.search(r"^\[sum\] hinges: 2 configurations", log("mc_hg4"), re.M), "no [sum] hinges line"
 print(f"ok: --cap_top closes every filled row-14 cell ({capped} cap cells over {len(kc)} boards); "
       f"K=2 writes exactly the K=0 boards filling 2 columns (found {found('mc_k0')} -> "
       f"{found('mc_k2')}); {nd.group(1)} near-dups dropped; random edges: {len(rb)} boards, "
       f"{c0} column-0 edges, exhausted colour {xm.group(1)}; score lines recount; "
       f"{len(pr)} one-break rows, {ext_b} with an extension break; unlock 3,9: {len(ul[False])} boards, "
-      f"{len(ul[True])} one-break rows, {ul_ext} with a band break")
+      f"{len(ul[True])} one-break rows, {ul_ext} with a band break; {len(hg)} hinges, same at 2 and 4 threads")
 EOF
 }
 # =============================================================================

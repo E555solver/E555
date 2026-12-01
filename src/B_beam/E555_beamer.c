@@ -316,14 +316,21 @@ static int      g_exhaust_ok_n = 0;
 static uint32_t g_samples          = 1;   /* --samples: random borders to try under --random_edges;
                                               0 = uncapped, run until --wall_time/--max_emitted stops you */
 static double   g_config_time_sec  = 600.0;
+static double   g_t_start          = 0.0;   /* the run's start (omp_get_wtime) */
+static uint64_t g_dive_cfg_undived = 0;     /* this configuration's boards the dives' deadline left undived */
+static uint64_t g_undived_total    = 0;     /* ... and the run's */
 static double   g_max_wall_sec     = 0.0;
-static uint64_t g_max_partials     = 0;   /* reported-board budget; 0 = unlimited */
+/* The default caps keep a run that nobody bounded from filling the disk: a
+   board line is ~2.1 KB, so 2M boards are ~4 GB per file. */
+#define MAX_EMITTED_DEFAULT 2000000ULL
+static uint64_t g_max_partials     = MAX_EMITTED_DEFAULT;   /* reported-board budget; 0 = unlimited */
 /* --max_partials N (0 = off): its own cap on the partials written to the
    _partial*.csv files (under --end_dive, on the one-break boards dived), which
    --max_emitted then leaves out. Past it a partial is dropped
    (g_partial_dropped) and the backtracker stops looking for one-break rows
    (g_partials_full). */
-static uint64_t g_partial_cap      = 0;
+static uint64_t g_partial_cap      = 0;     /* MAX_EMITTED_DEFAULT under --incomplete_top */
+static bool     g_partial_cap_set  = false;
 static uint64_t g_partial_dropped  = 0;
 static int      g_partials_full    = 0;
 /* The partials --max_emitted counts: all of them, or none under --max_partials. */
@@ -500,10 +507,15 @@ static size_t     g_left_filter_cap = 0;
    The announcement is deferred to _announce() so that it never lands ahead of
    the [sweep] line of the config that triggered it. */
 static bool g_budget_hit = false;
+static uint64_t dv_written_budget(void);
+static uint64_t budget_count(void) {
+    return g_end_dive ? dv_written_budget() : g_stats.emitted_total + partials_in_budget();
+}
 static bool partials_budget_spent(void) {
-    /* With --end_dive the budget caps the sorted dived output instead. */
-    if (g_max_partials == 0 || g_stop || g_end_dive) return false;
-    if (g_stats.emitted_total + partials_in_budget() < g_max_partials) return false;
+    /* With --end_dive the budget caps the dived output: once it is spent the
+       run ends at the next configuration, as nothing more would be written. */
+    if (g_max_partials == 0 || g_stop) return false;
+    if (budget_count() < g_max_partials) return false;
     g_budget_hit = true;
     g_stop = 1;
     return true;
@@ -511,8 +523,8 @@ static bool partials_budget_spent(void) {
 static void partials_budget_announce(void) {
     if (!g_budget_hit) return;
     g_budget_hit = false;
-    printf("[sweep] max_emitted reached (%" PRIu64 " boards reported).\n",
-           g_stats.emitted_total + partials_in_budget());
+    printf("[sweep] max_emitted reached (%" PRIu64 " boards %s).\n",
+           budget_count(), g_end_dive ? "written" : "reported");
     fflush(stdout);
 }
 
@@ -5047,6 +5059,15 @@ typedef struct {
        stop-row checks. */
     int       brk_col, brk_a, brk_b;
     uint64_t  fill_brk, brk_mincol, ext_brk;
+    /* --emit_hinges: the open nodes of this job's path, the shared ancestors it
+       inherited from the job that handed it off, whether its own node is open,
+       the clean stop rows kept for writing or diving, and its best nodes. */
+    struct HgOpen   *hg;
+    struct HgShared *hg_inh[4];
+    int       hg_ninh;
+    bool      hg_job_open;
+    uint64_t  kept;
+    struct HgList   *hg_top;
     /* --lambda_corners: alive live-block indices per level, slot and corner. */
     uint16_t  cn[EDGE_LEN + 1][4][2];
     uint16_t  cl[EDGE_LEN + 1][4][2][TC_MAX_BLOCKS];
@@ -5109,6 +5130,8 @@ typedef struct {
     uint8_t   flags[BT_SPLIT_ROWS];
     BtNode   *out;                        /* a hand-off's node, made when it is handed off */
     BtNode  **out_slot;                   /* a root's: its slot's node, made on first use */
+    struct HgShared *anc[BT_SPLIT_ROWS];  /* --emit_hinges: its ancestors' shared counts, rows N..k-1 */
+    int       nanc;
 } BtJob;
 
 /* A claimed root: its output and the jobs of its tree still to finish. */
@@ -5131,6 +5154,385 @@ static struct {
     uint64_t  emitted, roots_emitting, dup;
     BeamEntry border;                     /* --backtrack_unlock_right: the bare border */
 } g_bt;
+
+/* -- Hinges (--emit_hinges N) ------------------------------------------------- *
+   A hinge is a node of the search: an accepted row r, N <= r < S, on its fixed
+   rows below. Its sets are the rows the search accepted on top of it (rows
+   r+1..S, every row check passed), counted while the search runs; nothing the
+   search does changes. Each thread keeps the nodes of its path open (HgOpen: its
+   counters at entry and a HyperLogLog of the distinct stop rows above). A node
+   whose subtree is handed to another thread becomes shared (HgShared): every
+   job holding it adds its own counts when it ends, and the last one to let go
+   offers it. Sums and register maxima commute, so the counts do not depend on
+   the thread count. The best nodes per row are kept per thread, then per
+   configuration, per block of N configurations (one per row, appended to
+   beam_hinges_<S>.csv) and for the run (HG_KEEP per row, beam_hinges_<S>_best.csv). */
+#define HG_KEEP 10                        /* the run's best per row */
+#define HG_REGS 256                       /* HyperLogLog registers: ~6.5% error */
+
+static uint32_t g_hinges = 0;             /* --emit_hinges N: configurations per block; 0 = off */
+
+typedef struct {
+    uint64_t lv[EDGE_LEN + 1];            /* accepted rows above, by row */
+    uint64_t sets, stop, kept, brk;
+    uint8_t  hll[HG_REGS];
+    bool     cut;                         /* the search stopped early while it was open */
+} HgCount;
+
+typedef struct HgShared {
+    HgCount   c;
+    int       refs;                       /* the inline owner and the jobs holding it */
+    int       row;
+    uint32_t  root;
+    RowChoice rows[BT_SPLIT_ROWS];        /* rows N+1..row */
+} HgShared;
+
+typedef struct HgOpen {
+    uint64_t  fill0[EDGE_LEN + 1], brk0, kept0;
+    uint8_t   hll[HG_REGS];
+    bool      hll_on;                     /* hll zeroed: set on its first stop row */
+    HgShared *sh;
+} HgOpen;
+
+typedef struct {
+    uint64_t lv[EDGE_LEN + 1];
+    uint64_t sets, stop, kept, brk, distinct, seq, fp;
+    uint32_t root;
+    int      row, len;
+    bool     cut;
+    char     cfg[96];
+    char     line[EMIT_LINE_MAX];         /* the board, rows 0..row (format_board_tail) */
+} HgRec;
+
+typedef struct HgList {
+    int    keep;
+    int    n[EDGE_LEN + 1];
+    HgRec  rec[EDGE_LEN + 1][HG_KEEP];
+} HgList;
+
+static struct {
+    HgList    *cfg, *block, *run;
+    uint64_t   seq, in_block, blocks, lines, cfgs_with;
+    FILE      *fp;
+    char       path[1152], best_path[1152];
+    omp_lock_t lock;
+} g_hg;
+
+static HgList *hg_list_new(int keep) {
+    HgList *L = xmalloc(sizeof *L);
+    memset(L->n, 0, sizeof L->n);
+    L->keep = keep;
+    return L;
+}
+
+/* Better first: more sets, more stop rows, then earlier (configuration, root,
+   board fingerprint): a total order, so the lists do not depend on the order
+   the nodes were offered in. */
+static int hg_cmp(const HgRec *a, const HgRec *b) {
+    if (a->sets != b->sets) return a->sets > b->sets ? -1 : 1;
+    if (a->stop != b->stop) return a->stop > b->stop ? -1 : 1;
+    if (a->seq  != b->seq)  return a->seq  < b->seq  ? -1 : 1;
+    if (a->root != b->root) return a->root < b->root ? -1 : 1;
+    if (a->fp   != b->fp)   return a->fp   < b->fp   ? -1 : 1;
+    return 0;
+}
+
+static void hg_list_put(HgList *L, const HgRec *r) {
+    HgRec *a = L->rec[r->row];
+    const int n = L->n[r->row];
+    if (n == L->keep && hg_cmp(r, &a[n - 1]) >= 0) return;
+    int i = n < L->keep ? n : n - 1;
+    while (i > 0 && hg_cmp(r, &a[i - 1]) < 0) { a[i] = a[i - 1]; i--; }
+    a[i] = *r;
+    if (n < L->keep) L->n[r->row]++;
+}
+
+static uint64_t hg_distinct(const uint8_t *M) {
+    double s = 0.0;
+    int zeros = 0;
+    for (int j = 0; j < HG_REGS; j++) { s += ldexp(1.0, -(int)M[j]); zeros += !M[j]; }
+    const double m = HG_REGS, e = 0.7213 / (1.0 + 1.079 / m) * m * m / s;
+    if (e <= 2.5 * m && zeros) return (uint64_t)(m * log(m / zeros) + 0.5);
+    return (uint64_t)(e + 0.5);
+}
+
+/* Offer a final node to this thread's list. A node with nothing above it is no
+   hinge. The board is formatted only once the node is in. */
+static void hg_offer(BtCtx *x, int row, uint32_t root, const RowChoice rows[EDGE_LEN],
+                     const HgCount *c) {
+    if (!c->sets) return;
+    HgList *L = x->hg_top;
+    HgRec r;
+    r.sets = c->sets; r.stop = c->stop; r.seq = 0; r.root = root; r.fp = 0;
+    const int n = L->n[row];
+    if (n == L->keep) {
+        const HgRec *w = &L->rec[row][n - 1];
+        if (r.sets != w->sets || r.stop != w->stop || r.root != w->root) {
+            if (hg_cmp(&r, w) > 0) return;
+        } else {
+            r.fp = board_fingerprint(rows, row);
+            if (hg_cmp(&r, w) >= 0) return;
+        }
+    }
+    if (!r.fp) r.fp = board_fingerprint(rows, row);
+    memcpy(r.lv, c->lv, sizeof r.lv);
+    r.kept = c->kept; r.brk = c->brk; r.cut = c->cut;
+    /* Above row S-1 every stop row is a different row S: exact. */
+    r.distinct = row == (int)g_stop_row - 1 ? r.stop : hg_distinct(c->hll);
+    if (r.distinct > r.stop) r.distinct = r.stop;
+    r.row = row;
+    r.cfg[0] = '\0';
+    r.len = format_board_tail(rows, row, ROWMASK_FULL, -1, NULL, r.line);
+    hg_list_put(L, &r);
+}
+
+static void hg_open(BtCtx *x, int row) {
+    HgOpen *o = &x->hg[row];
+    memcpy(o->fill0, x->fill, sizeof o->fill0);
+    o->brk0 = x->fill_brk; o->kept0 = x->kept;
+    o->hll_on = false;
+    o->sh = NULL;
+}
+
+/* What this thread counted above `row` since it opened it. */
+static void hg_delta(const BtCtx *x, int row, HgCount *d) {
+    const HgOpen *o = &x->hg[row];
+    const int S = (int)g_stop_row;
+    memset(d->lv, 0, sizeof d->lv);
+    d->sets = 0;
+    for (int l = row + 1; l <= S; l++) { d->lv[l] = x->fill[l] - o->fill0[l]; d->sets += d->lv[l]; }
+    d->stop = d->lv[S];
+    d->brk = x->fill_brk - o->brk0;
+    d->kept = x->kept - o->kept0;
+    if (o->hll_on) memcpy(d->hll, o->hll, sizeof d->hll);
+    else memset(d->hll, 0, sizeof d->hll);
+    d->cut = x->abort;
+}
+
+/* The rows of a shared node: the root's ancestry, the root, rows N+1..row. */
+static void hg_rebuild(const HgShared *sh, RowChoice rows[EDGE_LEN]) {
+    const int N = g_bt.N;
+    const PoolEntry *pe = &g_bt.ctx->pool[g_bt.ctx->keep[sh->root]];
+    collect_rows(g_bt.ctx, &g_bt.beam[pe->parent], rows);
+    rows[N] = pe->mv;
+    for (int r = N + 1; r <= sh->row; r++) rows[r] = sh->rows[r - N - 1];
+}
+
+/* Add d to a shared node and let go of it; the last holder offers it. */
+static void hg_release(BtCtx *x, HgShared *sh, const HgCount *d) {
+    omp_set_lock(&g_hg.lock);
+    HgCount *c = &sh->c;
+    for (int l = 0; l <= EDGE_LEN; l++) c->lv[l] += d->lv[l];
+    c->sets += d->sets; c->stop += d->stop; c->kept += d->kept; c->brk += d->brk;
+    for (int j = 0; j < HG_REGS; j++) if (d->hll[j] > c->hll[j]) c->hll[j] = d->hll[j];
+    c->cut = c->cut || d->cut;
+    const bool last = --sh->refs == 0;
+    omp_unset_lock(&g_hg.lock);
+    if (!last) return;
+    RowChoice rows[EDGE_LEN];
+    hg_rebuild(sh, rows);
+    hg_offer(x, sh->row, sh->root, rows, &sh->c);
+    free(sh);
+}
+
+static void hg_settle(BtCtx *x, int row, const HgCount *d) {
+    HgShared *sh = x->hg[row].sh;
+    if (sh) hg_release(x, sh, d);
+    else hg_offer(x, row, x->root, x->rows, d);
+}
+
+/* The node of `row` is done on this thread's path. Most nodes have nothing
+   above them or too little to enter the list: they cost a few subtractions. */
+static void hg_close(BtCtx *x, int row) {
+    const HgOpen *o = &x->hg[row];
+    if (!o->sh) {
+        uint64_t sets = 0;
+        for (int l = row + 1; l <= (int)g_stop_row; l++) sets += x->fill[l] - o->fill0[l];
+        if (!sets) return;
+        const HgList *L = x->hg_top;
+        if (L->n[row] == L->keep && sets < L->rec[row][L->keep - 1].sets) return;
+    }
+    HgCount d;
+    hg_delta(x, row, &d);
+    hg_settle(x, row, &d);
+}
+
+/* A clean stop row: one register of every open node's HyperLogLog. */
+static void hg_stop_row(BtCtx *x, int stop) {
+    const uint64_t prime = 1099511628211ULL;
+    uint64_t h = 14695981039346656037ULL;
+    for (int c = 0; c < PUZZLE_SIDE; c++) {
+        if (!((block_mask(stop) >> c) & 1u)) continue;
+        uint16_t pid; uint8_t rot; board_cell(x->rows, stop, c, &pid, &rot);
+        h ^= (uint64_t)pid << 2 | rot; h *= prime;
+    }
+    h = splitmix64(h);
+    const int j = (int)(h & (HG_REGS - 1));
+    const uint8_t rho = (uint8_t)(1 + __builtin_ctzll((h >> 8) | (1ULL << 56)));
+    /* Row S-1 needs none (exact), unless it is a job's own node: its registers
+       go to the job's ancestors. */
+    const int hi = x->root_row == stop - 1 ? stop : stop - 1;
+    for (int r = x->root_row; r < hi; r++) {
+        HgOpen *o = &x->hg[r];
+        if (!o->hll_on) { memset(o->hll, 0, sizeof o->hll); o->hll_on = true; }
+        if (o->hll[j] < rho) o->hll[j] = rho;
+    }
+}
+
+/* The subtree above `row` goes to another thread: it holds every node below
+   it, those this thread inherited and those open on its path, made shared. */
+static void hg_spawn(BtCtx *x, int row, BtJob *j) {
+    const int N = g_bt.N;
+    j->nanc = 0;
+    for (int i = 0; i < x->hg_ninh; i++) j->anc[j->nanc++] = x->hg_inh[i];
+    for (int r = x->root_row; r < row; r++) {
+        HgOpen *o = &x->hg[r];
+        if (!o->sh) {
+            HgShared *sh = xmalloc(sizeof *sh);
+            memset(&sh->c, 0, sizeof sh->c);
+            sh->refs = 1; sh->row = r; sh->root = x->root;
+            for (int k = N + 1; k <= r; k++) sh->rows[k - N - 1] = x->rows[k];
+            o->sh = sh;
+        }
+        j->anc[j->nanc++] = o->sh;
+    }
+    omp_set_lock(&g_hg.lock);
+    for (int i = 0; i < j->nanc; i++) j->anc[i]->refs++;
+    omp_unset_lock(&g_hg.lock);
+}
+
+/* A job is over (or never ran): its own node is done, and what it counted
+   goes to every node it inherited. */
+static void hg_job_end(BtCtx *x, const BtJob *j) {
+    HgCount d;
+    if (x->hg_job_open) {
+        hg_delta(x, j->k, &d);
+        hg_settle(x, j->k, &d);
+    } else {
+        memset(&d, 0, sizeof d);
+        d.cut = x->abort;
+    }
+    for (int i = 0; i < j->nanc; i++) hg_release(x, j->anc[i], &d);
+}
+
+static void hg_job_begin(BtCtx *x, const BtJob *j) {
+    if (!x->hg) x->hg = xmalloc((EDGE_LEN + 1) * sizeof *x->hg);
+    if (!x->hg_top) x->hg_top = hg_list_new(HG_KEEP);
+    x->hg_ninh = j->nanc;
+    for (int i = 0; i < j->nanc; i++) x->hg_inh[i] = j->anc[i];
+    x->hg_job_open = false;
+}
+
+static void hg_write(FILE *fp, const HgRec *r) {
+    fprintf(fp, "%s, %d, %" PRIu64 ", %" PRIu64 ", %" PRIu64 ", %" PRIu64 ", %" PRIu64 ", %d, ",
+            r->cfg, r->row, r->sets, r->stop, r->distinct, r->kept, r->brk, r->cut ? 1 : 0);
+    for (int l = r->row + 1; l <= (int)g_stop_row; l++)
+        fprintf(fp, "%s%" PRIu64, l > r->row + 1 ? "/" : "", r->lv[l]);
+    fwrite(r->line, 1, (size_t)r->len, fp);
+}
+
+static void hg_header(FILE *fp) {
+    fprintf(fp, "# hinges of the backtrack search: config, row, sets (rows accepted above it), "
+                "stop (clean stop rows), distinct (stop rows, estimated), kept (written or dived), "
+                "breaks (one-break stop rows), cut (1: the search stopped early), "
+                "levels (sets by row, row+1..%u), then the board: rows 0..row\n", g_stop_row);
+}
+
+/* The configuration's search is over: its best nodes, merged from every
+   thread's list, go to the block and run lists. */
+static void hg_config_collect(int nt) {
+    HgList *C = g_hg.cfg;
+    memset(C->n, 0, sizeof C->n);
+    for (int t = 0; t < nt; t++) {
+        HgList *L = g_bt_ctx[t]->hg_top;
+        if (!L) continue;
+        for (int r = 0; r <= EDGE_LEN; r++)
+            for (int i = 0; i < L->n[r]; i++) hg_list_put(C, &L->rec[r][i]);
+        memset(L->n, 0, sizeof L->n);
+    }
+    bool any = false;
+    for (int r = 0; r <= EDGE_LEN; r++)
+        for (int i = 0; i < C->n[r]; i++) {
+            HgRec *h = &C->rec[r][i];
+            h->seq = g_hg.seq;
+            snprintf(h->cfg, sizeof h->cfg, "%s", g_config_id_str);
+            hg_list_put(g_hg.block, h);
+            hg_list_put(g_hg.run, h);
+            any = true;
+        }
+    if (any) g_hg.cfgs_with++;
+    if (g_verbose && any) {
+        printf("[hinge] %s best by row (sets/stop/distinct/kept):", g_config_id_str);
+        for (int r = 0; r <= EDGE_LEN; r++)
+            if (C->n[r]) {
+                const HgRec *h = &C->rec[r][0];
+                printf(" r%d:%" PRIu64 "/%" PRIu64 "/%" PRIu64 "/%" PRIu64 "%s", r,
+                       h->sets, h->stop, h->distinct, h->kept, h->cut ? "(cut)" : "");
+            }
+        printf("\n");
+        fflush(stdout);
+    }
+}
+
+static void hg_flush_block(void) {
+    for (int r = 0; r <= EDGE_LEN; r++)
+        for (int i = 0; i < g_hg.block->n[r]; i++) { hg_write(g_hg.fp, &g_hg.block->rec[r][i]); g_hg.lines++; }
+    memset(g_hg.block->n, 0, sizeof g_hg.block->n);
+    fflush(g_hg.fp);
+    g_hg.blocks++;
+    g_hg.in_block = 0;
+}
+
+/* After every configuration, searched or not. */
+static void hg_config_done(void) {
+    if (!g_hinges) return;
+    g_hg.seq++;
+    if (++g_hg.in_block >= g_hinges) hg_flush_block();
+}
+
+static void hg_start(void) {
+    if (!g_hinges) return;
+    omp_init_lock(&g_hg.lock);
+    g_hg.cfg = hg_list_new(HG_KEEP);
+    g_hg.block = hg_list_new(1);
+    g_hg.run = hg_list_new(HG_KEEP);
+    snprintf(g_hg.path, sizeof g_hg.path, "%s/beam_hinges_%u.csv", g_out_dir, g_stop_row);
+    snprintf(g_hg.best_path, sizeof g_hg.best_path, "%s/beam_hinges_%u_best.csv", g_out_dir, g_stop_row);
+    g_hg.fp = fopen(g_hg.path, "a");
+    if (!g_hg.fp) fatal("cannot open %s: %s", g_hg.path, strerror(errno));
+    if (ftell(g_hg.fp) == 0) hg_header(g_hg.fp);
+    manifest_add(g_hg.path);
+    manifest_add(g_hg.best_path);
+    printf("[out] hinges -> %s (the best per row of every %u configurations, append), "
+           "%s (the run's best %d per row)\n", g_hg.path, g_hinges, g_hg.best_path, HG_KEEP);
+}
+
+static void hg_finish(void) {
+    if (!g_hinges) return;
+    if (g_hg.in_block) hg_flush_block();
+    fclose(g_hg.fp);
+    FILE *fp = fopen(g_hg.best_path, "w");
+    if (!fp) fatal("cannot open %s: %s", g_hg.best_path, strerror(errno));
+    hg_header(fp);
+    for (int r = 0; r <= EDGE_LEN; r++)
+        for (int i = 0; i < g_hg.run->n[r]; i++) hg_write(fp, &g_hg.run->rec[r][i]);
+    fclose(fp);
+}
+
+static void hg_print_summary(void) {
+    if (!g_hinges) return;
+    printf("[sum] hinges: %" PRIu64 " configurations (%" PRIu64 " with a hinge), %" PRIu64
+           " block(s), %" PRIu64 " lines", g_hg.seq, g_hg.cfgs_with, g_hg.blocks, g_hg.lines);
+    bool any = false;
+    for (int r = 0; r <= EDGE_LEN; r++)
+        if (g_hg.run->n[r]) {
+            const HgRec *h = &g_hg.run->rec[r][0];
+            printf("%s r%d %" PRIu64 " sets, %" PRIu64 " stop rows (%s%s)", any ? ";" : "; best:",
+                   r, h->sets, h->stop, h->cfg, h->cut ? ", cut" : "");
+            any = true;
+        }
+    printf("\n");
+}
 
 /* Is some thread out of work? Read without locks: a stale answer only moves a
    hand-off one row boundary earlier or later. */
@@ -5218,6 +5620,8 @@ static void bt_spawn(BtCtx *x, int row) {
     }
     o->kid[o->nkid] = j.out; o->kid_at[o->nkid] = o->n; o->nkid++;
     j.out_slot = NULL;
+    j.nanc = 0;
+    if (g_hinges) hg_spawn(x, row, &j);
     BtRoot *br = &g_bt.slot[x->root % g_bt.win];
     #pragma omp atomic
     br->pending++;
@@ -5304,6 +5708,7 @@ static void bt_out_push(BtNode *o, BtCtx *x, int stop, bool brk) {
     }
     o->len += (size_t)len;
     o->n++;
+    x->kept++;
 }
 
 static void bt_row(BtCtx *x, int row);
@@ -5394,6 +5799,7 @@ static void bt_close_row(BtCtx *x, int row) {
     }
     x->fill[row]++;
     if ((uint32_t)row == g_stop_row) {
+        if (g_hinges) hg_stop_row(x, row);
         if (g_top_dedup) {
             if (x->ref_ok && top_near_dup(&x->ref, &x->rows[row])) { x->near_dup++; return; }
             x->ref = x->rows[row]; x->ref_ok = true;
@@ -5406,7 +5812,10 @@ static void bt_close_row(BtCtx *x, int row) {
         if (x->col) col_forget(x->col);
         if (bt_hungry()) { bt_spawn(x, row); return; }
     }
+    if (!g_hinges) { bt_row(x, row + 1); return; }
+    hg_open(x, row);
     bt_row(x, row + 1);
+    hg_close(x, row);
 }
 
 /* -- The min-col checks, as the row-major search meets them ------------------ */
@@ -5818,6 +6227,7 @@ static void bt_run_job(BtCtx *x, const BtJob *j) {
     if (j->k == N) {
         x->root_row = N;
         if (g_corners_on && !bt_corners_ok(x, N, r)) { x->cut_corner++; return; }
+        if (g_hinges) { hg_open(x, N); x->hg_job_open = true; }
         bt_row(x, N + 1);
         return;
     }
@@ -5835,7 +6245,16 @@ static void bt_run_job(BtCtx *x, const BtJob *j) {
     }
     x->root_row = j->k;
     if (g_corners_on) (void)bt_corners_ok(x, j->k, &x->lvl[j->k]);
+    if (g_hinges) { hg_open(x, j->k); x->hg_job_open = true; }
     bt_row(x, j->k + 1);
+}
+
+/* A job, with --emit_hinges' bookkeeping around it. */
+static void bt_run_job_hg(BtCtx *x, const BtJob *j) {
+    if (!g_hinges) { bt_run_job(x, j); return; }
+    hg_job_begin(x, j);
+    bt_run_job(x, j);
+    hg_job_end(x, j);
 }
 
 static void bt_job_done(uint32_t root) {
@@ -5911,7 +6330,7 @@ static void backtrack_emit(BeamCtx *ctx, const BeamEntry *beam, uint32_t kept,
         int idle = 0;
         for (;;) {
             BtJob j;
-            if (bt_job_pop(&j)) { idle = 0; bt_run_job(x, &j); bt_job_done(j.root); continue; }
+            if (bt_job_pop(&j)) { idle = 0; bt_run_job_hg(x, &j); bt_job_done(j.root); continue; }
             /* Claim the next roots, a few at a time, if the window has room. */
             uint32_t r0 = 0, rn = 0;
             bool stop_claims;
@@ -5937,8 +6356,8 @@ static void backtrack_emit(BeamCtx *ctx, const BeamEntry *beam, uint32_t kept,
                 idle = 0;
                 for (uint32_t r = r0; r < r0 + rn; r++) {
                     BtJob rj = { .root = r, .k = N, .out = NULL,
-                                 .out_slot = &g_bt.slot[r % g_bt.win].node };
-                    bt_run_job(x, &rj);
+                                 .out_slot = &g_bt.slot[r % g_bt.win].node, .nanc = 0 };
+                    bt_run_job_hg(x, &rj);
                     bt_job_done(r);
                 }
                 continue;
@@ -5981,6 +6400,7 @@ static void backtrack_emit(BeamCtx *ctx, const BeamEntry *beam, uint32_t kept,
         }
         if (x->abort) aborted = true;
     }
+    if (g_hinges) hg_config_collect(nt);
     const uint64_t roots = g_bt.next, roots_emitting = g_bt.roots_emitting, emitted = g_bt.emitted;
     /* A budget stop is reported as the budget, not as an interrupted search. */
     const bool budget = bt_budget_spent();
@@ -6535,6 +6955,7 @@ static void print_summary(double wall_total, double init_s, double sweep_s) {
     if (mincol_cuts())                        printf(", below min_col %" PRIu64, g_bt_run.cut_mincol);
     if (score_cuts())                         printf(", below emit_score %" PRIu64, g_bt_run.cut_score);
     if (g_end_dive)                           printf(", dived %" PRIu64, dv_boards());
+    if (g_undived_total) printf(" (%" PRIu64 " left without a dive: --time_limit)", g_undived_total);
     printf(", written %" PRIu64 "\n", g_written_total);
     if (g_incomplete_top) {
         if (bt_breaks())
@@ -6666,6 +7087,7 @@ static void print_summary(double wall_total, double init_s, double sweep_s) {
         printf("%s%s\n", shown ? "" : " none", more ? " ..." : "");
         print_top_list("longest extensions", &g_top_ext, true);
     }
+    hg_print_summary();
     print_time_stamp("ended", wall_total);
     fflush(stdout);
 }
@@ -6678,14 +7100,34 @@ static void print_summary(double wall_total, double init_s, double sweep_s) {
    --backtrack_unlock_right band has given the frame back. */
 /* What a dive batch may still write under --max_partials (-1: no cap of its
    own); written is that batch kind's count so far. */
+/* What --max_emitted counts under --end_dive: every board the dives wrote,
+   or under --max_partials the perfect ones. */
+static uint64_t dv_written_budget(void) {
+    return g_partial_cap ? dv_written() - g_brk_written : dv_written();
+}
+
 static int64_t batch_room(uint64_t cap, uint64_t written) {
     if (!g_partial_cap || !cap) return -1;
     return written >= cap ? 0 : (int64_t)(cap - written);
 }
 
+/* Each dive batch of a configuration gets --time_limit from its own start,
+   within --wall_time. */
+static void dive_deadline(void) {
+    double t = g_config_time_sec > 0.0 ? omp_get_wtime() + g_config_time_sec : 0.0;
+    if (g_max_wall_sec > 0.0) {
+        const double w = g_t_start + g_max_wall_sec;
+        if (t == 0.0 || w < t) t = w;
+    }
+    dv_set_deadline(t);
+}
+
 static void dive_config(void) {
     dv_frame(!g_free_edges && !g_random_edges && !g_unlock_right);
+    dive_deadline();
     dv_run(g_board_id_str);
+    g_dive_cfg_undived = dv_last_undived();
+    g_undived_total += g_dive_cfg_undived;
     dv_flush_max(g_completions_fp, batch_room(g_max_partials, dv_written() - g_brk_written));
     g_dive_cfg_best = dv_last_best();
     g_brk_cfg_written = 0; g_brk_cfg_best = -1;
@@ -6701,7 +7143,10 @@ static void dive_config(void) {
     }
     g_brk_qn = 0;
     dv_set_row_hook(brk_row_written);
+    dive_deadline();
     dv_run(g_board_id_str);
+    g_dive_cfg_undived += dv_last_undived();
+    g_undived_total += dv_last_undived();
     dv_flush(g_partial_fp[PFILE_TWO]);
     dv_set_row_hook(dive_row_written);
 }
@@ -6906,6 +7351,10 @@ static void usage(const char *a0) {
 "  --backtrack_min_col K  write only boards whose extension fills columns 1..K whole;\n"
 "                         the search prunes what cannot (default 0)\n"
 "  --no_top_dedup         keep stop-row boards that nearly repeat the previous one\n"
+"  --emit_hinges N        count the rows the search accepts above each of its rows\n"
+"                         and write the best of every N configurations per row to\n"
+"                         beam_hinges_<stop_row>.csv, the run's best to\n"
+"                         beam_hinges_<stop_row>_best.csv (default 0 = off)\n"
 "  --backtrack_unlock_right H[,R]\n"
 "                         leave the right H columns (2..13) of rows R..S and the\n"
 "                         top as a band grown by the extension (default 0 = off;\n"
@@ -7010,11 +7459,13 @@ static void usage(const char *a0) {
 "                         or a number with s, m, h or d: 90, 90s, 1.5m, 2h, 1d\n"
 "  --wall_time T          total time budget, as --time_limit (default 0 = unlimited)\n"
 "  --max_emitted N        stop after N written boards (the configuration in flight\n"
-"                         finishes; under --end_dive it caps the written boards);\n"
-"                         with --max_partials, perfect boards only\n"
+"                         finishes; under --end_dive, dived boards written); with\n"
+"                         --max_partials, perfect boards only (default 2000000;\n"
+"                         0 = no cap)\n"
 "  --max_partials N       write at most N --incomplete_top partials (the run goes\n"
 "                         on; under --end_dive, dive the first N one-break boards);\n"
-"                         default 0: no cap of their own, --max_emitted counts them\n"
+"                         default 2000000 with --incomplete_top; 0: no cap of their\n"
+"                         own, --max_emitted counts them\n"
 "  --resume               continue from <out_dir>/sweep_checkpoint.txt (same\n"
 "                         --start_row/--num_rows). SIGINT/SIGTERM finish the current\n"
 "                         configuration; a second signal kills\n"
@@ -7087,13 +7538,14 @@ static void print_cmd(const char *a0, const char *seed_path, const char *csv_pat
     if (g_unlock_right)  printf(" --backtrack_unlock_right %u,%u", g_unlock_right, g_unlock_row);
     if (g_bt_min_col || g_unlock_right) printf(" --backtrack_min_col %u", g_bt_min_col);
     if (g_backtrack_row && !g_top_dedup) printf(" --no_top_dedup");
+    if (g_hinges) printf(" --emit_hinges %u", g_hinges);
     if (g_end_dive) printf(" --end_dive %u", g_end_dive);
     if (g_end_dive && g_end_polish >= 0) printf(" --end_polish %d", g_end_polish);
     if (g_end_dive || score_cuts()) printf(" --emit_score %d", g_emit_score);
     if (g_end_dive && g_corners_on && g_corner_seeds != 4) printf(" --corner_seeds %d", g_corner_seeds);
     printf(" --time_limit %g --wall_time %g --max_emitted %" PRIu64 " --threads %d",
            g_config_time_sec, g_max_wall_sec, g_max_partials, g_nthreads);
-    if (g_partial_cap) printf(" --max_partials %" PRIu64, g_partial_cap);
+    if (g_incomplete_top) printf(" --max_partials %" PRIu64, g_partial_cap);
     printf(" --out_dir %s", g_out_dir);
     if (g_prefix[0])     printf(" --prefix %s", g_prefix);
     if (g_db_file)       printf(" --db_file %s", g_db_file);
@@ -7258,6 +7710,7 @@ static void sweep_report(const char *group, long li, const BeamResult *br, doubl
             if (g_end_dive && g_dive_cfg_best >= 0) printf(" best=%d", g_dive_cfg_best);
             if (g_incomplete_top && g_partial_count) printf(" partials=%zu", g_partial_count);
             if (g_end_dive && g_brk_cfg_best >= 0) printf(" partial_best=%d", g_brk_cfg_best);
+            if (g_dive_cfg_undived) printf(" undived=%" PRIu64 " (time)", g_dive_cfg_undived);
             if (exceptional) printf(" stopped=%s at row %u", sweep_reason(br), br->row);
             printf(" wall=%.1fs\n", wall);
             fflush(stdout);
@@ -7291,6 +7744,7 @@ static void sweep_report(const char *group, long li, const BeamResult *br, doubl
     sweep_flush();
     printf("[sweep] %sl%ld %s emitted=%zu", group, li, key, g_emit_count);
     if (g_incomplete_top) printf(" partials=%zu part_total=%zu", g_partial_count, g_partial_total);
+    if (g_dive_cfg_undived) printf(" undived=%" PRIu64 " (time)", g_dive_cfg_undived);
     if (g_end_dive) printf(" written=%" PRIu64 " wall=%.1fs\n", dv_written() - g_brk_written, wall);
     else            printf(" sol_total=%" PRIu64 " wall=%.1fs\n", g_solution_idx, wall);
     fflush(stdout);
@@ -7389,6 +7843,12 @@ int main(int argc, char *argv[]) {
         }
         else if (!strcmp(argv[i], "--free_top_clue"))             g_free_top_clue = true;
         else if (!strcmp(argv[i], "--no_top_dedup"))              g_top_dedup = false;
+        else if (!strcmp(argv[i], "--emit_hinges") && i+1 < argc) {
+            char *end; long v = strtol(argv[++i], &end, 10);
+            if (end == argv[i] || *end || v < 1 || v > 1000000000L)
+                fatal("--emit_hinges expects the configurations per block, 1 or more, got '%s'", argv[i]);
+            g_hinges = (uint32_t)v;
+        }
         else if (!strcmp(argv[i], "--exhaust_border_color"))      g_exhaust = true;
         else if (!strcmp(argv[i], "--exhaust_inner_color") && i+1 < argc) {
             const char *v = argv[++i];
@@ -7522,7 +7982,7 @@ int main(int argc, char *argv[]) {
             char *end; long long v = strtoll(argv[++i], &end, 10);
             if (end == argv[i] || *end || v < 0)
                 fatal("--max_partials expects a whole number, 0 (off) or more, got '%s'", argv[i]);
-            g_partial_cap = (uint64_t)v;
+            g_partial_cap = (uint64_t)v; g_partial_cap_set = true;
         }
         else if (!strcmp(argv[i], "--resume"))          resume = true;
         else if (!strcmp(argv[i], "--print_cmd"))       g_print_cmd = true;
@@ -7639,6 +8099,7 @@ int main(int argc, char *argv[]) {
     }
     if (g_partial_cap && !g_incomplete_top)
         fatal("--max_partials caps the partials of --incomplete_top: add it, or drop --max_partials");
+    if (g_incomplete_top && !g_partial_cap_set) g_partial_cap = MAX_EMITTED_DEFAULT;
     if (g_bt_factor_set && !g_backtrack_row_set)
         fatal("--backtrack_row_factor sets how many roots the backtracker gets: "
               "add --backtrack_row N");
@@ -7648,6 +8109,8 @@ int main(int argc, char *argv[]) {
     if (!g_top_dedup && !g_backtrack_row_set)
         fatal("--no_top_dedup turns off a filter of the backtracker's stop-row boards: "
               "add --backtrack_row N");
+    if (g_hinges && !g_backtrack_row_set)
+        fatal("--emit_hinges counts the rows of the backtracker's search: add --backtrack_row N");
     if (g_free_top_clue) {
         if (!(g_clue_mask & CLUE_CORNERS))
             fatal("--free_top_clue frees the row-13 corner clues: add --clue_corners");
@@ -7852,6 +8315,9 @@ int main(int argc, char *argv[]) {
                    "of rows %u..14 are written; a partial row whose column 1 cannot reach row 14 is "
                    "cut)\n", g_bt_min_col, g_bt_min_col, g_stop_row + 1);
     }
+    if (g_hinges)
+        printf("[cfg] emit_hinges=%u (per row r of the search, the rows accepted above it; "
+               "the best per row of every %u configurations is written)\n", g_hinges, g_hinges);
     if (g_backtrack_row)
         printf("[cfg] top_dedup=%s\n", !g_top_dedup ? "off" : g_unlock_right
                ? "on (a stop-row board within one cell of the previous one's top row is "
@@ -7957,6 +8423,7 @@ int main(int argc, char *argv[]) {
     fflush(stdout);
 
     double t_start = omp_get_wtime();
+    g_t_start = t_start;
     ensure_dir(g_out_dir);
     load_seed_and_catalog(seed_path);
     build_catalog_indices();
@@ -8083,6 +8550,7 @@ int main(int argc, char *argv[]) {
         dv_init(&dp);
         dv_set_row_hook(dive_row_written);
     }
+    hg_start();
     double t_sweep0 = omp_get_wtime();
     double init_s = t_sweep0 - t_start;
 
@@ -8222,8 +8690,10 @@ int main(int argc, char *argv[]) {
                 sweep_head();
                 BeamResult br = beam_search_config(&ctx, scratch, cfg_hash, slice_end);
                 const uint64_t w0 = dv_written();
+                g_dive_cfg_undived = 0;
                 if (g_end_dive) dive_config();
                 cfg_count_written(w0);
+                hg_config_done();
                 { char grp[64]; snprintf(grp, sizeof grp, "rndb%zu", bi);
                   sweep_report(grp, (long)li, &br, omp_get_wtime()-tc0); }
                 if (g_completions_fp) fflush(g_completions_fp);
@@ -8373,8 +8843,10 @@ int main(int argc, char *argv[]) {
 
                 BeamResult br = beam_search_config(&ctx, scratch, cfg_hash, slice_end);
                 const uint64_t w0 = dv_written();
+                g_dive_cfg_undived = 0;
                 if (g_end_dive) dive_config();
                 cfg_count_written(w0);
+                hg_config_done();
                 sweep_report(blab, (long)li, &br, omp_get_wtime()-tc0);
                 if (g_completions_fp) fflush(g_completions_fp);
                 partial_outputs_flush();
@@ -8415,6 +8887,7 @@ int main(int argc, char *argv[]) {
 
     sweep_flush();
     if (g_completions_fp) dv_flush(g_completions_fp);
+    hg_finish();
     double wall = omp_get_wtime() - t_start;
     print_summary(wall, init_s, omp_get_wtime() - t_sweep0);
     if (g_completions_fp) fclose(g_completions_fp);

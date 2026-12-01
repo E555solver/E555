@@ -733,9 +733,10 @@ than the perfect one.
   (5.10). Both batches share the dive engine: the `--emit_score` keep
   threshold, the `--max_emitted` cap on dived boards, `dived` in `[sum] boards:`
   and the `[dive]` summary.
-- **Their own budget (`--max_partials N`).** Without it `--max_emitted` counts
+- **Their own budget (`--max_partials N`, default 2,000,000 with
+  `--incomplete_top`).** With `--max_partials 0`, `--max_emitted` counts
   perfect and one-break boards together, and the far more numerous one-break
-  rows can fill it from the first roots. With it, `--max_emitted` counts perfect
+  rows can fill it from the first roots. With N > 0, `--max_emitted` counts perfect
   boards only, and at most N one-break boards are written (under `--end_dive`:
   the first N are dived, so their queue stays bounded). The cap is applied in
   rank order when roots are written, so the files do not depend on the thread
@@ -750,6 +751,45 @@ N+1..N+3) while a thread is hungry hands its subtree to a job queue, leaving a
 placeholder in its output. Outputs are flattened placeholder by placeholder, so
 file and counts equal the serial search's. On two-socket machines set
 `OMP_PROC_BIND=close OMP_PLACES=cores`.
+
+**Hinges (`--emit_hinges N`).** A configuration that spends its whole
+`--time_limit` in the search usually sits on a few rows that accept far more
+rows above them than their peers. The flag finds those rows, without changing
+the search or its output.
+- **What is counted.** A **hinge** is a node of the search: an accepted row r,
+  N <= r < S (the root included), on its fixed rows below. Its **sets** are the
+  rows the search accepted above it, rows r+1..S, every row check passed. Its
+  other counts:
+  - **stop:** the clean stop rows among them;
+  - **distinct:** the distinct stop rows among those, estimated by a 256-register
+    HyperLogLog (~6% error). Many stop rows but few distinct ones means the same
+    tops reached through interchangeable middle rows;
+  - **kept:** the stop rows written or dived, after min_col, the score floor and
+    the near-duplicate filter;
+  - **breaks:** one-break stop rows (`--incomplete_top`);
+  - **cut:** 1 when the search stopped early (time, budget or signal) while the
+    node was open, so its counts are lower bounds. Those are the hinges the time
+    limit hides.
+- **Exact at any thread count.** A node whose subtree is handed to another
+  thread collects the counts of every job below it before it is ranked, so the
+  files are the same at any thread count unless a node was cut.
+- **Ranking and output.** Nodes rank by sets within their row, since subtree
+  sizes are not comparable across rows. Ties go to more stop rows, then the
+  earlier configuration and root.
+  - After every N configurations (and at the end), the best node of each row
+    over those N is appended to `<out_dir>/beam_hinges_<S>.csv`.
+  - At the end, the run's best 10 per row go to `beam_hinges_<S>_best.csv`.
+  - A line is `config, row, sets, stop, distinct, kept, breaks, cut, levels`,
+    then the board: rows 0..r, plus the cells the beamer always writes (the
+    left column and the top-right corner under `--random_edges`). `levels` is
+    the sets by row, r+1..S, joined by `/`. Every tool reads the board as a
+    partial (the last 512 fields).
+- **Re-searching a hinge.** Lock it below row r+1 with the finalizer
+  (`--finalize_from`), whose beam ranks the fillings above it, or send it to
+  the diver.
+- **Log.** `[hinge]` under `--verbose` gives each configuration's best per row
+  as sets/stop/distinct/kept. `[sum] hinges:` gives the counts and each row's
+  best.
 
 **Band boards (`--backtrack_unlock_right H[,R]`, H = 2..13).** The search above
 stops at the right edge, which has to chain at the end of every row: that is
@@ -989,9 +1029,9 @@ toward them, and every board is held to the rule.
     Unlocked runs find far more stop-row boards (hundreds of millions in two
     configurations at width 2000), and the looser auto stop row passes a
     quarter to a third of them: bound the dives with `--max_emitted` (or
-    `--emit_score`). With millions of boards queued, the dive stage alone can
-    outlast `--time_limit` (which it does not check) and `--wall_time` (checked
-    only between its blocks of work).
+    `--emit_score`). With millions of boards queued, the dives stop at
+    `--time_limit` (5.11), and the boards they had not reached are not
+    written.
   - The `[sweep]` line shows the marks and their vote shares
     (`auto=c13(70%),c21(44%)`), `--verbose` a `[beam] ... auto marks` line, and
     `[sum] exhaust_inner_color autoN` the configurations marked, the mean vote
@@ -1309,8 +1349,15 @@ side under `--free_edges`/`--random_edges`/`--backtrack_unlock_right`.
      climb only.
 
 Boards reaching `S` are written after each configuration, best first, duplicates
-dropped, with the matched-edge count in field 2; `--max_emitted` then caps
-written boards instead of stopping the search. Without `--end_dive`, `--emit_score`
+dropped, with the matched-edge count in field 2. `--max_emitted` caps the
+written boards, and once it is reached the run ends after that configuration.
+
+**Time.** Each dive batch of a configuration (the perfect boards, then the
+one-break boards) gets `--time_limit` from its own start, within `--wall_time`.
+So a configuration takes at most about three times `--time_limit`: the beam and
+search, then each batch. The batch's boards are dived in queue order, 16 dives
+between checks. The boards the deadline leaves without a dive are not written:
+`[sweep]` shows `undived=N (time)`, and `[sum] boards:` gives the run's total. Without `--end_dive`, `--emit_score`
 acts only under `--backtrack_unlock_right`, on the extended board (5.9).
 
 **Corner-seeded copies** (`--corner_seeds N`, default 4, with
@@ -1462,7 +1509,8 @@ A configuration cut short also shows `stopped=<reason> at row R` (`time`,
 `below_min_col` appears with `--backtrack_min_col`, `best` the best dived
 score. Under `--backtrack_unlock_right`, `below_min_col` appears only for K < R,
 `below_score` with `--emit_score` and no dives, and `root_repeats` counts the
-roots dropped as repeats. A random-edges configuration that dies in the beam ends its line with
+roots dropped as repeats. `undived=N (time)` counts the boards the dives' time limit
+left without a dive (5.11). A random-edges configuration that dies in the beam ends its line with
 `died rN`. In rotations mode the configurations that found nothing
 collapse into one line per run of them under a bottom, with the rows they died
 at:
@@ -1479,7 +1527,8 @@ roots with boards, nodes, parity and corner cuts, `cut_col` partial rows the
 min-col check cut and `unknown` checks over budget, `near_dups`, boards
 completing each row, extension depth; under `--backtrack_unlock_right` also
 `root_repeats` and, with `--emit_score`, `cut_score`; under `--exhaust_inner_color`
-`cut_exhaust`) and the `[dive]` line, and a `[sweep]`
+`cut_exhaust`), the `[dive]` line, under `--emit_hinges` the `[hinge]` line
+(5.9), and a `[sweep]`
 line for every configuration in the older form:
 
 ```
@@ -1508,6 +1557,7 @@ pins the row under it too). `emitted` is the configuration's unique boards,
 [sum] scores: 458:1  457:3  456:12  455:40  454:101  453:255 ... (412 written, mean 452.9)
 [sum] best boards: 458 row 120, 457 row 7, 457 row 311, 457 row 390, 456 row 2 in beam_out/beam_completions_0_11.csv
 [sum] extension: mean 5.40 cols, max 9, top cap 2.31 cells per board; extended boards by cells above row 11: 32:1  31:4 ...
+[sum] hinges: 144 configurations (61 with a hinge), 2 block(s), 10 lines; best: r6 9120 sets, 12 stop rows (r0b2l4); ...
 [time] run ended 2026-10-01 14:03:11 UTC (wall 1:02:03)
 ```
 
@@ -1598,10 +1648,11 @@ boards or roots they write the same file at any thread count.
 | `--top_bottoms N`, `--top_columns N` | 10, 12 | bottoms per border row, columns per bottom; < 1 = all |
 | `--tau_bottoms T`, `--tau_columns T` | 0 | ranking temperatures |
 | `--bail_columns N` | 0 | abandon a bottom after N barren columns |
-| `--time_limit T` | 600 | per-row deadline within a configuration; T in seconds, or a number with `s`, `m`, `h` or `d` (`90`, `1.5m`, `2h`) |
+| `--time_limit T` | 600 | per configuration: the beam and the search, then each `--end_dive` batch again (5.11); T in seconds, or a number with `s`, `m`, `h` or `d` (`90`, `1.5m`, `2h`) |
 | `--wall_time T` | 0 | total budget, as `--time_limit` (`3600`, `60m` and `1h` are the same); SIGINT/SIGTERM also stop cleanly (current configuration, summary), a second signal kills |
-| `--max_emitted N` | 0 | stop after N boards written (with `--end_dive`: cap written boards, never stop the search); partials included, unless `--max_partials` is given |
-| `--max_partials N` | 0 | with `--incomplete_top`: write at most N partials, then drop them and stop searching for one-break rows; `--max_emitted` then counts perfect boards only. Under `--end_dive` the first N one-break boards are dived (5.9) |
+| `--max_emitted N` | 2000000 | stop after N boards written (with `--end_dive`: dived boards written; the configuration in flight finishes); partials included only under `--max_partials 0`; 0 = no cap. The default keeps an unbounded run from filling the disk (~2.1 KB a board) |
+| `--max_partials N` | 2000000 with `--incomplete_top` | write at most N partials, then drop them and stop searching for one-break rows; `--max_emitted` then counts perfect boards only. Under `--end_dive` the first N one-break boards are dived (5.9). 0 = no cap of their own |
+| `--emit_hinges N` | 0 | with `--backtrack_row`: count the rows the search accepts above each of its rows, and write the best per row of every N configurations, and of the run (5.9) |
 | `--resume` | off | continue from `sweep_checkpoint.txt`; give the original `--start_row/--num_rows` (and `--rng_seed` at tau > 0) |
 | `--threads N`, `--rng_seed S` | all, random | |
 | `--verbose`, `--print_cmd` | off | verbose log; echo the normalized command |

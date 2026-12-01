@@ -53,6 +53,7 @@ Stage B  src/B_beam/E555_beamer.c             5-5-5 chain DB + wide beam + colou
                                                --backtrack_row exhaustive tail, each board then extended
                                                column by column (--extend_nodes); --backtrack_unlock_right H,R
                                                leaves a band (right H columns from row R, top) and grows it in layers;
+                                               --emit_hinges writes the search's rows with the most rows above them;
                                                --end_dive/--end_polish finish;
                                                --lambda_reserve keeps Stage A's TOP double-decker reserve for last
                                                boards to 256 pieces (engine: src/C_tail/E555_dive.c)

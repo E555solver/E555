@@ -1117,8 +1117,10 @@ static struct {
     int      best, last_best;         /* the run's best; the last dv_run batch's */
     uint64_t inc_boards, inc_better;  /* boards with an incumbent; beaten by a dive */
     int64_t  inc_gain;
+    uint64_t undived;                 /* boards the deadline left without a dive */
     uint64_t hist[DV_EDGES + 1];
 } g_dv_run = { .best = -1, .last_best = -1, .seed_best = -1, .plain_best = -1, .top_min = PUZZLE_SIDE, .top_max = -1 };
+static uint64_t g_dv_last_undived = 0;   /* ... in the last dv_run batch */
 
 void dv_init(const DvParams *p) {
     g_p = *p;
@@ -1132,6 +1134,8 @@ void dv_keeping(bool on) { g_dv_keeping = on; }
 void dv_local_search(bool on) { g_dv_local = on; }
 
 uint64_t dv_written(void) { return g_dv_run.written; }
+void     dv_set_deadline(double t) { g_p.deadline = t; }
+uint64_t dv_last_undived(void) { return g_dv_last_undived; }
 int      dv_last_best(void) { return g_dv_run.last_best; }
 uint64_t dv_boards(void)  { return g_dv_run.roots; }
 uint64_t dv_score_count(int score) {
@@ -2304,12 +2308,15 @@ void dv_run(const char *id) {
             g_dv_run.inc_gain += r->best - r->inc_score;
         }
     }
-    uint64_t dives = 0;
+    uint64_t dives = 0, undived = 0;
     int best = -1;
     for (size_t i = 0; i < n; i++) {
         dives += q[i].dives;
+        undived += q[i].stopped && !q[i].dives;
         if (q[i].best > best) best = q[i].best;
     }
+    g_dv_last_undived = undived;
+    g_dv_run.undived += undived;
     g_dv_last_n = n;
     snprintf(g_dv_last_id, sizeof g_dv_last_id, "%s", id);
     g_dv_ran = true;
@@ -2469,6 +2476,9 @@ void dv_print_summary(double wall_total) {
            g_dv_run.t > 0 ? (double)g_dv_run.dives / g_dv_run.t : 0.0,
            g_dv_run.best, g_p.emit_score, g_dv_run.kept, g_dv_run.written, g_dv_run.dup,
            g_dv_run.t);
+    if (g_dv_run.undived)
+        printf("[sum] end dives: %" PRIu64 " board(s) left without a dive when time ran out\n",
+               g_dv_run.undived);
     if (g_p.polish >= 0)
         printf("[sum] end dive polish: %" PRIu64 " board(s) improved, +%" PRIu64
                " edges in all (%d kick-and-polish rounds per board)\n",
