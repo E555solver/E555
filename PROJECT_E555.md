@@ -968,7 +968,13 @@ toward them, and every board is held to the rule.
     66% of the boards agree on it. With `--backtrack_row 6` it leaves rows 5-6
     for the bias.
   - The default checks are a soft residual check at row 8 (or S-1 when S is 9
-    or less), `8:10` for auto1 and `8:14` for auto2, plus the stop row at 4N.
+    or less), `8:10` for auto1 and `8:14` for auto2, and a looser stop row
+    than border marks: `S:5` for auto1, `S:13` for auto2, set so that 20-50% of
+    the boards reaching the stop row pass. Measured with the stop row open
+    (`S:32`; width 2000, `--backtrack_row 6 --stop_row 10`, about 12
+    configurations a seed): auto1 at 4 faces passed 17% to 38% (32% under
+    `--backtrack_unlock_right 4`), at 5 faces 50% to 59%; auto2 at 8 faces 1.7%,
+    12 faces 25%, 13 faces 36%, 14 faces 49%.
     The 2-colour check tests the worse of the two colours, so it needs more
     room: on unmarked boards (run B; the random-edge boards of
     `data/best_463.csv`), 8:14 for the two colours voted passes the same share
@@ -1548,7 +1554,7 @@ boards or roots they write the same file at any thread count.
 | `--exhaust_border_color` | off | every random border uses up one frame colour within the bottom row and column 0 rows 1..S (5.3) |
 | `--exhaust_inner_color N` | 0 | use N inner colours up, inner and edge pieces, by the stop row: marked per border (edge commitment to bottom + left least likely by chance, hypergeometric p; best of (N+1)^3 lefts, x2 with `--exhaust_border_color`), beam bias, exact rules (5.9). `auto1` / `auto2`: marked after row 4 by the beam's vote, default soft check `8:10` / `8:14` |
 | `--lambda_exhaust_inner F` | 0.15 | the bias, in u_row per weighted face; 0 = off |
-| `--exhaust_check ROW:TOL,...` | S-1:6,S:4N (auto: 8:10 or 8:14, S:4N) | up to 16 entries; loose checkpoints below the stop row: marked-residual tolerances; `S:k` lets k marked faces stay at the stop row (`S:0` exact) |
+| `--exhaust_check ROW:TOL,...` | S-1:6,S:4N (auto1: 8:10,S:5; auto2: 8:14,S:13) | up to 16 entries; loose checkpoints below the stop row: marked-residual tolerances; `S:k` lets k marked faces stay at the stop row (`S:0` exact) |
 | `--blackwood` | off | Blackwood preset (5.9): marks c14 c22 with his schedule; sets `--exhaust_border_color --stop_row 10 --exhaust_check 10:3 --backtrack_min_col 3 --no_top_dedup --end_dive 5000 --end_polish 6000 --parent_cap 16` unless given |
 | `--incomplete_top` | off | also write stop-row boards with two of the three segments (`_partial.csv`) or segment B alone (`_partial_B.csv`); with `--backtrack_row`, stop rows with exactly one break in columns K+1..15 instead (`_partial.csv`, dived as their own batch under `--end_dive`; 5.9), and their extension past column K searched again with one break, every board's under `--end_dive` (5.10); under `--backtrack_unlock_right`, the break anywhere on columns 1..W and the layered extension's second pass (5.9, 5.10); not unlocked without `--backtrack_row` |
 | `--beam_width K` | 250000 | boards per row |

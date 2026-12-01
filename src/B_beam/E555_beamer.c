@@ -289,6 +289,10 @@ static uint32_t g_exhaust_inner    = 0;
 static bool     g_exin_auto        = false;
 #define EXIN_AUTO_ROW    4
 #define EXIN_AUTO_CK_ROW 8
+/* auto's stop-row tolerance (marked faces left): measured so that 20-50% of the
+   boards reaching the stop row pass (PROJECT_E555.md 5.9); border marks keep 4N. */
+#define EXIN_AUTO_TOL1   5
+#define EXIN_AUTO_TOL2   13
 static int      g_exin_auto_pct[2] = {0, 0};   /* this configuration's vote shares, % */
 static double   g_lambda_exin      = EXIN_LAMBDA_DEFAULT;  /* --lambda_exhaust_inner */
 static int      g_exin_ck_row[EXIN_CK_MAX], g_exin_ck_tol[EXIN_CK_MAX];
@@ -6932,7 +6936,7 @@ static void usage(const char *a0) {
 "                         that can no longer make it. auto1 / auto2: no marks from the\n"
 "                         border; after row 4 the beam votes for the 1 or 2 colours\n"
 "                         its boards have the fewest faces of left (default soft check\n"
-"                         8:10 / 8:14; needs the beam past row 4)\n"
+"                         8:10,S:5 / 8:14,S:13; needs the beam past row 4)\n"
 "  --lambda_exhaust_inner F\n"
 "                         bias toward the marked colours, in row score SDs per face\n"
 "                         (default 0.15; 0 = off)\n"
@@ -6940,7 +6944,7 @@ static void usage(const char *a0) {
 "                         up to 16 entries. Rows below S: a marked colour's residual\n"
 "                         (faces beyond the frame's needs) at most TOL (default\n"
 "                         S-1:6). S:K: at most K marked faces left at the stop row\n"
-"                         (default 4N; 0 = exact)\n"
+"                         (default 4N; auto1 5, auto2 13; 0 = exact)\n"
 "  --blackwood            preset after Joshua Blackwood's solver: marks c14 and c22,\n"
 "                         adds his colour schedule (a floor per row), and sets\n"
 "                         --exhaust_border_color --stop_row 10 --exhaust_check 10:3\n"
@@ -7685,7 +7689,8 @@ int main(int argc, char *argv[]) {
             g_exin_tol[g_exin_ck_row[k]] = g_exin_ck_tol[k];
         }
         if (g_exin_tol[g_stop_row] < 0)           /* the default: 4N marked faces may stay */
-            g_exin_tol[g_stop_row] = (int)(4 * g_exhaust_inner);
+            g_exin_tol[g_stop_row] = !g_exin_auto ? (int)(4 * g_exhaust_inner)
+                                   : g_exhaust_inner == 1 ? EXIN_AUTO_TOL1 : EXIN_AUTO_TOL2;
         g_exin_tolS = g_exin_tol[g_stop_row];
         g_exin_notop_row = (int)g_stop_row;
         g_exin_K = exin_K(g_exhaust_inner);
