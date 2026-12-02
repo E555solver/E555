@@ -24,3 +24,14 @@ bin/E555_beamer data/seed_Edge5.txt --random_edges --samples 0 --exhaust_border_
   --time_limit 300 --wall_time 10h --threads 7 \
   --db_file E555_clue3.db --out_dir beam_out_s12_b5 --verbose --print_cmd \
   > beamer_s12_b5_w10k.out 2>&1
+
+# 2026-12-02 -- open-ended, 7 threads: the stop-row-12 run with Blackwood's marks (c14 c22) and only a faces-left check at row 6 (about half the boards cut; 6:f19 cut 65% and gave 67 distinct boards >=462 per hour on 4 threads), no stop-row check so one-break top rows stay.
+bin/E555_beamer data/seed_Edge5.txt --random_edges --samples 0 --exhaust_border_color --free_edges \
+  --top_columns 4 --tau_bottoms 0 --tau_columns 0.1 --clue_center --pin_clue 3 \
+  --blackwood --exhaust_check 6:f20 \
+  --beam_width 15000 --backtrack_row 5 --backtrack_row_factor 1 --stop_row 12 --incomplete_top \
+  --backtrack_min_col 0 --extend_nodes 0 \
+  --end_dive 20000 --end_polish 30000 --emit_score 458 \
+  --time_limit 300 --wall_time 10h --threads 7 \
+  --db_file E555_clue3.db --out_dir beam_out_s12_b5_bw --verbose --print_cmd \
+  > beamer_s12_b5_bw_f20.out 2>&1
