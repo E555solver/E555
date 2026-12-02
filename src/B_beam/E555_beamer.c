@@ -297,17 +297,18 @@ static int      g_exin_auto_pct[2] = {0, 0};   /* this configuration's vote shar
 static double   g_lambda_exin      = EXIN_LAMBDA_DEFAULT;  /* --lambda_exhaust_inner */
 static int      g_exin_ck_row[EXIN_CK_MAX], g_exin_ck_tol[EXIN_CK_MAX];
 static int      g_exin_ck_n        = -1;    /* --exhaust_check entries; -1 = the default */
+static bool     g_exin_ck_default  = false;  /* the checks are the mode's defaults */
 static int      g_exin_tol[PUZZLE_SIDE + 1];
 static int      g_exin_notop_row   = PUZZLE_SIDE + 1;   /* tops on this row earn nothing */
 static bool     g_exin_bias        = false;  /* the bonus is on */
 static uint32_t g_exin_mark        = 0;      /* this configuration's marked colours, INNER_IDX bits */
 static uint32_t g_exin_dem_skip    = 0;      /* marked colours the closure's demand term leaves out */
 /* --blackwood: a preset after Joshua Blackwood's record solver
-   (github.com/jblackwood345/EternityII_Solver). It sets existing options and
-   adds one rule, his colour schedule (exin_quota); see PROJECT_E555.md 5.9. */
+   (github.com/jblackwood345/EternityII_Solver): his two inner colours marked,
+   and default --exhaust_check rows that pull them down early, as his colour
+   schedule does (bw_default_checks); see PROJECT_E555.md 5.9. */
 static bool     g_blackwood        = false;
 static bool     g_stop_row_set = false, g_end_dive_set = false, g_end_polish_set = false;
-static bool     g_bw_ck_default = false;   /* the preset chose the stop-row tolerance */
 #define BW_C1 14      /* E555 colours of his inner heuristic sides 10 and 16 */
 #define BW_C2 22
 static uint64_t g_exhaust_cfgs[MAX_EDGE_SIDE_COLOR + 1];  /* configs run, by colour used up (0 = plain) */
@@ -813,6 +814,8 @@ static int      g_exin_tolS = 0;                   /* marked faces allowed left 
 static bool     g_exin_no_edge = false;            /* E555_EXIN_NO_EDGE (gate only): no edge rule */
 static int      g_exin_above = 0;                  /* marked edges on the left column above S */
 #define EXIN_TOLS_MAX 32
+#define EXIN_TOLS_OFF 1000                         /* no stop-row check: nothing is ever cut */
+static inline bool exin_tolS_on(void) { return g_exin_tolS < EXIN_TOLS_OFF; }
 static double   g_exin_phi[NUM_INNER_COLORS][EXIN_PHI_MAX];
 /* Q_c by checkpoint row and clue frame (orientation + 1; [0] uncommitted: the
    most any enabled frame needs). */
@@ -824,8 +827,8 @@ static inline int exin_K(uint32_t N) {
     return g_exhaust ? 2 * c : c;
 }
 
-enum { EXIN_CUT_EDGE, EXIN_CUT_CARRY, EXIN_CUT_RES, EXIN_CUT_EXACT, EXIN_CUT_QUOTA, EXIN_CUTS };
-_Static_assert(EXIN_CUTS == 5, "Scratch.exin_cut in E555_beamer.h has 5 slots");
+enum { EXIN_CUT_EDGE, EXIN_CUT_CARRY, EXIN_CUT_RES, EXIN_CUT_EXACT, EXIN_CUTS };
+_Static_assert(EXIN_CUTS == 4, "Scratch.exin_cut in E555_beamer.h has 4 slots");
 static struct {
     uint64_t marked[NUM_INNER_COLORS];             /* configurations per marked colour */
     uint64_t dn[5];                                /* configurations by D_N (4 = 4 or more) */
@@ -836,7 +839,6 @@ static struct {
     uint64_t ck_checked[PUZZLE_SIDE + 1], ck_cut[EXIN_CUTS][PUZZLE_SIDE + 1];
     uint64_t left_s[EXIN_TOLS_MAX + 1];            /* stop-row boards passing, by marked faces left */
     double   res_sum[PUZZLE_SIDE + 1];             /* survivors' mean marked residual, summed */
-    double   bw_sum[PUZZLE_SIDE + 1];              /* --blackwood: survivors' scheduled sides, summed */
     uint64_t res_n[PUZZLE_SIDE + 1];
     /* E555_EXIN_PROBE=1: the picker probe and the bonus spread. */
     uint64_t probe_A, probe_B, probe_C;
@@ -1013,7 +1015,6 @@ static inline double exin_score(const BottomOrder *bot, const LeftOrder *lft, in
 }
 
 /* Configuration start: mark the N eligible colours least likely committed by chance. */
-static void bw_config(const uint64_t root_used[4]);
 static bool clue_row_pinned(int row);
 static void exin_apply_marks(void) {
     g_exin_dem_skip = g_exin_bias ? g_exin_mark : 0;
@@ -1025,14 +1026,13 @@ static void exin_apply_marks(void) {
         for (int k = 0; k < 4; k++) { g_exin_eall[k] |= g_exin_emask[ci][k]; g_exin_call[k] |= g_exin_cmask[ci][k]; }
     }
 }
-static void exin_mark(uint64_t cfg_hash, const uint64_t root_used[4]) {
+static void exin_mark(uint64_t cfg_hash) {
     if (g_exin_auto) {          /* nothing marked until the vote after row EXIN_AUTO_ROW */
         g_exin_mark = 0; g_exin_above = 0;
         g_exin_auto_pct[0] = g_exin_auto_pct[1] = 0;
         exin_apply_marks();
         return;
     }
-    if (g_blackwood) bw_config(root_used);
     int d[NUM_INNER_COLORS], a[NUM_INNER_COLORS];
     const uint32_t ok = exin_deficits(g_cur_bottom, g_cur_left, d, a);
     uint64_t tb[NUM_INNER_COLORS];
@@ -1135,141 +1135,8 @@ static inline int exin_left4(const uint64_t m[4], const BeamEntry *t) {
     return __builtin_popcountll(m[0] & ~t->used[0]) + __builtin_popcountll(m[1] & ~t->used[1])
          + __builtin_popcountll(m[2] & ~t->used[2]) + __builtin_popcountll(m[3] & ~t->used[3]);
 }
-/* --blackwood's schedule. Blackwood requires, at every depth d of his
-   row-by-row fill, that the pieces placed carry at least heuristic_array[d]
-   sides of his three colours, one frame colour and two inner ones (122 sides
-   in all). Here they are the frame colour --exhaust_border_color used up for
-   this border (his 13 = E555 5 when the border is a plain one) and c14, c22:
-   also 24 + 98 = 122 sides, so his values apply as they are. The count is the
-   sides of the three on the pieces placed in rows 0..r, edges included; the
-   floor at the end of row r is his value at depth min(16 r + 15, 160).
-   g_bw_h[k]: pieces with k such sides; g_bw_x[r]: pieces the root holds that
-   are not on rows 0..r (the left column above r, the corners off the board,
-   clue pieces); both set per configuration. */
-#define BW_FRAME_DEFAULT 5
-static uint64_t g_bw_h[5][4];
-static uint64_t g_bw_x[5][PUZZLE_SIDE + 1][4];   /* [clue frame + 1, 0 = none yet][row] */
-static int      g_bw_floor[PUZZLE_SIDE + 1];
-static int      g_bw_total = 0, g_bw_frame = 0;
-/* Under --backtrack_unlock_right the schedule holds on the beam rows only:
-   from the backtrack row on, the roots give the band back. */
-static inline bool bw_row_on(int row) {
-    return row <= PUZZLE_SIDE && !(g_unlock_right && row > (int)g_backtrack_row);
-}
-static uint64_t g_bw_edge[4];   /* edge pieces (one frame side): the quota sides the bonus rewards */
-#define BW_EDGE_W 2.0           /* bonus per such side, about one inner face of Phi */
-/* E555_BW_HIST=1 (tuning only): the schedule's count over every board tested, by row. */
-#define BW_HIST_MAX 128
-static bool     g_bw_hist_on = false;
-static uint64_t g_bw_hist[PUZZLE_SIDE + 1][BW_HIST_MAX];
-static void bw_init(void) {
-    int h_arr[256];
-    for (int i = 0; i < 256; i++) {                /* his piecewise-linear ramp, as published */
-        if (i <= 16)       h_arr[i] = 0;
-        else if (i <= 26)  h_arr[i] = (int)(((float)i - 16) * (float)2.8);
-        else if (i <= 56)  h_arr[i] = (int)((((float)i - 26) * (float)1.43333) + 28);
-        else if (i <= 76)  h_arr[i] = (int)((((float)i - 56) * (float)0.9) + 71);
-        else if (i <= 102) h_arr[i] = (int)((((float)i - 76) * (float)0.6538) + 89);
-        else if (i <= 160) h_arr[i] = (int)((((float)i - 102) / (float)4.4615) + 106);
-        else               h_arr[i] = 0;
-    }
-    for (int r = 0; r <= PUZZLE_SIDE; r++) {
-        const int d = 16 * r + 15 < 160 ? 16 * r + 15 : 160;
-        g_bw_floor[r] = r ? h_arr[d] : 0;
-    }
-    memset(g_bw_edge, 0, sizeof g_bw_edge);
-    for (int pc = 0; pc < NUM_PIECES; pc++) {
-        const int ng = (g_seed_top[pc] == 0) + (g_seed_right[pc] == 0) + (g_seed_bottom[pc] == 0) + (g_seed_left[pc] == 0);
-        if (ng == 1) g_bw_edge[pc >> 6] |= piece_bit((uint16_t)pc);
-    }
-    /* The floor is 0.95 of his value: he checks after every piece, E555 only
-       at the end of a row. E555_BW_SCALE=F (tuning only) sets another factor. */
-    const char *sc_env = getenv("E555_BW_SCALE");
-    const double f = sc_env ? atof(sc_env) : 0.95;
-    for (int r = 0; r <= PUZZLE_SIDE; r++) g_bw_floor[r] = (int)(f * g_bw_floor[r]);
-    /* A clue-pinned row (a clue's row and the one below it) leaves the beam too
-       few children to also meet a floor, so the schedule pauses there: it keeps
-       the previous row's floor and resumes one step later. */
-    if (g_clue_mask) {
-        int base[PUZZLE_SIDE + 1];
-        memcpy(base, g_bw_floor, sizeof base);
-        int p = 0;
-        for (int r = 1; r <= PUZZLE_SIDE; r++) {
-            if (clue_row_pinned(r)) p++;
-            g_bw_floor[r] = r - p > 0 ? base[r - p] : 0;
-        }
-    }
-    /* E555_BW_FLOORS=ROW:F[,ROW:F...] (tuning only) replaces the whole schedule:
-       the rows listed get floor F, every other row 0. */
-    const char *fl_env = getenv("E555_BW_FLOORS");
-    if (fl_env) {
-        memset(g_bw_floor, 0, sizeof g_bw_floor);
-        const char *q = fl_env;
-        while (*q) {
-            char *end; long r = strtol(q, &end, 10);
-            if (end == q || *end != ':' || r < 1 || r > PUZZLE_SIDE) fatal("E555_BW_FLOORS expects ROW:F[,ROW:F...], got '%s'", fl_env);
-            q = end + 1;
-            long f2 = strtol(q, &end, 10);
-            if (end == q || f2 < 0 || (*end && *end != ',')) fatal("E555_BW_FLOORS expects ROW:F[,ROW:F...], got '%s'", fl_env);
-            g_bw_floor[r] = (int)f2;
-            q = *end ? end + 1 : end;
-        }
-    }
-    g_bw_hist_on = getenv("E555_BW_HIST") != NULL;
-    printf("[cfg] blackwood=1 (marks c%d c%d = Blackwood's 10 16, his frame colour 13 = the one "
-           "--exhaust_border_color uses up, c%d on a plain border; stop_row %u; backtrack_min_col %u; "
-           "end_dive %u end_polish %d; parent_cap %u; explicit flags win)\n",
-           BW_C1, BW_C2, BW_FRAME_DEFAULT, g_stop_row, g_bt_min_col, g_end_dive, g_end_polish, g_parent_cap);
-    printf("[cfg] blackwood schedule: sides of the three colours (122) on rows 0..r at the end of row r >=");
-    for (int r = 1; r <= (int)g_stop_row && r <= PUZZLE_SIDE && bw_row_on(r); r++) printf(" r%d %d", r, g_bw_floor[r]);
-    if (g_unlock_right) printf("; none above row %u", g_backtrack_row);
-    printf("; at most %d marked faces left at row %u\n", g_exin_tolS, g_stop_row);
-}
-static void bw_config(const uint64_t root_used[4]) {
-    g_bw_frame = g_exhaust_colour > 0 ? g_exhaust_colour : BW_FRAME_DEFAULT;
-    memset(g_bw_h, 0, sizeof g_bw_h);
-    g_bw_total = 0;
-    for (int pc = 0; pc < NUM_PIECES; pc++) {
-        const int f[4] = { g_seed_top[pc], g_seed_right[pc], g_seed_bottom[pc], g_seed_left[pc] };
-        int k = 0;
-        for (int d = 0; d < 4; d++) k += (f[d] == BW_C1) + (f[d] == BW_C2) + (f[d] == g_bw_frame);
-        if (k) g_bw_h[k][pc >> 6] |= piece_bit((uint16_t)pc);
-        g_bw_total += k;
-    }
-    for (int o = 0; o < 5; o++) {
-        uint64_t keep[4];
-        for (int k = 0; k < 4; k++) keep[k] = g_cur_bottom->used[k];
-        for (int r = 0; r <= PUZZLE_SIDE; r++) {
-            if (r >= 1 && r <= EDGE_LEN) used_set(keep, g_cur_left->p[r]->piece_id);
-            if (o > 0 && g_clue_mask)            /* this frame's clues on row r are placed */
-                for (int c = 0; c < CLUE_N; c++)
-                    if (((c == 0) ? (g_clue_mask & CLUE_CENTER) : (g_clue_mask & CLUE_CORNERS))
-                        && (int)g_clue[o - 1][c].row == r) used_set(keep, g_clue[o - 1][c].piece);
-            for (int k = 0; k < 4; k++) g_bw_x[o][r][k] = root_used[k] & ~keep[k];
-        }
-    }
-}
-static inline int bw_count_in(const BeamEntry *t, int row, const uint64_t m[4]) {
-    const uint64_t *x = g_bw_x[ENTRY_HAS_ORIENT(t) ? (int)ENTRY_ORIENT(t) + 1 : 0][row];
-    int q = 0;
-    for (int k = 1; k <= 4; k++)
-        q += k * (__builtin_popcountll(t->used[0] & g_bw_h[k][0] & ~x[0] & m[0]) + __builtin_popcountll(t->used[1] & g_bw_h[k][1] & ~x[1] & m[1])
-                + __builtin_popcountll(t->used[2] & g_bw_h[k][2] & ~x[2] & m[2]) + __builtin_popcountll(t->used[3] & g_bw_h[k][3] & ~x[3] & m[3]));
-    return q;
-}
-static const uint64_t g_bw_all[4] = { ~0ull, ~0ull, ~0ull, ~0ull };
-static inline int bw_count(const BeamEntry *t, int row) { return bw_count_in(t, row, g_bw_all); }
-
 static inline int exin_ok(const BeamEntry *t, int W, int row) {
     const int S = (int)g_stop_row;
-    if (g_blackwood && bw_row_on(row)) {
-        const int q = bw_count(t, row);
-        if (g_bw_hist_on) {
-            #pragma omp atomic
-            g_bw_hist[row][q < BW_HIST_MAX ? q : BW_HIST_MAX - 1]++;
-        }
-        if (q < g_bw_floor[row]) return EXIN_CUT_QUOTA;
-    }
     if (!g_exin_no_edge && !g_unlock_right) {     /* unlock: the border budget instead (exin_stay) */
         const int e = exin_left4(g_exin_eall, t);
         if (row < S ? e > S - row + g_exin_tolS - g_exin_above : (!g_exin_tolS && e > 0)) return EXIN_CUT_EDGE;
@@ -1282,7 +1149,7 @@ static inline int exin_ok(const BeamEntry *t, int W, int row) {
         }
         if (left > g_exin_tolS) return EXIN_CUT_EXACT;
         #pragma omp atomic
-        g_exin.left_s[left]++;
+        g_exin.left_s[left < EXIN_TOLS_MAX ? left : EXIN_TOLS_MAX]++;
         return -1;
     }
     int cells = 0;                            /* inner cells rows row+1..S still fill */
@@ -1306,10 +1173,6 @@ static inline double exin_bonus(const BeamEntry *t, int row) {
         if (R >= EXIN_PHI_MAX) R = EXIN_PHI_MAX - 1;
         b += g_exin_phi[ci][R];
     }
-    /* --blackwood: the quota also counts sides on edge pieces, which Phi (inner
-       faces) never sees; reward them too. Only the right column's choice
-       differs between siblings. */
-    if (g_blackwood && row >= 1 && row <= PUZZLE_SIDE) b += BW_EDGE_W * bw_count_in(t, row, g_bw_edge);
     if (g_exin_probe && row >= 0 && row <= PUZZLE_SIDE) {
         #pragma omp atomic
         g_exin.bon_sum[row] += b;
@@ -3281,11 +3144,6 @@ static void try_A(Expand *e, BeamCtx *ctx, uint32_t j, Scratch *sc) {
                 if (!pick_segC(cC, jc, rt + 11, forbidB, ciC, la_C, &rterm)) continue;
                 int f = 0;
                 for (int i = 0; i < CHAIN_LEN - 1; i++) f += exin_faces(&g_cat[ciC[i]]);
-                if (g_blackwood) {         /* the right edge's frame sides of the quota colour */
-                    const Oriented *te = &g_edge_term[rterm];
-                    f += (te->top == g_bw_frame) + (te->right == g_bw_frame)
-                       + (te->bottom == g_bw_frame) + (te->left == g_bw_frame);
-                }
                 int k = nordC++;
                 while (k > 0 && fz[k - 1] < f) { ordC[k] = ordC[k - 1]; fz[k] = fz[k - 1]; k--; }
                 ordC[k] = jc; fz[k] = f;
@@ -5116,7 +4974,7 @@ typedef struct {
        and row, and the survivors' mean marked residual by row. */
     uint64_t  cut_exhaust;
     uint64_t  exin_ck[PUZZLE_SIDE + 1], exin_cut[EXIN_CUTS][PUZZLE_SIDE + 1], exin_resn[PUZZLE_SIDE + 1];
-    double    exin_res[PUZZLE_SIDE + 1], bw_q[PUZZLE_SIDE + 1];
+    double    exin_res[PUZZLE_SIDE + 1];
 } BtCtx;
 
 static struct {
@@ -5818,7 +5676,6 @@ static void bt_close_row(BtCtx *x, int row) {
         double mean;
         (void)exin_worst(t, last_inner(row), row, &mean);
         x->exin_res[row] += mean; x->exin_resn[row]++;
-        if (g_blackwood) x->bw_q[row] += bw_count(t, row);
     }
     if (brk) {                            /* the partial dedup at commit replaces the near-dup filter */
         x->fill_brk++;
@@ -6342,7 +6199,7 @@ static void backtrack_emit(BeamCtx *ctx, const BeamEntry *beam, uint32_t kept,
         x->nodes = x->cut_parity = x->cut_corner = 0;
         x->cut_exhaust = 0;
         memset(x->exin_ck, 0, sizeof x->exin_ck); memset(x->exin_cut, 0, sizeof x->exin_cut);
-        memset(x->exin_res, 0, sizeof x->exin_res); memset(x->exin_resn, 0, sizeof x->exin_resn); memset(x->bw_q, 0, sizeof x->bw_q);
+        memset(x->exin_res, 0, sizeof x->exin_res); memset(x->exin_resn, 0, sizeof x->exin_resn);
         x->ext_nodes_cap = x->cut_mincol = x->cut_score = 0;
         x->cut_col = x->strip_unknown = x->near_dup = 0;
         x->fill_brk = x->brk_mincol = x->ext_brk = 0;
@@ -6424,7 +6281,6 @@ static void backtrack_emit(BeamCtx *ctx, const BeamEntry *beam, uint32_t kept,
             g_exin.ck_checked[r] += x->exin_ck[r];
             for (int k = 0; k < EXIN_CUTS; k++) g_exin.ck_cut[k][r] += x->exin_cut[k][r];
             g_exin.res_sum[r] += x->exin_res[r]; g_exin.res_n[r] += x->exin_resn[r];
-            g_exin.bw_sum[r] += x->bw_q[r];
         }
         if (x->abort) aborted = true;
     }
@@ -6530,7 +6386,7 @@ static BeamResult beam_search_config(BeamCtx *ctx, Scratch **scratch,
     if (g_aux_on) corner_reset_config();
     if (g_corners_on) (void)tc_config(g_cur_left, cur[0].used);
     g_stats.configs++;
-    if (g_exhaust_inner) exin_mark(cfg_hash, cur[0].used);
+    if (g_exhaust_inner) exin_mark(cfg_hash);
     const uint32_t last_row = gen_stop_row();
     for (int row = 1; (uint32_t)row <= last_row; row++) {
         if (g_stop)                      { res.reason = "interrupted"; break; }
@@ -6634,13 +6490,10 @@ static BeamResult beam_search_config(BeamCtx *ctx, Scratch **scratch,
         }
         if (g_exhaust_inner && g_exin_mark) {
             double sum = 0.0;
-            double q = 0.0;
             for (uint32_t b = 0; b < beam_n; b++) {
                 double mean; (void)exin_worst(&cur[b], EDGE_LEN, row, &mean); sum += mean;
-                if (g_blackwood) q += bw_count(&cur[b], row);
             }
             g_exin.res_sum[row] += sum; g_exin.res_n[row] += beam_n;
-            g_exin.bw_sum[row] += q;
         }
 
         if (g_verbose) {
@@ -7036,37 +6889,25 @@ static void print_summary(double wall_total, double init_s, double sweep_s) {
         for (int d = 0; d < 5; d++) printf(" %s%d:%" PRIu64, d == 4 ? ">=" : "", d, g_exin.dn[d]);
         if (g_exin.short_marks) printf("; %" PRIu64 " with fewer than N eligible colours", g_exin.short_marks);
         if (g_exin.bw_skipped) printf("; %" PRIu64 " borders skipped (c%d/c%d cannot be used up)", g_exin.bw_skipped, BW_C1, BW_C2);
-        printf("; stop-row boards by marked faces left:");
-        for (int k = 0; k <= g_exin_tolS; k++) printf(" %d:%" PRIu64, k, g_exin.left_s[k]);
-        if (g_exin.ck_checked[g_stop_row]) {      /* of the boards tested at the stop row */
+        printf("; stop-row boards by marked faces left%s:", exin_tolS_on() ? "" : " (no stop-row check)");
+        const int kmax = exin_tolS_on() ? g_exin_tolS : EXIN_TOLS_MAX;
+        for (int k = 0; k <= kmax; k++)
+            printf(" %s%d:%" PRIu64, !exin_tolS_on() && k == kmax ? ">=" : "", k, g_exin.left_s[k]);
+        if (g_exin.ck_checked[g_stop_row] && exin_tolS_on()) {      /* of the boards tested at the stop row */
             uint64_t pass = 0;
             for (int k = 0; k <= g_exin_tolS; k++) pass += g_exin.left_s[k];
             printf(" (%.1f%% of the %" PRIu64 " tested pass)",
                    100.0 * (double)pass / (double)g_exin.ck_checked[g_stop_row], g_exin.ck_checked[g_stop_row]);
         }
-        printf("\n[sum] exhaust cuts by row (tested: %sedge fit / carriers / residual / not used up at row %u):",
-               g_blackwood ? "schedule / " : "", g_stop_row);
+        printf("\n[sum] exhaust cuts by row (tested: edge fit / carriers / residual / not used up at row %u):",
+               g_stop_row);
         for (int r = 1; r <= PUZZLE_SIDE; r++) {
             if (!g_exin.ck_checked[r]) continue;
             printf(" r%d %" PRIu64 ": ", r, g_exin.ck_checked[r]);
-            if (g_blackwood) printf("%" PRIu64 "/", g_exin.ck_cut[EXIN_CUT_QUOTA][r]);
             printf("%" PRIu64 "/%" PRIu64 "/%" PRIu64 "/%" PRIu64 ";",
                    g_exin.ck_cut[EXIN_CUT_EDGE][r], g_exin.ck_cut[EXIN_CUT_CARRY][r],
                    g_exin.ck_cut[EXIN_CUT_RES][r], g_exin.ck_cut[EXIN_CUT_EXACT][r]);
         }
-        if (g_blackwood) {
-            printf("\n[sum] blackwood schedule by row (surviving boards' mean sides of the three colours placed / floor):");
-            for (int r = 1; r <= (int)g_stop_row && bw_row_on(r); r++)
-                if (g_exin.res_n[r]) printf(" r%d %.1f/%d", r, g_exin.bw_sum[r] / (double)g_exin.res_n[r], g_bw_floor[r]);
-        }
-        if (g_blackwood && g_bw_hist_on)
-            for (int r = 1; r <= (int)g_stop_row && r <= PUZZLE_SIDE; r++) {
-                uint64_t n = 0;
-                for (int k = 0; k < BW_HIST_MAX; k++) n += g_bw_hist[r][k];
-                if (!n) continue;
-                printf("\n[sum] blackwood hist r%d n=%" PRIu64 ":", r, n);
-                for (int k = 0; k < BW_HIST_MAX; k++) if (g_bw_hist[r][k]) printf(" %d:%" PRIu64, k, g_bw_hist[r][k]);
-            }
         printf("\n[sum] exhaust residual by row (mean over the marked colours, surviving boards):");
         for (int r = 1; r <= PUZZLE_SIDE; r++)
             if (g_exin.res_n[r]) printf(" r%d %.1f", r, g_exin.res_sum[r] / (double)g_exin.res_n[r]);
@@ -7425,14 +7266,16 @@ static void usage(const char *a0) {
 "  --lambda_exhaust_inner F\n"
 "                         bias toward the marked colours, in row score SDs per face\n"
 "                         (default 0.15; 0 = off)\n"
-"  --exhaust_check ROW:TOL[,...]\n"
+"  --exhaust_check ROW:TOL[,...] | none\n"
 "                         up to 16 entries. Rows below S: a marked colour's residual\n"
-"                         (faces beyond the frame's needs) at most TOL (default\n"
-"                         S-1:6). S:K: at most K marked faces left at the stop row\n"
-"                         (default 4N; auto2 13; 0 = exact)\n"
+"                         (faces beyond the frame's needs) at most TOL. S:K: at most K\n"
+"                         marked faces left at the stop row (0 = exact). Defaults\n"
+"                         S-1:6,S:4N (auto1 8:10,S:4; auto2 8:14,S:13; --blackwood by\n"
+"                         stop row, see --print_cmd). Given, it replaces every default:\n"
+"                         rows not listed, the stop row too, are not checked\n"
 "  --blackwood            preset after Joshua Blackwood's solver: marks c14 and c22,\n"
-"                         adds his colour schedule (a floor per row), and sets\n"
-"                         --exhaust_border_color --stop_row 10 --exhaust_check 10:3\n"
+"                         default checks that use them up early (by stop row), and\n"
+"                         sets --exhaust_border_color --stop_row 10\n"
 "                         --backtrack_min_col 3 --no_top_dedup --end_dive 5000\n"
 "                         --end_polish 6000 --parent_cap 16 (with --backtrack_unlock_right\n"
 "                         not min_col and the dives); explicit flags win. Needs\n"
@@ -7566,6 +7409,7 @@ static void print_cmd(const char *a0, const char *seed_path, const char *csv_pat
         int k = 0;
         for (int r = 1; r <= PUZZLE_SIDE; r++)
             if (g_exin_tol[r] >= 0) printf("%s%d:%d", k++ ? "," : "", r, g_exin_tol[r]);
+        if (!k) printf("none");
     }
     if (g_incomplete_top) printf(" --incomplete_top");
     if (!g_cap_top && !g_unlock_right) printf(" --cap_top 0");
@@ -7807,6 +7651,18 @@ static uint32_t count_border_rows(const char *path) {
     return n;
 }
 
+/* One --exhaust_check entry, ROW:TOL. */
+static void exin_ck_add(int row, int tol) {
+    if (row < 1 || g_exin_ck_n >= EXIN_CK_MAX) return;
+    g_exin_ck_row[g_exin_ck_n] = row; g_exin_ck_tol[g_exin_ck_n++] = tol;
+}
+/* --blackwood's default checks, by stop row S (provisional values, being measured). */
+static void bw_default_checks(void) {
+    const int S = (int)g_stop_row;
+    if (S > 7) exin_ck_add(6, 8);
+    exin_ck_add(S, 12);
+}
+
 int main(int argc, char *argv[]) {
     for (int i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "--help")) { usage(argv[0]); return 0; }
@@ -7907,9 +7763,10 @@ int main(int argc, char *argv[]) {
         else if (!strcmp(argv[i], "--exhaust_check") && i+1 < argc) {
             const char *q = argv[++i];
             g_exin_ck_n = 0;
+            if (!strcmp(q, "none")) q += 4;      /* no check at all */
             while (*q) {
                 char *end; long r = strtol(q, &end, 10);
-                if (end == q || *end != ':') fatal("--exhaust_check expects ROW:TOL[,ROW:TOL...], got '%s'", argv[i]);
+                if (end == q || *end != ':') fatal("--exhaust_check expects ROW:TOL[,ROW:TOL...] or none, got '%s'", argv[i]);
                 q = end + 1;
                 long t = strtol(q, &end, 10);
                 if (end == q || t < 0 || g_exin_ck_n >= EXIN_CK_MAX || (*end && *end != ','))
@@ -8035,18 +7892,13 @@ int main(int argc, char *argv[]) {
         g_exhaust_inner = 2;
         g_exhaust = true;
         if (!g_stop_row_set) g_stop_row = 10;
-        if (!g_parent_cap_set) g_parent_cap = 16;   /* the few boards on schedule may fill more of the beam */
+        if (!g_parent_cap_set) g_parent_cap = 16;   /* the few boards that pass the checks may fill more of the beam */
         if (!g_unlock_right) {           /* unlock: its own min_col default; the halo fill dives */
             if (!g_min_col_set && g_backtrack_row_set) { g_bt_min_col = 3; g_min_col_set = true; }
             if (!g_end_dive_set) g_end_dive = 5000;
             if (!g_end_polish_set) g_end_polish = 6000;
         }
         g_top_dedup = false;             /* near-twin tops can extend differently */
-        if (g_exin_ck_n < 0) {           /* the stop row only: the schedule replaces S-1 */
-            g_bw_ck_default = true;
-            g_exin_ck_n = 0;
-            g_exin_ck_row[g_exin_ck_n] = (int)g_stop_row; g_exin_ck_tol[g_exin_ck_n++] = 3;
-        }
     }
 
     if (g_nthreads <= 0) g_nthreads = omp_get_max_threads();
@@ -8167,16 +8019,19 @@ int main(int argc, char *argv[]) {
                       "(--backtrack_row, or --stop_row without it, above %d)", g_exhaust_inner,
                       EXIN_AUTO_ROW, EXIN_AUTO_ROW);
         }
-        if (g_exin_ck_n < 0) {                    /* the default: S-1 loose (S itself is exact) */
+        /* The default checks of each mode. An explicit --exhaust_check replaces
+           them all: rows it leaves out, the stop row included, get no check. */
+        if (g_exin_ck_n < 0) {
             g_exin_ck_n = 0;
-            if (g_exin_auto) {                    /* a soft check in the search: row 8, or S-1 below it */
+            g_exin_ck_default = true;
+            if (g_blackwood) bw_default_checks();
+            else if (g_exin_auto) {               /* a soft check in the search: row 8, or S-1 below it */
                 const int r = (int)g_stop_row - 1 < EXIN_AUTO_CK_ROW ? (int)g_stop_row - 1 : EXIN_AUTO_CK_ROW;
-                if (r > EXIN_AUTO_ROW) {
-                    g_exin_ck_row[g_exin_ck_n] = r;
-                    g_exin_ck_tol[g_exin_ck_n++] = g_exhaust_inner == 1 ? 10 : 14;
-                }
-            } else {
-                g_exin_ck_row[g_exin_ck_n] = (int)g_stop_row - 1; g_exin_ck_tol[g_exin_ck_n++] = 6;
+                if (r > EXIN_AUTO_ROW) exin_ck_add(r, g_exhaust_inner == 1 ? 10 : 14);
+                exin_ck_add((int)g_stop_row, g_exhaust_inner == 1 ? EXIN_AUTO_TOL1 : EXIN_AUTO_TOL2);
+            } else {                              /* S-1 loose, S at 4N faces */
+                exin_ck_add((int)g_stop_row - 1, 6);
+                exin_ck_add((int)g_stop_row, (int)(4 * g_exhaust_inner));
             }
         }
         for (int k = 0; k < g_exin_ck_n; k++) {
@@ -8187,10 +8042,7 @@ int main(int argc, char *argv[]) {
                       g_stop_row, g_exin_ck_tol[k], EXIN_TOLS_MAX);
             g_exin_tol[g_exin_ck_row[k]] = g_exin_ck_tol[k];
         }
-        if (g_exin_tol[g_stop_row] < 0)           /* the default: 4N marked faces may stay */
-            g_exin_tol[g_stop_row] = !g_exin_auto ? (int)(4 * g_exhaust_inner)
-                                   : g_exhaust_inner == 1 ? EXIN_AUTO_TOL1 : EXIN_AUTO_TOL2;
-        g_exin_tolS = g_exin_tol[g_stop_row];
+        g_exin_tolS = g_exin_tol[g_stop_row] >= 0 ? g_exin_tol[g_stop_row] : EXIN_TOLS_OFF;
         g_exin_notop_row = (int)g_stop_row;
         g_exin_K = exin_K(g_exhaust_inner);
         g_exin_bias = g_lambda_exin > 0.0;
@@ -8377,7 +8229,8 @@ int main(int argc, char *argv[]) {
                g_exin_bias ? g_lambda_exin : 0.0, g_stop_row);
     }
     if (g_exhaust_inner) {
-        if (g_exin_tolS) printf("at most %d marked faces left, edges included", g_exin_tolS);
+        if (!exin_tolS_on()) printf("no stop-row check");
+        else if (g_exin_tolS) printf("at most %d marked faces left, edges included", g_exin_tolS);
         else printf("every marked colour used up, inner and edge pieces");
         for (int r = 1; r < (int)g_stop_row; r++)
             if (g_exin_tol[r] >= 0) printf("; row %d residual <= %d", r, g_exin_tol[r]);
@@ -8489,18 +8342,19 @@ int main(int argc, char *argv[]) {
             }
             if (n > need) need = n;
         }
-        if (need && g_bw_ck_default) {   /* his 3 sides, plus the faces the clues hold */
-            g_exin_tolS += need;
-            g_exin_tol[g_stop_row] = g_exin_tolS;
-        }
-        if (need > g_exin_tolS)
+        if (need > g_exin_tolS)          /* the default already counts them (bw_default_checks) */
             fatal("--blackwood with these clues: the clues above row %u keep %d faces of c%d/c%d there, "
                   "so --exhaust_check %u:K needs K >= %d (got %d)", g_stop_row, need, BW_C1, BW_C2,
                   g_stop_row, need, g_exin_tolS);
-        if (need) printf("[cfg] blackwood: the clues above row %u keep up to %d faces of c%d/c%d there; "
-                         "stop-row tolerance %d%s\n", g_stop_row, need, BW_C1, BW_C2, g_exin_tolS,
-                         g_bw_ck_default ? " (3 + those faces)" : "");
-        bw_init();
+        printf("[cfg] blackwood=1 (marks c%d c%d = Blackwood's 10 16; checks %s", BW_C1, BW_C2,
+               g_exin_ck_default ? "by stop row:" : "as given:");
+        int k = 0;
+        for (int r = 1; r <= (int)g_stop_row; r++)
+            if (g_exin_tol[r] >= 0) printf("%s%d:%d", k++ ? "," : " ", r, g_exin_tol[r]);
+        if (!k) printf(" none");
+        if (need) printf(" (the clues above row %u keep up to %d of the faces)", g_stop_row, need);
+        printf("; stop_row %u; backtrack_min_col %u; end_dive %u end_polish %d; parent_cap %u; "
+               "explicit flags win)\n", g_stop_row, g_bt_min_col, g_end_dive, g_end_polish, g_parent_cap);
     }
     ext_fix_init();
     if (g_unlock_right) lx_init();
