@@ -7718,7 +7718,7 @@ static void exin_ck_add(int row, int tol, bool f) {
    row-wise search fill whole rows, he checks after every piece); this ramp
    cuts at most about 90% of the boards reaching any row (measured, PROJECT_E555.md
    5.9). With --clue_corners the row-13 clues keep two faces of c22 above a stop
-   row below 13 (checked at startup): the stop row allows them. */
+   row below 13 (checked at startup): every row of the ramp allows them. */
 static const int g_bw_ck[PUZZLE_SIDE + 1] = { [2] = 66, [3] = 49, [4] = 36, [5] = 26, [6] = 18,
                                               [7] = 14, [8] = 13, [9] = 11, [10] = 9, [11] = 7,
                                               [12] = 5, [13] = 4, [14] = 3, [15] = 3, [16] = 3 };
@@ -7728,10 +7728,11 @@ static void bw_default_checks(void) {
        narrower block and keeps band edges above S: the ramp holds on the beam
        rows only there, and the stop row keeps Blackwood's 3 (122 - 119). */
     const int top = g_unlock_right && (int)g_backtrack_row < S ? (int)g_backtrack_row + 1 : S;
-    for (int r = 2; r < top && r < PUZZLE_SIDE; r++) exin_ck_add(r, g_bw_ck[r], true);
+    const int clue = (g_clue_mask & CLUE_CORNERS) && S < 13 ? 2 : 0;   /* row 13's c22 faces stay */
+    for (int r = 2; r < top && r < PUZZLE_SIDE; r++) exin_ck_add(r, g_bw_ck[r] + clue, true);
     int k = g_unlock_right ? 3 : g_bw_ck[S <= PUZZLE_SIDE ? S : PUZZLE_SIDE] - 2;   /* the stop row: 2 tighter */
     if (k < 3) k = 3;
-    if ((g_clue_mask & CLUE_CORNERS) && S < 13) k += 2;
+    k += clue;
     exin_ck_add(S, k < EXIN_TOLS_MAX ? k : EXIN_TOLS_MAX, false);
 }
 

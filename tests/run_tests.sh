@@ -3716,13 +3716,13 @@ EOF
     if [ -n "$GATE_DB" ]; then bw+=(--db_file "$GATE_DB"); fi
     "${bw[@]}" --out_dir "$OUT/exx_bw" > "$OUT/exx_bw.log" \
         || { tail -5 "$OUT/exx_bw.log"; fail "the --blackwood run exited non-zero"; }
-    grep -q -- '--exhaust_check 6:12,7:17,8:16,9:14,10:12,11:10,12:9 ' "$OUT/exx_bw.log" \
-        || fail "--blackwood at stop row 12: not the default checks (see $OUT/exx_bw.log)"
-    "${bw[@]}" --exhaust_check 6:12 --out_dir "$OUT/exx_bw1" > "$OUT/exx_bw1.log" \
-        || { tail -5 "$OUT/exx_bw1.log"; fail "the --blackwood --exhaust_check 6:12 run exited non-zero"; }
-    grep -q -- '--exhaust_check 6:12 ' "$OUT/exx_bw1.log" && grep -q 'no stop-row check' "$OUT/exx_bw1.log" \
+    grep -q -- '--exhaust_check 2:f66,3:f49,4:f36,5:f26,6:f18,7:f14,8:f13,9:f11,10:f9,11:f7,12:3 ' "$OUT/exx_bw.log" \
+        || fail "--blackwood at stop row 12: not the default ramp (see $OUT/exx_bw.log)"
+    "${bw[@]}" --exhaust_check 6:f19 --out_dir "$OUT/exx_bw1" > "$OUT/exx_bw1.log" \
+        || { tail -5 "$OUT/exx_bw1.log"; fail "the --blackwood --exhaust_check 6:f19 run exited non-zero"; }
+    grep -q -- '--exhaust_check 6:f19 ' "$OUT/exx_bw1.log" && grep -q 'no stop-row check' "$OUT/exx_bw1.log" \
         || fail "an explicit --exhaust_check did not replace every default (see $OUT/exx_bw1.log)"
-    echo "ok: $(grep -vc '^[#%]' "$a") boards identical with and without the edge rules; --blackwood checks by stop row, replaced by an explicit --exhaust_check"
+    echo "ok: $(grep -vc '^[#%]' "$a") boards identical with and without the edge rules; --blackwood ramp, replaced by an explicit --exhaust_check"
 }
 
 step_beamer_min_col() {

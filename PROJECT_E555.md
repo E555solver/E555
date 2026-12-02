@@ -964,14 +964,30 @@ toward them, and every board is held to the rule.
   an edge's own face is not counted: the factor is 1), `Q_c` the faces of c on
   clue pieces still to come. It is the colour's free supply, never rises, and
   colour parity keeps it at 0 or more.
+- **Faces-left checkpoints** (`ROW:fK`, rows below S): at most K marked faces
+  left after row ROW, summed over the colours, edges included -- the stop row's
+  own count, earlier. It reads what the board has placed, where the residual
+  reads what it still owes. Measured on `--blackwood` boards (S = 12, width
+  15000, `--backtrack_row 5`, 52 borders, 40-50 min an arm): a cut at row 6
+  alone on faces left (`6:f19`, 65% of the boards there) gave 67 distinct boards
+  >= 462 an hour, the residual (`6:12`, 37%) 45, no cut 73, a floor on placed
+  sides of c14, c22 and the frame colour (50%) 87. The residual drops the
+  wrong boards; `--blackwood` uses faces left.
 - **Defaults and `--exhaust_check` given.** Each mode has its default rows
-  (`S-1:6,S:4N`; auto1 `8:10,S:4`; auto2 `8:14,S:13`; `--blackwood` a table by
-  stop row, below). An explicit `--exhaust_check` replaces all of them: a row
+  (`S-1:6,S:4N`; auto1 `8:10,S:4`; auto2 `8:14,S:13`; `--blackwood` a ramp of
+  `ROW:fK`, below). An explicit `--exhaust_check` replaces all of them: a row
   it does not list gets no check, the stop row included (then nothing is
   required there, and the edge-fit and carrier rules, which follow from the
   stop-row tolerance, never fire); `--exhaust_check none` turns every check
   off and keeps the marks, the bias and the colour-first candidates.
   `--print_cmd` always writes the checks the run used.
+- **Calibrating.** `[sum] exhaust cuts by row` gives the boards each row tests,
+  those each rule cuts and the share cut. Under `--verbose`, `[sum] exhaust
+  marked faces left by row` and `[sum] exhaust residual ... by row` give
+  p10/p25/p50/p75/p90 of both measures over the boards each row check sees
+  (before it cuts): a threshold at the pXX cuts about 100 - XX% there. Rows
+  that a run checks see the survivors of the rows below, so set a ramp from
+  the bottom up, a short run per step.
 - **The bias** (`--lambda_exhaust_inner F`, default 0.15; 0 = off). With
   `Phi_c(R) = sum_{r=R+1..T_c} min(4, T_c/r)` (T_c the colour's inner faces), a
   child earns `F * u_row * sum_c Phi_c(R_c)` over the marked colours, in the
@@ -1079,48 +1095,49 @@ the `--exhaust_inner_color` machinery only:
   with `--backtrack_row`, `--no_top_dedup` (tops one piece apart can extend
   very differently), `--end_dive 5000 --end_polish 6000`, `--parent_cap 16`.
   Any of these given explicitly wins.
-- **Default checks, by stop row S** (`--exhaust_check`, printed by
-  `--print_cmd` and the `[cfg] blackwood` line). His floors do not transfer: a
-  beam and a row-wise exhaustive search fill whole rows, and at row 6 the
-  boards carry about 93 of the 122 sides where his floor asks 102-108 (0.95 of
-  his value cut every configuration by row 6). What does transfer is pulling
-  the colours down early. One check bites, the worse marked colour's residual
-  at row 6 (`6:12`, about 45% of the boards completing row 6 cut); rows 7..S-1
-  get loose ceilings that each cut under 5% of the boards reaching them, and
-  the stop row a tolerance that keeps about 90%:
+- **Default checks: a ramp of faces left** (`ROW:fK` on rows 2..S-1, the
+  stop row its own count; printed by `--print_cmd` and the `[cfg] blackwood`
+  line). His floors do not transfer as they are: the beam and the row-wise
+  search fill whole rows, and 0.95 of his values cut every configuration by
+  row 6 (at row 6 the boards carry about 93 of the 122 sides, his floor asks
+  102-108). The ramp counts his quantity without his frame colour, whose place
+  `--exhaust_border_color` fixes low on the board anyway, and is set so that no
+  row cuts more than about 90% of the boards reaching it:
 
-  | row | 6 | 7 | 8 | 9 | 10 | 11 | 12 | 13 | 14 |
-  |---|---|---|---|---|---|---|---|---|---|
-  | residual at most | 12 | 17 | 16 | 14 | 12 | 10 | 9 | 8 | 7 |
+  | row | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 | 10 | 11 | 12 | 13 | 14+ |
+  |---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+  | faces left at most | 66 | 49 | 36 | 26 | 18 | 14 | 13 | 11 | 9 | 7 | 5 | 4 | 3 |
 
-  The stop row S allows `9 + 3 (12 - S)` marked faces (at least 3): 15 at
-  S = 10, 12 at 11, 9 at 12, 6 at 13. So S = 12 gives
-  `6:12,7:17,8:16,9:14,10:12,11:10,12:9`. Measured with S = 12, width 15000,
-  `--backtrack_row 5`, on 5 borders and 1.6 billion boards closing rows 6-11
-  (the residual at a row is the same whatever S, since the search below S is
-  the same): row 6's residual averages 12.4 (cut 45% at 12, 59% at 11); the
-  stop row leaves 3-13 faces (median 7) at S = 12 and 2-21 (median 9) at
-  S = 11. Under `--backtrack_unlock_right` the table holds on the beam rows
-  only and the stop row keeps Blackwood's 3.
+  The stop row S allows 2 fewer than its column (at least 3): 7 at S = 10,
+  so the default at S = 10 is `2:f66,3:f49,4:f36,5:f26,6:f18,7:f14,8:f13,9:f11,10:7`.
+  Measured at S = 10 (width 10000, `--backtrack_row 6`, `--clue_center
+  --pin_clue 3`, the preset's extension and min_col 3, 8 borders, 10 min): the
+  share cut by row was 81, 87, 76, 75, 75 (beam rows 2-6: the children are
+  plentiful, so the beam stays full of boards on the ramp), 56, 17, 33 and 74%
+  at the stop row; every border reached row 10, 74 s a border, 5,345 boards
+  written (dives 5000/6000), mean 458.3, best 463, 18 at 462. Two looser
+  ramps gave 2 borders (237 s each, mean 454.6) and 4 (148 s, mean 457.6) in
+  the same time. Rows 11-13 are extrapolated. For another search (say S = 12
+  from `--backtrack_row 5` with `--incomplete_top`) set the checks explicitly:
+  `--exhaust_check 6:f19` alone cut 65% at row 6 there. Under
+  `--backtrack_unlock_right` the ramp holds on the beam rows only and the stop
+  row keeps Blackwood's 3.
 - **Clues.** Every clue frame puts a c22 piece on row 13 (254 or 180), so with
   `--clue_corners` one c22 face and its neighbour's stay above a stop row
-  below 13: the default stop-row tolerance gets 2 more, and an explicit one
-  below what the clues keep is refused. The other clues sit below the stop row
-  or carry neither colour, and the residual already counts the faces of clues
-  still to come. To follow Blackwood, add `--pin_clue 1` (centre clue only);
+  below 13: every row of the default ramp gets 2 more, and an explicit
+  stop-row tolerance below what the clues keep is refused. The other clues sit
+  below the stop row or carry neither colour. To follow Blackwood, add `--pin_clue 1` (centre clue only);
   any clue flag needs its own `--db_file`.
 - A border whose best left column leaves c14 or c22 with more edges on the
   left column above the stop row than the stop-row tolerance can never pass:
   it is not run, and `[sum] exhaust_inner_color` counts it ("borders
   skipped").
 - **Measured** (S = 12, width 15000, `--backtrack_row 5`, `--incomplete_top`,
-  min_col 0, `--extend_nodes 0`, dives 20000/30000, 50 min an arm, one seed;
-  under the former schedule code, its floors off): `--blackwood` gave 72
-  distinct boards >= 462 an hour against 53 for the same search without it
-  (another border set; width 15000 alone gave 56). A row-6 cut of about half
-  the boards (then a floor on the three colours' sides) gave, on the 53
-  borders both arms ran, 81% of the boards >= 462 in 60% of the time, +33%
-  an hour; ten times the bias (`--lambda_exhaust_inner 1.5`) did not help.
+  min_col 0, `--extend_nodes 0`, dives 20000/30000, 50 min an arm, one seed,
+  no row checks): `--blackwood` gave 72 distinct boards >= 462 an hour
+  against 53 for the same search without it (another border set; width 15000
+  alone gave 56); ten times the bias (`--lambda_exhaust_inner 1.5`) did not
+  help.
 
 ### 5.10 Column-major extension (`--extend_nodes`, `--backtrack_min_col`)
 
@@ -1618,8 +1635,8 @@ boards or roots they write the same file at any thread count.
 | `--exhaust_border_color` | off | every random border uses up one frame colour within the bottom row and column 0 rows 1..S (5.3) |
 | `--exhaust_inner_color N` | 0 | use N inner colours up, inner and edge pieces, by the stop row: marked per border (edge commitment to bottom + left least likely by chance, hypergeometric p; best of (N+1)^3 lefts, x2 with `--exhaust_border_color`), beam bias, exact rules (5.9). `auto1` / `auto2`: marked after row 4 by the beam's vote, default soft check `8:10` / `8:14` |
 | `--lambda_exhaust_inner F` | 0.15 | the bias, in u_row per weighted face; 0 = off |
-| `--exhaust_check ROW:TOL,...` or `none` | S-1:6,S:4N (auto1: 8:10,S:4; auto2: 8:14,S:13; `--blackwood`: by S, 5.9) | up to 16 entries; loose checkpoints below the stop row: marked-residual tolerances; `S:k` lets k marked faces stay at the stop row (`S:0` exact). Given, it replaces every default: rows not listed, the stop row too, get no check |
-| `--blackwood` | off | Blackwood preset (5.9): marks c14 c22, default checks by stop row (S = 12: `6:12,7:17,8:16,9:14,10:12,11:10,12:9`); sets `--exhaust_border_color --stop_row 10 --backtrack_min_col 3 --no_top_dedup --end_dive 5000 --end_polish 6000 --parent_cap 16` unless given |
+| `--exhaust_check ROW:TOL,ROW:fK,...` or `none` | S-1:6,S:4N (auto1: 8:10,S:4; auto2: 8:14,S:13; `--blackwood`: a ramp, 5.9) | up to 16 entries; below the stop row `ROW:TOL` bounds the worse marked colour's residual, `ROW:fK` the marked faces left; `S:k` lets k marked faces stay at the stop row (`S:0` exact). Given, it replaces every default: rows not listed, the stop row too, get no check. `--verbose` prints the share cut and both measures' percentiles by row |
+| `--blackwood` | off | Blackwood preset (5.9): marks c14 c22, a ramp of faces-left checks (S = 10: `2:f66,3:f49,4:f36,5:f26,6:f18,7:f14,8:f13,9:f11,10:7`); sets `--exhaust_border_color --stop_row 10 --backtrack_min_col 3 --no_top_dedup --end_dive 5000 --end_polish 6000 --parent_cap 16` unless given |
 | `--incomplete_top` | off | also write stop-row boards with two of the three segments (`_partial.csv`) or segment B alone (`_partial_B.csv`); with `--backtrack_row`, stop rows with exactly one break in columns K+1..15 instead (`_partial.csv`, dived as their own batch under `--end_dive`; 5.9), and their extension past column K searched again with one break, every board's under `--end_dive` (5.10); under `--backtrack_unlock_right`, the break anywhere on columns 1..W and the layered extension's second pass (5.9, 5.10); not unlocked without `--backtrack_row` |
 | `--beam_width K` | 250000 | boards per row |
 | `--stop_row R` | 11 | last row filled, 1..13 |
@@ -1629,7 +1646,7 @@ boards or roots they write the same file at any thread count.
 | `--cap_top [N]` | 1 | the extension places the top-left border: every row-14 cell it fills is closed above; 0 = off (5.10) |
 | `--backtrack_min_col K` | 0 | write only boards whose extension fills K columns; cuts partial rows whose column 1 cannot reach row 14 (5.10). Under `--backtrack_unlock_right H,R`: band columns left open, 0..H, default H (5.9) |
 | `--no_top_dedup` | -- | keep top-row near duplicates (5.9) |
-| `--backtrack_unlock_right H[,R]` | 0 | the board is the block rows 0..R-1 whole and rows R..S x columns 0..15-H (H = 2..13; R default N+1, so no beam piece is given back; 0 also gives back the beam rows and the bottom row's band part; above S: off); rows N+1..S are searched over the block's columns and the layered extension grows the band (5.9, 5.10). With `--exhaust_inner_color`: 3x the left columns are drawn, and the marked edges the band keeps count against `S:k`; `--blackwood`'s default checks hold on the beam rows only (stop row 3), and it leaves min_col and the dives alone |
+| `--backtrack_unlock_right H[,R]` | 0 | the board is the block rows 0..R-1 whole and rows R..S x columns 0..15-H (H = 2..13; R default N+1, so no beam piece is given back; 0 also gives back the beam rows and the bottom row's band part; above S: off); rows N+1..S are searched over the block's columns and the layered extension grows the band (5.9, 5.10). With `--exhaust_inner_color`: 3x the left columns are drawn, and the marked edges the band keeps count against `S:k`; `--blackwood`'s ramp holds on the beam rows only (stop row 3), and it leaves min_col and the dives alone |
 | `--beam_expand E`, `--beam_expand_row R` | 1, 7 | late width multiplier (1 = none) and its row |
 | `--lambda_J F` | 1.0 | closure weight |
 | `--lambda_Mahalanobis F` | 1.0 | Mahalanobis correction, in its own SD units |
