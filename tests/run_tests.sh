@@ -128,7 +128,7 @@ ALL_STEPS=(
     "ender_repair|core|cpsat,diver|REGRESSION: a scrambled synthetic solution comes back 480/480; a real board redives and comes back no worse"
     "beamer_micro|extra|beamer|random_edges micro-run: builds the real 6.4 GB database; no border runs twice"
     "beamer_backtrack_dive|extra|beamer,diver|--backtrack_row then --end_dive/--end_polish: legal cores, scores that recount, E555_diver replays it exactly; --lambda_reserve keeps the reserve for last"
-    "beamer_exhaust_exact|extra|beamer|--exhaust_inner_color with a stop-row tolerance: the edge rules drop no board the faces-left check alone keeps"
+    "beamer_exhaust_exact|extra|beamer|--exhaust_inner_color with a stop-row tolerance: the edge rules drop no board the faces-left check alone keeps; --blackwood's default checks, replaced by an explicit --exhaust_check"
     "beamer_min_col|extra|beamer|--backtrack_min_col: the column check drops no written board, random column 0 too; near-duplicate filter; --cap_top closes every filled row-14 cell; log and score line; --incomplete_top one-break rows; --backtrack_unlock_right H,R block with --incomplete_top and --max_partials; --emit_hinges"
     "beamer_resume|extra|beamer|a sweep stopped in its second border row and resumed writes exactly the uninterrupted sweep's boards"
     "scripts_parse|core|scripts|every shipped script parses, and passes only flags that exist"
@@ -3708,7 +3708,21 @@ import re, sys
 for r, e in re.findall(r" r(\d+) \d+: (\d+)/", open(sys.argv[1]).read()):
     if int(r) <= 6 and int(e): sys.exit(1)
 EOF
-    echo "ok: $(grep -vc '^[#%]' "$a") boards identical with and without the edge rules"
+    # --blackwood's default checks by stop row, and an explicit --exhaust_check
+    # replacing every default, the stop row included (--print_cmd shows them).
+    local bw=(bin/E555_beamer data/seed_Edge5.txt --random_edges --samples 1 --top_columns 1
+              --blackwood --beam_width 300 --backtrack_row 5 --stop_row 12 --max_emitted 1
+              --end_dive 10 --emit_score 480 --time_limit 20 --rng_seed 1 --threads 4 --print_cmd)
+    if [ -n "$GATE_DB" ]; then bw+=(--db_file "$GATE_DB"); fi
+    "${bw[@]}" --out_dir "$OUT/exx_bw" > "$OUT/exx_bw.log" \
+        || { tail -5 "$OUT/exx_bw.log"; fail "the --blackwood run exited non-zero"; }
+    grep -q -- '--exhaust_check 6:12,7:17,8:16,9:14,10:12,11:10,12:9 ' "$OUT/exx_bw.log" \
+        || fail "--blackwood at stop row 12: not the default checks (see $OUT/exx_bw.log)"
+    "${bw[@]}" --exhaust_check 6:12 --out_dir "$OUT/exx_bw1" > "$OUT/exx_bw1.log" \
+        || { tail -5 "$OUT/exx_bw1.log"; fail "the --blackwood --exhaust_check 6:12 run exited non-zero"; }
+    grep -q -- '--exhaust_check 6:12 ' "$OUT/exx_bw1.log" && grep -q 'no stop-row check' "$OUT/exx_bw1.log" \
+        || fail "an explicit --exhaust_check did not replace every default (see $OUT/exx_bw1.log)"
+    echo "ok: $(grep -vc '^[#%]' "$a") boards identical with and without the edge rules; --blackwood checks by stop row, replaced by an explicit --exhaust_check"
 }
 
 step_beamer_min_col() {

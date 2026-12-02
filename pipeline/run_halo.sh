@@ -83,7 +83,7 @@ TAU=0.1                 # --tau_bottoms and --tau_columns
 INCOMPLETE_TOP=1        # 1 = --incomplete_top: also stop rows with one break (_p boards)
 EXHAUST_INNER=0         # --exhaust_inner_color N: N inner colours used up by the stop row
 EXHAUST_BORDER=0        # 1 = --exhaust_border_color: one frame colour used up low
-BLACKWOOD=0             # 1 = --blackwood: c14 c22 used up, his schedule on the beam rows
+BLACKWOOD=0             # 1 = --blackwood: c14 c22 used up early, its checks on the beam rows
 BEAM_WALL=30m           # cap on one beamer call: seconds, or 90m, 2h
 BEAM_EXTRA=             # more beamer flags
 BOARDS=                 # perfect boards a round (--max_emitted); empty = 100 per thread

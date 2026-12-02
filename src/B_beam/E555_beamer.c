@@ -7656,11 +7656,32 @@ static void exin_ck_add(int row, int tol) {
     if (row < 1 || g_exin_ck_n >= EXIN_CK_MAX) return;
     g_exin_ck_row[g_exin_ck_n] = row; g_exin_ck_tol[g_exin_ck_n++] = tol;
 }
-/* --blackwood's default checks, by stop row S (provisional values, being measured). */
+/* --blackwood's default checks, by stop row S. Blackwood front-loads his
+   colours with a floor at every depth; E555's beam and exhaustive search fill
+   whole rows, and his floors would cut nearly every board. Here one check
+   bites: the worse marked colour's residual at row BW_CK_BITE, which cuts about
+   45% of the boards completing it. Rows above it up to S-1 get a loose ceiling,
+   each cutting under 5% of the boards reaching it before the bite, and the stop
+   row a tolerance that keeps about 90% of them: 9 faces at S = 12, 3 more per
+   row lower. Measured at S = 12, width 15000, --backtrack_row 5, 5 borders;
+   the residual at row r does not depend on S (the search below S is the same),
+   so the table serves every stop row. With --clue_corners the row-13 clues keep
+   two faces of c22 above S (checked at startup): the stop row allows them. */
+#define BW_CK_BITE 6
+static const int g_bw_ck[PUZZLE_SIDE] = { [6] = 12, [7] = 17, [8] = 16, [9] = 14, [10] = 12,
+                                          [11] = 10, [12] = 9, [13] = 8, [14] = 7 };
 static void bw_default_checks(void) {
     const int S = (int)g_stop_row;
-    if (S > 7) exin_ck_add(6, 8);
-    exin_ck_add(S, 12);
+    /* --backtrack_unlock_right searches the rows above the backtrack row over a
+       narrower block and keeps band edges above S: the table holds on the beam
+       rows only there, and the stop row keeps Blackwood's 3 (122 - 119). */
+    const int top = g_unlock_right && (int)g_backtrack_row < S ? (int)g_backtrack_row + 1 : S;
+    for (int r = BW_CK_BITE; r < top && r < PUZZLE_SIDE; r++)
+        if (g_bw_ck[r]) exin_ck_add(r, g_bw_ck[r]);
+    int k = g_unlock_right ? 3 : 9 + 3 * (12 - S);
+    if (k < 3) k = 3;
+    if ((g_clue_mask & CLUE_CORNERS) && S < 13) k += 2;
+    exin_ck_add(S, k < EXIN_TOLS_MAX ? k : EXIN_TOLS_MAX);
 }
 
 int main(int argc, char *argv[]) {
