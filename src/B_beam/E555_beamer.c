@@ -7719,9 +7719,9 @@ static void exin_ck_add(int row, int tol, bool f) {
    cuts at most about 90% of the boards reaching any row (measured, PROJECT_E555.md
    5.9). With --clue_corners the row-13 clues keep two faces of c22 above a stop
    row below 13 (checked at startup): the stop row allows them. */
-static const int g_bw_ck[PUZZLE_SIDE + 1] = { [2] = 64, [3] = 49, [4] = 36, [5] = 26, [6] = 18,
-                                              [7] = 15, [8] = 14, [9] = 12, [10] = 10, [11] = 8,
-                                              [12] = 6, [13] = 4, [14] = 3, [15] = 3, [16] = 3 };
+static const int g_bw_ck[PUZZLE_SIDE + 1] = { [2] = 66, [3] = 49, [4] = 36, [5] = 26, [6] = 18,
+                                              [7] = 14, [8] = 13, [9] = 11, [10] = 9, [11] = 7,
+                                              [12] = 5, [13] = 4, [14] = 3, [15] = 3, [16] = 3 };
 static void bw_default_checks(void) {
     const int S = (int)g_stop_row;
     /* --backtrack_unlock_right searches the rows above the backtrack row over a
