@@ -28,3 +28,8 @@ bash pipeline/run_cycles.sh RUN_DIR=cyc_auto1 RNG_SEED=7000 TOTAL_TIME=5h THREAD
 bash pipeline/run_cycles.sh RUN_DIR=cyc_auto1_b5 RNG_SEED=7000 TOTAL_TIME=5h THREADS=8 THREADS_PER_SLOT=4 \
   BEAM_WIDTH=10000 BACKTRACK_ROW=5 DB_FILE=$PWD/E555_clue3.db \
   BEAM_EXTRA="--backtrack_row_factor 1 --clue_center --pin_clue 3 --exhaust_border_color --exhaust_inner_color auto1"
+
+# 2026-12-02 -- 5 h, 8 threads: as the previous entry but without inner-colour marks (paired test, 40 borders: no marks gave 3.7x the stop rows of auto1/auto2 at the same dive score, and a better best per border in 17 of 19 and 16 of 21 decided pairs).
+bash pipeline/run_cycles.sh RUN_DIR=cyc_b5 RNG_SEED=7000 TOTAL_TIME=5h THREADS=8 THREADS_PER_SLOT=4 \
+  BEAM_WIDTH=10000 BACKTRACK_ROW=5 DB_FILE=$PWD/E555_clue3.db \
+  BEAM_EXTRA="--backtrack_row_factor 1 --clue_center --pin_clue 3 --exhaust_border_color"
