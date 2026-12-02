@@ -9,3 +9,17 @@ bin/E555_beamer data/seed_Edge5.txt --random_edges --samples 0 --exhaust_border_
   --time_limit 300 --wall_time 10h --threads 6 \
   --db_file E555.db --out_dir beam_out_auto1_hinges --verbose --print_cmd \
   > beamer_auto1_hinges_s10_b6_c5_w60k.out 2>&1
+
+# 2026-12-02 -- ~15 min on 7 threads: polish every board of the auto1/hinges run (a local-search test on its best 200 took one 463 and 32 boards at 462 to ten 463s and 68 at 462), then close the best 25 with CP-SAT.
+R=RUN_2026-12-01_exhaust_auto1_hinges/beam_out_auto1_hinges
+python3 tools/E555_rank.py $R/beam_completions_random_11.csv $R/beam_completions_random_11_partial.csv \
+  --sort score --unique --out pool_auto1.csv --quiet
+bin/E555_diver data/seed_Edge5.txt pool_auto1.csv pool_auto1_ls.csv --local_search all --end_polish 20000 --rounds 3 --threads 7
+python3 tools/E555_rank.py pool_auto1_ls.csv --sort score --top 25 --out best25_auto1.csv --quiet
+python3 src/C_tail/E555_ender.py data/seed_Edge5.txt best25_auto1.csv closed25_auto1.csv --profile deep
+
+# 2026-12-02 -- 2 x 5 h, 8 threads: A/B of auto1 on the measured best route (stop row 11, no column filter, no dives in the beam, distiller), same border seeds in both arms.
+bash pipeline/run_cycles.sh RUN_DIR=cyc_plain RNG_SEED=7000 TOTAL_TIME=5h THREADS=8 THREADS_PER_SLOT=4 \
+  DB_FILE=$PWD/E555_clue3.db BEAM_EXTRA="--clue_center --pin_clue 3 --exhaust_border_color"
+bash pipeline/run_cycles.sh RUN_DIR=cyc_auto1 RNG_SEED=7000 TOTAL_TIME=5h THREADS=8 THREADS_PER_SLOT=4 \
+  DB_FILE=$PWD/E555_clue3.db BEAM_EXTRA="--clue_center --pin_clue 3 --exhaust_border_color --exhaust_inner_color auto1"
