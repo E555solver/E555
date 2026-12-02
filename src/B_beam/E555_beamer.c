@@ -1158,6 +1158,10 @@ static inline bool bw_row_on(int row) {
 }
 static uint64_t g_bw_edge[4];   /* edge pieces (one frame side): the quota sides the bonus rewards */
 #define BW_EDGE_W 2.0           /* bonus per such side, about one inner face of Phi */
+/* E555_BW_HIST=1 (tuning only): the schedule's count over every board tested, by row. */
+#define BW_HIST_MAX 128
+static bool     g_bw_hist_on = false;
+static uint64_t g_bw_hist[PUZZLE_SIDE + 1][BW_HIST_MAX];
 static void bw_init(void) {
     int h_arr[256];
     for (int i = 0; i < 256; i++) {                /* his piecewise-linear ramp, as published */
@@ -1195,6 +1199,23 @@ static void bw_init(void) {
             g_bw_floor[r] = r - p > 0 ? base[r - p] : 0;
         }
     }
+    /* E555_BW_FLOORS=ROW:F[,ROW:F...] (tuning only) replaces the whole schedule:
+       the rows listed get floor F, every other row 0. */
+    const char *fl_env = getenv("E555_BW_FLOORS");
+    if (fl_env) {
+        memset(g_bw_floor, 0, sizeof g_bw_floor);
+        const char *q = fl_env;
+        while (*q) {
+            char *end; long r = strtol(q, &end, 10);
+            if (end == q || *end != ':' || r < 1 || r > PUZZLE_SIDE) fatal("E555_BW_FLOORS expects ROW:F[,ROW:F...], got '%s'", fl_env);
+            q = end + 1;
+            long f2 = strtol(q, &end, 10);
+            if (end == q || f2 < 0 || (*end && *end != ',')) fatal("E555_BW_FLOORS expects ROW:F[,ROW:F...], got '%s'", fl_env);
+            g_bw_floor[r] = (int)f2;
+            q = *end ? end + 1 : end;
+        }
+    }
+    g_bw_hist_on = getenv("E555_BW_HIST") != NULL;
     printf("[cfg] blackwood=1 (marks c%d c%d = Blackwood's 10 16, his frame colour 13 = the one "
            "--exhaust_border_color uses up, c%d on a plain border; stop_row %u; backtrack_min_col %u; "
            "end_dive %u end_polish %d; parent_cap %u; explicit flags win)\n",
@@ -1241,7 +1262,14 @@ static inline int bw_count(const BeamEntry *t, int row) { return bw_count_in(t, 
 
 static inline int exin_ok(const BeamEntry *t, int W, int row) {
     const int S = (int)g_stop_row;
-    if (g_blackwood && bw_row_on(row) && bw_count(t, row) < g_bw_floor[row]) return EXIN_CUT_QUOTA;
+    if (g_blackwood && bw_row_on(row)) {
+        const int q = bw_count(t, row);
+        if (g_bw_hist_on) {
+            #pragma omp atomic
+            g_bw_hist[row][q < BW_HIST_MAX ? q : BW_HIST_MAX - 1]++;
+        }
+        if (q < g_bw_floor[row]) return EXIN_CUT_QUOTA;
+    }
     if (!g_exin_no_edge && !g_unlock_right) {     /* unlock: the border budget instead (exin_stay) */
         const int e = exin_left4(g_exin_eall, t);
         if (row < S ? e > S - row + g_exin_tolS - g_exin_above : (!g_exin_tolS && e > 0)) return EXIN_CUT_EDGE;
@@ -7031,6 +7059,14 @@ static void print_summary(double wall_total, double init_s, double sweep_s) {
             for (int r = 1; r <= (int)g_stop_row && bw_row_on(r); r++)
                 if (g_exin.res_n[r]) printf(" r%d %.1f/%d", r, g_exin.bw_sum[r] / (double)g_exin.res_n[r], g_bw_floor[r]);
         }
+        if (g_blackwood && g_bw_hist_on)
+            for (int r = 1; r <= (int)g_stop_row && r <= PUZZLE_SIDE; r++) {
+                uint64_t n = 0;
+                for (int k = 0; k < BW_HIST_MAX; k++) n += g_bw_hist[r][k];
+                if (!n) continue;
+                printf("\n[sum] blackwood hist r%d n=%" PRIu64 ":", r, n);
+                for (int k = 0; k < BW_HIST_MAX; k++) if (g_bw_hist[r][k]) printf(" %d:%" PRIu64, k, g_bw_hist[r][k]);
+            }
         printf("\n[sum] exhaust residual by row (mean over the marked colours, surviving boards):");
         for (int r = 1; r <= PUZZLE_SIDE; r++)
             if (g_exin.res_n[r]) printf(" r%d %.1f", r, g_exin.res_sum[r] / (double)g_exin.res_n[r]);
