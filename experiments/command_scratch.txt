@@ -23,3 +23,8 @@ bash pipeline/run_cycles.sh RUN_DIR=cyc_plain RNG_SEED=7000 TOTAL_TIME=5h THREAD
   DB_FILE=$PWD/E555_clue3.db BEAM_EXTRA="--clue_center --pin_clue 3 --exhaust_border_color"
 bash pipeline/run_cycles.sh RUN_DIR=cyc_auto1 RNG_SEED=7000 TOTAL_TIME=5h THREADS=8 THREADS_PER_SLOT=4 \
   DB_FILE=$PWD/E555_clue3.db BEAM_EXTRA="--clue_center --pin_clue 3 --exhaust_border_color --exhaust_inner_color auto1"
+
+# 2026-12-02 -- 5 h, 8 threads: the cycles route with the exhaustive search from row 5 (measured: width 10000, backtrack row 5, factor 1 finds ~7x the stop rows per hour of width 50000 from row 6, over 5x more borders per hour than width 50000 from row 5).
+bash pipeline/run_cycles.sh RUN_DIR=cyc_auto1_b5 RNG_SEED=7000 TOTAL_TIME=5h THREADS=8 THREADS_PER_SLOT=4 \
+  BEAM_WIDTH=10000 BACKTRACK_ROW=5 DB_FILE=$PWD/E555_clue3.db \
+  BEAM_EXTRA="--backtrack_row_factor 1 --clue_center --pin_clue 3 --exhaust_border_color --exhaust_inner_color auto1"
