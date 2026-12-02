@@ -277,8 +277,9 @@ static bool     g_exhaust          = false;   /* --exhaust_border_color */
    configuration from its border (exin_mark), the beam is biased toward
    placing them (--lambda_exhaust_inner, exin_bonus), and every board must have
    used them up completely -- inner and edge pieces -- by the stop row
-   (exin_ok). g_exin_tol: per row the residual tolerance of --exhaust_check,
-   -1 where none is. See the exin_* section. */
+   (exin_ok). g_exin_tol: per row the tolerance of --exhaust_check, -1 where
+   none is; g_exin_f: the row's check counts marked faces left (ROW:fK), not the
+   residual. See the exin_* section. */
 #define EXIN_LAMBDA_DEFAULT 0.15
 #define EXIN_CK_MAX 16
 static uint32_t g_exhaust_inner    = 0;
@@ -296,9 +297,11 @@ static bool     g_exin_auto        = false;
 static int      g_exin_auto_pct[2] = {0, 0};   /* this configuration's vote shares, % */
 static double   g_lambda_exin      = EXIN_LAMBDA_DEFAULT;  /* --lambda_exhaust_inner */
 static int      g_exin_ck_row[EXIN_CK_MAX], g_exin_ck_tol[EXIN_CK_MAX];
+static bool     g_exin_ck_f[EXIN_CK_MAX];    /* ROW:fK -- marked faces left, not the residual */
 static int      g_exin_ck_n        = -1;    /* --exhaust_check entries; -1 = the default */
 static bool     g_exin_ck_default  = false;  /* the checks are the mode's defaults */
 static int      g_exin_tol[PUZZLE_SIDE + 1];
+static bool     g_exin_f[PUZZLE_SIDE + 1];     /* the row's check counts marked faces left */
 static int      g_exin_notop_row   = PUZZLE_SIDE + 1;   /* tops on this row earn nothing */
 static bool     g_exin_bias        = false;  /* the bonus is on */
 static uint32_t g_exin_mark        = 0;      /* this configuration's marked colours, INNER_IDX bits */
@@ -814,6 +817,7 @@ static int      g_exin_tolS = 0;                   /* marked faces allowed left 
 static bool     g_exin_no_edge = false;            /* E555_EXIN_NO_EDGE (gate only): no edge rule */
 static int      g_exin_above = 0;                  /* marked edges on the left column above S */
 #define EXIN_TOLS_MAX 32
+#define EXIN_HB 64                                 /* --verbose histogram bins of the row checks */
 #define EXIN_TOLS_OFF 1000                         /* no stop-row check: nothing is ever cut */
 static inline bool exin_tolS_on(void) { return g_exin_tolS < EXIN_TOLS_OFF; }
 static double   g_exin_phi[NUM_INNER_COLORS][EXIN_PHI_MAX];
@@ -828,6 +832,7 @@ static inline int exin_K(uint32_t N) {
 }
 
 enum { EXIN_CUT_EDGE, EXIN_CUT_CARRY, EXIN_CUT_RES, EXIN_CUT_EXACT, EXIN_CUTS };
+_Static_assert(EXIN_HB == 64, "Scratch.exin_hl/hr in E555_beamer.h have 64 bins");
 _Static_assert(EXIN_CUTS == 4, "Scratch.exin_cut in E555_beamer.h has 4 slots");
 static struct {
     uint64_t marked[NUM_INNER_COLORS];             /* configurations per marked colour */
@@ -839,6 +844,9 @@ static struct {
     uint64_t ck_checked[PUZZLE_SIDE + 1], ck_cut[EXIN_CUTS][PUZZLE_SIDE + 1];
     uint64_t left_s[EXIN_TOLS_MAX + 1];            /* stop-row boards passing, by marked faces left */
     double   res_sum[PUZZLE_SIDE + 1];             /* survivors' mean marked residual, summed */
+    /* --verbose: every board the row check sees, by marked faces left and by
+       the worse marked colour's residual (EXIN_HB - 1 = that or more). */
+    uint64_t hl[PUZZLE_SIDE + 1][EXIN_HB], hr[PUZZLE_SIDE + 1][EXIN_HB];
     uint64_t res_n[PUZZLE_SIDE + 1];
     /* E555_EXIN_PROBE=1: the picker probe and the bonus spread. */
     uint64_t probe_A, probe_B, probe_C;
@@ -1135,18 +1143,25 @@ static inline int exin_left4(const uint64_t m[4], const BeamEntry *t) {
     return __builtin_popcountll(m[0] & ~t->used[0]) + __builtin_popcountll(m[1] & ~t->used[1])
          + __builtin_popcountll(m[2] & ~t->used[2]) + __builtin_popcountll(m[3] & ~t->used[3]);
 }
-static inline int exin_ok(const BeamEntry *t, int W, int row) {
+static inline int exin_faces_left(const BeamEntry *t) {
+    int left = 0;
+    for (uint32_t m = g_exin_mark; m; m &= m - 1) {
+        const int ci = __builtin_ctz(m);
+        left += g_inner_color_total[COLOR_MIN + ci] - t->color_consumed[ci];
+    }
+    return left;
+}
+static inline int exin_bin(int v) { return v < 0 ? 0 : v < EXIN_HB ? v : EXIN_HB - 1; }
+/* hl, hr: this row's histograms under --verbose (NULL otherwise). */
+static inline int exin_ok(const BeamEntry *t, int W, int row, uint64_t *hl, uint64_t *hr) {
     const int S = (int)g_stop_row;
     if (!g_exin_no_edge && !g_unlock_right) {     /* unlock: the border budget instead (exin_stay) */
         const int e = exin_left4(g_exin_eall, t);
         if (row < S ? e > S - row + g_exin_tolS - g_exin_above : (!g_exin_tolS && e > 0)) return EXIN_CUT_EDGE;
     }
     if (row >= S) {
-        int left = 0;
-        for (uint32_t m = g_exin_mark; m; m &= m - 1) {
-            const int ci = __builtin_ctz(m);
-            left += g_inner_color_total[COLOR_MIN + ci] - t->color_consumed[ci];
-        }
+        const int left = exin_faces_left(t);
+        if (hl) hl[exin_bin(left)]++;
         if (left > g_exin_tolS) return EXIN_CUT_EXACT;
         #pragma omp atomic
         g_exin.left_s[left < EXIN_TOLS_MAX ? left : EXIN_TOLS_MAX]++;
@@ -1155,7 +1170,12 @@ static inline int exin_ok(const BeamEntry *t, int W, int row) {
     int cells = 0;                            /* inner cells rows row+1..S still fill */
     for (int r = row + 1; r <= S; r++) cells += last_inner(r);
     if (exin_left4(g_exin_call, t) > cells + g_exin_tolS) return EXIN_CUT_CARRY;
-    if (g_exin_tol[row] >= 0 && exin_worst(t, W, row, NULL) > g_exin_tol[row]) return EXIN_CUT_RES;
+    const int tol = g_exin_tol[row];
+    const bool f = g_exin_f[row];
+    const int left = hl || (tol >= 0 && f) ? exin_faces_left(t) : 0;
+    const int res = hr || (tol >= 0 && !f) ? exin_worst(t, W, row, NULL) : 0;
+    if (hl) { hl[exin_bin(left)]++; hr[exin_bin(res)]++; }
+    if (tol >= 0 && (f ? left : res) > tol) return EXIN_CUT_RES;
     return -1;
 }
 
@@ -1187,7 +1207,7 @@ static inline double exin_bonus(const BeamEntry *t, int row) {
 /* A beam child (full width: W = 14). */
 static bool exin_child_ok(const BeamEntry *t, int row, Scratch *sc) {
     sc->exin_checked++;
-    const int why = exin_ok(t, EDGE_LEN, row);
+    const int why = exin_ok(t, EDGE_LEN, row, g_verbose ? sc->exin_hl : NULL, g_verbose ? sc->exin_hr : NULL);
     if (why < 0) return true;
     sc->exin_cut[why]++;
     return false;
@@ -3430,6 +3450,10 @@ static void expand_row(BeamCtx *ctx, const BeamEntry *beam, uint32_t beam_n,
             Scratch *sc = scratch[t];
             g_exin.ck_checked[row] += sc->exin_checked; sc->exin_checked = 0;
             for (int k = 0; k < EXIN_CUTS; k++) { g_exin.ck_cut[k][row] += sc->exin_cut[k]; sc->exin_cut[k] = 0; }
+            for (int k = 0; k < EXIN_HB; k++) {
+                g_exin.hl[row][k] += sc->exin_hl[k]; g_exin.hr[row][k] += sc->exin_hr[k];
+                sc->exin_hl[k] = sc->exin_hr[k] = 0;
+            }
         }
     maha_close_row(row);        /* this row's spread calibrates the next one */
     corner_close_row(row);      /* likewise u_row, under --lambda_corners */
@@ -4974,6 +4998,7 @@ typedef struct {
        and row, and the survivors' mean marked residual by row. */
     uint64_t  cut_exhaust;
     uint64_t  exin_ck[PUZZLE_SIDE + 1], exin_cut[EXIN_CUTS][PUZZLE_SIDE + 1], exin_resn[PUZZLE_SIDE + 1];
+    uint64_t  exin_hl[PUZZLE_SIDE + 1][EXIN_HB], exin_hr[PUZZLE_SIDE + 1][EXIN_HB];   /* --verbose */
     double    exin_res[PUZZLE_SIDE + 1];
 } BtCtx;
 
@@ -5671,7 +5696,8 @@ static void bt_close_row(BtCtx *x, int row) {
     if (g_corners_on && !bt_corners_ok(x, row, t)) { x->cut_corner++; return; }
     if (g_exhaust_inner) {
         x->exin_ck[row]++;
-        const int why = exin_ok(t, last_inner(row), row);
+        const int why = exin_ok(t, last_inner(row), row, g_verbose ? x->exin_hl[row] : NULL,
+                                g_verbose ? x->exin_hr[row] : NULL);
         if (why >= 0) { x->cut_exhaust++; x->exin_cut[why][row]++; return; }
         double mean;
         (void)exin_worst(t, last_inner(row), row, &mean);
@@ -6200,6 +6226,7 @@ static void backtrack_emit(BeamCtx *ctx, const BeamEntry *beam, uint32_t kept,
         x->cut_exhaust = 0;
         memset(x->exin_ck, 0, sizeof x->exin_ck); memset(x->exin_cut, 0, sizeof x->exin_cut);
         memset(x->exin_res, 0, sizeof x->exin_res); memset(x->exin_resn, 0, sizeof x->exin_resn);
+        memset(x->exin_hl, 0, sizeof x->exin_hl); memset(x->exin_hr, 0, sizeof x->exin_hr);
         x->ext_nodes_cap = x->cut_mincol = x->cut_score = 0;
         x->cut_col = x->strip_unknown = x->near_dup = 0;
         x->fill_brk = x->brk_mincol = x->ext_brk = 0;
@@ -6281,6 +6308,7 @@ static void backtrack_emit(BeamCtx *ctx, const BeamEntry *beam, uint32_t kept,
             g_exin.ck_checked[r] += x->exin_ck[r];
             for (int k = 0; k < EXIN_CUTS; k++) g_exin.ck_cut[k][r] += x->exin_cut[k][r];
             g_exin.res_sum[r] += x->exin_res[r]; g_exin.res_n[r] += x->exin_resn[r];
+            for (int k = 0; k < EXIN_HB; k++) { g_exin.hl[r][k] += x->exin_hl[r][k]; g_exin.hr[r][k] += x->exin_hr[r][k]; }
         }
         if (x->abort) aborted = true;
     }
@@ -6899,14 +6927,37 @@ static void print_summary(double wall_total, double init_s, double sweep_s) {
             printf(" (%.1f%% of the %" PRIu64 " tested pass)",
                    100.0 * (double)pass / (double)g_exin.ck_checked[g_stop_row], g_exin.ck_checked[g_stop_row]);
         }
-        printf("\n[sum] exhaust cuts by row (tested: edge fit / carriers / residual / not used up at row %u):",
-               g_stop_row);
+        printf("\n[sum] exhaust cuts by row (tested: edge fit / carriers / row check / not used up at row %u, "
+               "share cut):", g_stop_row);
         for (int r = 1; r <= PUZZLE_SIDE; r++) {
             if (!g_exin.ck_checked[r]) continue;
+            uint64_t cut = 0;
+            for (int k = 0; k < EXIN_CUTS; k++) cut += g_exin.ck_cut[k][r];
             printf(" r%d %" PRIu64 ": ", r, g_exin.ck_checked[r]);
-            printf("%" PRIu64 "/%" PRIu64 "/%" PRIu64 "/%" PRIu64 ";",
+            printf("%" PRIu64 "/%" PRIu64 "/%" PRIu64 "/%" PRIu64 " %.0f%%;",
                    g_exin.ck_cut[EXIN_CUT_EDGE][r], g_exin.ck_cut[EXIN_CUT_CARRY][r],
-                   g_exin.ck_cut[EXIN_CUT_RES][r], g_exin.ck_cut[EXIN_CUT_EXACT][r]);
+                   g_exin.ck_cut[EXIN_CUT_RES][r], g_exin.ck_cut[EXIN_CUT_EXACT][r],
+                   100.0 * (double)cut / (double)g_exin.ck_checked[r]);
+        }
+        if (g_verbose) {   /* to set ROW:fK / ROW:TOL from: a check at the pXX cuts about 100-XX% */
+            for (int h = 0; h < 2; h++) {
+                printf("\n[sum] exhaust %s by row (boards reaching the row check; p10 p25 p50 p75 p90):",
+                       h ? "residual (worse marked colour)" : "marked faces left");
+                for (int r = 1; r <= PUZZLE_SIDE; r++) {
+                    const uint64_t *hh = h ? g_exin.hr[r] : g_exin.hl[r];
+                    uint64_t n = 0;
+                    for (int k = 0; k < EXIN_HB; k++) n += hh[k];
+                    if (!n || (h && r >= (int)g_stop_row)) continue;
+                    printf(" r%d", r);
+                    const double q[5] = { 0.10, 0.25, 0.50, 0.75, 0.90 };
+                    for (int j = 0; j < 5; j++) {
+                        uint64_t c = 0; int k = 0;
+                        while (k < EXIN_HB - 1 && (c += hh[k]) < (uint64_t)(q[j] * (double)n)) k++;
+                        printf("%c%d", j ? '/' : ' ', k);
+                    }
+                    printf(";");
+                }
+            }
         }
         printf("\n[sum] exhaust residual by row (mean over the marked colours, surviving boards):");
         for (int r = 1; r <= PUZZLE_SIDE; r++)
@@ -7408,7 +7459,7 @@ static void print_cmd(const char *a0, const char *seed_path, const char *csv_pat
                g_exin_auto ? "auto" : "", g_exhaust_inner, g_lambda_exin);
         int k = 0;
         for (int r = 1; r <= PUZZLE_SIDE; r++)
-            if (g_exin_tol[r] >= 0) printf("%s%d:%d", k++ ? "," : "", r, g_exin_tol[r]);
+            if (g_exin_tol[r] >= 0) printf("%s%d:%s%d", k++ ? "," : "", r, g_exin_f[r] ? "f" : "", g_exin_tol[r]);
         if (!k) printf("none");
     }
     if (g_incomplete_top) printf(" --incomplete_top");
@@ -7651,37 +7702,33 @@ static uint32_t count_border_rows(const char *path) {
     return n;
 }
 
-/* One --exhaust_check entry, ROW:TOL. */
-static void exin_ck_add(int row, int tol) {
+/* One --exhaust_check entry: ROW:TOL (residual), or ROW:fK (faces left) when f. */
+static void exin_ck_add(int row, int tol, bool f) {
     if (row < 1 || g_exin_ck_n >= EXIN_CK_MAX) return;
-    g_exin_ck_row[g_exin_ck_n] = row; g_exin_ck_tol[g_exin_ck_n++] = tol;
+    g_exin_ck_row[g_exin_ck_n] = row; g_exin_ck_f[g_exin_ck_n] = f; g_exin_ck_tol[g_exin_ck_n++] = tol;
 }
-/* --blackwood's default checks, by stop row S. Blackwood front-loads his
-   colours with a floor at every depth; E555's beam and exhaustive search fill
-   whole rows, and his floors would cut nearly every board. Here one check
-   bites: the worse marked colour's residual at row BW_CK_BITE, which cuts about
-   45% of the boards completing it. Rows above it up to S-1 get a loose ceiling,
-   each cutting under 5% of the boards reaching it before the bite, and the stop
-   row a tolerance that keeps about 90% of them: 9 faces at S = 12, 3 more per
-   row lower. Measured at S = 12, width 15000, --backtrack_row 5, 5 borders;
-   the residual at row r does not depend on S (the search below S is the same),
-   so the table serves every stop row. With --clue_corners the row-13 clues keep
-   two faces of c22 above S (checked at startup): the stop row allows them. */
-#define BW_CK_BITE 6
-static const int g_bw_ck[PUZZLE_SIDE] = { [6] = 12, [7] = 17, [8] = 16, [9] = 14, [10] = 12,
-                                          [11] = 10, [12] = 9, [13] = 8, [14] = 7 };
+/* --blackwood's default checks: one ramp of marked faces left (c14 + c22,
+   98 faces in all, edges included) by row, Blackwood's own quantity without
+   his frame colour (which --exhaust_border_color fixes low on the board).
+   Every row from 2 to S-1 gets ROW:fK and the stop row the same count as its
+   tolerance. His floors cut every board by row 6 here (the beam and the
+   row-wise search fill whole rows, he checks after every piece); this ramp
+   cuts at most about 90% of the boards reaching any row (measured, PROJECT_E555.md
+   5.9). With --clue_corners the row-13 clues keep two faces of c22 above a stop
+   row below 13 (checked at startup): the stop row allows them. */
+static const int g_bw_ck[PUZZLE_SIDE + 1] = { [2] = 64, [3] = 49, [4] = 36, [5] = 26, [6] = 18,
+                                              [7] = 17, [8] = 15, [9] = 13, [10] = 11, [11] = 9,
+                                              [12] = 7, [13] = 5, [14] = 3, [15] = 3, [16] = 3 };
 static void bw_default_checks(void) {
     const int S = (int)g_stop_row;
     /* --backtrack_unlock_right searches the rows above the backtrack row over a
-       narrower block and keeps band edges above S: the table holds on the beam
+       narrower block and keeps band edges above S: the ramp holds on the beam
        rows only there, and the stop row keeps Blackwood's 3 (122 - 119). */
     const int top = g_unlock_right && (int)g_backtrack_row < S ? (int)g_backtrack_row + 1 : S;
-    for (int r = BW_CK_BITE; r < top && r < PUZZLE_SIDE; r++)
-        if (g_bw_ck[r]) exin_ck_add(r, g_bw_ck[r]);
-    int k = g_unlock_right ? 3 : 9 + 3 * (12 - S);
-    if (k < 3) k = 3;
+    for (int r = 2; r < top && r < PUZZLE_SIDE; r++) exin_ck_add(r, g_bw_ck[r], true);
+    int k = g_unlock_right ? 3 : g_bw_ck[S <= PUZZLE_SIDE ? S : PUZZLE_SIDE];
     if ((g_clue_mask & CLUE_CORNERS) && S < 13) k += 2;
-    exin_ck_add(S, k < EXIN_TOLS_MAX ? k : EXIN_TOLS_MAX);
+    exin_ck_add(S, k < EXIN_TOLS_MAX ? k : EXIN_TOLS_MAX, false);
 }
 
 int main(int argc, char *argv[]) {
@@ -7787,12 +7834,14 @@ int main(int argc, char *argv[]) {
             if (!strcmp(q, "none")) q += 4;      /* no check at all */
             while (*q) {
                 char *end; long r = strtol(q, &end, 10);
-                if (end == q || *end != ':') fatal("--exhaust_check expects ROW:TOL[,ROW:TOL...] or none, got '%s'", argv[i]);
+                if (end == q || *end != ':') fatal("--exhaust_check expects ROW:TOL or ROW:fK[,...] or none, got '%s'", argv[i]);
                 q = end + 1;
+                const bool f = *q == 'f';
+                if (f) q++;
                 long t = strtol(q, &end, 10);
                 if (end == q || t < 0 || g_exin_ck_n >= EXIN_CK_MAX || (*end && *end != ','))
-                    fatal("--exhaust_check expects up to %d ROW:TOL pairs, TOL >= 0, got '%s'", EXIN_CK_MAX, argv[i]);
-                g_exin_ck_row[g_exin_ck_n] = (int)r; g_exin_ck_tol[g_exin_ck_n++] = (int)t;
+                    fatal("--exhaust_check expects up to %d ROW:TOL or ROW:fK pairs, TOL, K >= 0, got '%s'", EXIN_CK_MAX, argv[i]);
+                g_exin_ck_row[g_exin_ck_n] = (int)r; g_exin_ck_f[g_exin_ck_n] = f; g_exin_ck_tol[g_exin_ck_n++] = (int)t;
                 q = *end ? end + 1 : end;
             }
         }
@@ -8048,11 +8097,11 @@ int main(int argc, char *argv[]) {
             if (g_blackwood) bw_default_checks();
             else if (g_exin_auto) {               /* a soft check in the search: row 8, or S-1 below it */
                 const int r = (int)g_stop_row - 1 < EXIN_AUTO_CK_ROW ? (int)g_stop_row - 1 : EXIN_AUTO_CK_ROW;
-                if (r > EXIN_AUTO_ROW) exin_ck_add(r, g_exhaust_inner == 1 ? 10 : 14);
-                exin_ck_add((int)g_stop_row, g_exhaust_inner == 1 ? EXIN_AUTO_TOL1 : EXIN_AUTO_TOL2);
+                if (r > EXIN_AUTO_ROW) exin_ck_add(r, g_exhaust_inner == 1 ? 10 : 14, false);
+                exin_ck_add((int)g_stop_row, g_exhaust_inner == 1 ? EXIN_AUTO_TOL1 : EXIN_AUTO_TOL2, false);
             } else {                              /* S-1 loose, S at 4N faces */
-                exin_ck_add((int)g_stop_row - 1, 6);
-                exin_ck_add((int)g_stop_row, (int)(4 * g_exhaust_inner));
+                exin_ck_add((int)g_stop_row - 1, 6, false);
+                exin_ck_add((int)g_stop_row, (int)(4 * g_exhaust_inner), false);
             }
         }
         for (int k = 0; k < g_exin_ck_n; k++) {
@@ -8062,6 +8111,7 @@ int main(int argc, char *argv[]) {
                 fatal("--exhaust_check %u:%d: at most %d marked faces may stay at the stop row",
                       g_stop_row, g_exin_ck_tol[k], EXIN_TOLS_MAX);
             g_exin_tol[g_exin_ck_row[k]] = g_exin_ck_tol[k];
+            g_exin_f[g_exin_ck_row[k]] = g_exin_ck_f[k] && g_exin_ck_row[k] < (int)g_stop_row;
         }
         g_exin_tolS = g_exin_tol[g_stop_row] >= 0 ? g_exin_tol[g_stop_row] : EXIN_TOLS_OFF;
         g_exin_notop_row = (int)g_stop_row;
@@ -8254,7 +8304,7 @@ int main(int argc, char *argv[]) {
         else if (g_exin_tolS) printf("at most %d marked faces left, edges included", g_exin_tolS);
         else printf("every marked colour used up, inner and edge pieces");
         for (int r = 1; r < (int)g_stop_row; r++)
-            if (g_exin_tol[r] >= 0) printf("; row %d residual <= %d", r, g_exin_tol[r]);
+            if (g_exin_tol[r] >= 0) printf("; row %d %s <= %d", r, g_exin_f[r] ? "faces left" : "residual", g_exin_tol[r]);
         printf(")\n");
     }
     if (g_exhaust)
@@ -8371,7 +8421,7 @@ int main(int argc, char *argv[]) {
                g_exin_ck_default ? "by stop row:" : "as given:");
         int k = 0;
         for (int r = 1; r <= (int)g_stop_row; r++)
-            if (g_exin_tol[r] >= 0) printf("%s%d:%d", k++ ? "," : " ", r, g_exin_tol[r]);
+            if (g_exin_tol[r] >= 0) printf("%s%d:%s%d", k++ ? "," : " ", r, g_exin_f[r] ? "f" : "", g_exin_tol[r]);
         if (!k) printf(" none");
         if (need) printf(" (the clues above row %u keep up to %d of the faces)", g_stop_row, need);
         printf("; stop_row %u; backtrack_min_col %u; end_dive %u end_polish %d; parent_cap %u; "

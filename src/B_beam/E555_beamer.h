@@ -130,6 +130,9 @@ typedef struct {
     /* --exhaust_inner_color: a parent slice's look-ahead A records, slice-local
        indices in marked-face order (the beamer's exin_order_A). Cold, so last. */
     uint16_t  a_ord[1024];
+    /* --exhaust_inner_color --verbose: this row's children by marked faces left
+       and by residual (the beamer's EXIN_HB bins). Cold, so last. */
+    uint64_t  exin_hl[64], exin_hr[64];
 } Scratch;
 
 /* Shared per-run beam workspace (sized once from --beam_width x --beam_expand). */
