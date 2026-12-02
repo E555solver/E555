@@ -132,7 +132,7 @@ typedef struct {
     uint16_t  a_ord[1024];
     /* --exhaust_inner_color --verbose: this row's children by marked faces left
        and by residual (the beamer's EXIN_HB bins). Cold, so last. */
-    uint64_t  exin_hl[64], exin_hr[64];
+    uint64_t  exin_hl[128], exin_hr[128];
 } Scratch;
 
 /* Shared per-run beam workspace (sized once from --beam_width x --beam_expand). */

@@ -817,7 +817,7 @@ static int      g_exin_tolS = 0;                   /* marked faces allowed left 
 static bool     g_exin_no_edge = false;            /* E555_EXIN_NO_EDGE (gate only): no edge rule */
 static int      g_exin_above = 0;                  /* marked edges on the left column above S */
 #define EXIN_TOLS_MAX 32
-#define EXIN_HB 64                                 /* --verbose histogram bins of the row checks */
+#define EXIN_HB 128                                 /* --verbose histogram bins of the row checks */
 #define EXIN_TOLS_OFF 1000                         /* no stop-row check: nothing is ever cut */
 static inline bool exin_tolS_on(void) { return g_exin_tolS < EXIN_TOLS_OFF; }
 static double   g_exin_phi[NUM_INNER_COLORS][EXIN_PHI_MAX];
@@ -832,7 +832,7 @@ static inline int exin_K(uint32_t N) {
 }
 
 enum { EXIN_CUT_EDGE, EXIN_CUT_CARRY, EXIN_CUT_RES, EXIN_CUT_EXACT, EXIN_CUTS };
-_Static_assert(EXIN_HB == 64, "Scratch.exin_hl/hr in E555_beamer.h have 64 bins");
+_Static_assert(EXIN_HB == 128, "Scratch.exin_hl/hr in E555_beamer.h have 128 bins");
 _Static_assert(EXIN_CUTS == 4, "Scratch.exin_cut in E555_beamer.h has 4 slots");
 static struct {
     uint64_t marked[NUM_INNER_COLORS];             /* configurations per marked colour */
@@ -7317,15 +7317,18 @@ static void usage(const char *a0) {
 "  --lambda_exhaust_inner F\n"
 "                         bias toward the marked colours, in row score SDs per face\n"
 "                         (default 0.15; 0 = off)\n"
-"  --exhaust_check ROW:TOL[,...] | none\n"
-"                         up to 16 entries. Rows below S: a marked colour's residual\n"
-"                         (faces beyond the frame's needs) at most TOL. S:K: at most K\n"
-"                         marked faces left at the stop row (0 = exact). Defaults\n"
-"                         S-1:6,S:4N (auto1 8:10,S:4; auto2 8:14,S:13; --blackwood by\n"
-"                         stop row, see --print_cmd). Given, it replaces every default:\n"
-"                         rows not listed, the stop row too, are not checked\n"
+"  --exhaust_check ROW:TOL|ROW:fK[,...] | none\n"
+"                         up to 16 entries. ROW:TOL (rows below S): the worse marked\n"
+"                         colour's residual (faces beyond the frame's needs) at most\n"
+"                         TOL. ROW:fK: at most K marked faces left after ROW. S:K: at\n"
+"                         most K marked faces left at the stop row (0 = exact).\n"
+"                         Defaults S-1:6,S:4N (auto1 8:10,S:4; auto2 8:14,S:13;\n"
+"                         --blackwood a ramp, see --print_cmd). Given, it replaces\n"
+"                         every default: rows not listed, the stop row too, are not\n"
+"                         checked. --verbose prints each row's share cut and the\n"
+"                         spread of both measures, to set them from\n"
 "  --blackwood            preset after Joshua Blackwood's solver: marks c14 and c22,\n"
-"                         default checks that use them up early (by stop row), and\n"
+"                         a ramp of faces-left checks from row 2 (ROW:fK), and\n"
 "                         sets --exhaust_border_color --stop_row 10\n"
 "                         --backtrack_min_col 3 --no_top_dedup --end_dive 5000\n"
 "                         --end_polish 6000 --parent_cap 16 (with --backtrack_unlock_right\n"
@@ -7717,8 +7720,8 @@ static void exin_ck_add(int row, int tol, bool f) {
    5.9). With --clue_corners the row-13 clues keep two faces of c22 above a stop
    row below 13 (checked at startup): the stop row allows them. */
 static const int g_bw_ck[PUZZLE_SIDE + 1] = { [2] = 64, [3] = 49, [4] = 36, [5] = 26, [6] = 18,
-                                              [7] = 17, [8] = 15, [9] = 13, [10] = 11, [11] = 9,
-                                              [12] = 7, [13] = 5, [14] = 3, [15] = 3, [16] = 3 };
+                                              [7] = 15, [8] = 14, [9] = 12, [10] = 10, [11] = 8,
+                                              [12] = 6, [13] = 4, [14] = 3, [15] = 3, [16] = 3 };
 static void bw_default_checks(void) {
     const int S = (int)g_stop_row;
     /* --backtrack_unlock_right searches the rows above the backtrack row over a
@@ -7726,7 +7729,8 @@ static void bw_default_checks(void) {
        rows only there, and the stop row keeps Blackwood's 3 (122 - 119). */
     const int top = g_unlock_right && (int)g_backtrack_row < S ? (int)g_backtrack_row + 1 : S;
     for (int r = 2; r < top && r < PUZZLE_SIDE; r++) exin_ck_add(r, g_bw_ck[r], true);
-    int k = g_unlock_right ? 3 : g_bw_ck[S <= PUZZLE_SIDE ? S : PUZZLE_SIDE];
+    int k = g_unlock_right ? 3 : g_bw_ck[S <= PUZZLE_SIDE ? S : PUZZLE_SIDE] - 2;   /* the stop row: 2 tighter */
+    if (k < 3) k = 3;
     if ((g_clue_mask & CLUE_CORNERS) && S < 13) k += 2;
     exin_ck_add(S, k < EXIN_TOLS_MAX ? k : EXIN_TOLS_MAX, false);
 }
