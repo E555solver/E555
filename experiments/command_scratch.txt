@@ -38,3 +38,6 @@ bin/E555_beamer data/seed_Edge5.txt --random_edges --samples 0 --exhaust_border_
 
 # 2026-12-03 -- first trial of the anneal-finalize loop: double-decker frames, the best-diving one grown by the finalizer from its four sides (~2.5 min an iteration on 4 threads).
 bash pipeline/run_anneal_finalize.sh ITERATIONS=10 RUN_DIR=af_trial > af_trial.out 2>&1
+
+# 2026-12-03 -- anneal-finalize loop, final version: 3 frames an iteration, each grown from its four sides, every board finished by lifted-top dives (~9 min an iteration, best 463 in 2 h on 4 threads).
+bash pipeline/run_anneal_finalize.sh TOTAL_TIME=8h RUN_DIR=af_run > af_run.out 2>&1

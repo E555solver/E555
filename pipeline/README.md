@@ -17,7 +17,7 @@ settings here will make far more sense afterwards.
 | `run_farm.py` | the same idea with a different chain, and boards that graduate: built, endered once, then deeply endered into `elite.csv` and never searched again | days |
 | `run_cycles.sh` | fresh boards in parallel cycles: a beam that only grows row-11 partials over many border configurations (no end dives), then the distiller on them; every cycle's best boards collect in `best.csv`. The route that made the 464s of `data/best_464.csv` (rows 4-8) | 25 min a cycle on 4 threads, as many slots as the cores allow |
 | `run_halo.sh` | boards to row 12 with the top-right quadrant open (`--backtrack_unlock_right 3,8`), perfect and one-break (`--incomplete_top`), each completed by diver dives; the best few of each round polished a few seconds | hours |
-| `run_anneal_finalize.sh` | being tried: annealed double-decker frames, each grown by the finalizer from each of its four sides (rows 0-1 locked), every board finished by diver dives with its top rows lifted | ~11 min an iteration on 4 threads |
+| `run_anneal_finalize.sh` | being tried: annealed double-decker frames, each grown by the finalizer from each of its four sides (rows 0-1 locked), every board finished by diver dives with its top rows lifted | ~9 min an iteration on 4 threads |
 | `topper_sweep.sh` | one plan of topper passes over a slice of a board file | minutes |
 | `slurm_wrapper.sh` | runs any of the above as a batch job | -- |
 
@@ -652,6 +652,14 @@ A finished board is named `<witness>_t<degrees>_<n>`. `RUN_DIR`
 `borders.csv`, `run.log` (one line per iteration: stage times, stop-row boards
 per turn, dived mean and best, polished best) and `logs/`. A rerun with the
 same `RUN_DIR` goes on with its iteration count and pool.
+
+Measured (2 h, 4 threads, `RNG_SEED=100`): 13 iterations, ~2300 stop-row boards
+an hour (100 to 650 an iteration, depending on the frames), F 350-480 s of each
+iteration, A ~75 s every second iteration; finished boards average 458.2, the
+best of an iteration 461-462 after D and 461-463 after P; best 463, with 11
+boards at 462 or more. Lifting 5 top rows in D beats the column extension
+(`--stop_row`) by about one edge on average; clue orientations 1 and 2 give
+about 6 times fewer boards per second.
 
 ## The topper sweep
 
