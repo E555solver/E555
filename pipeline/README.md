@@ -17,7 +17,7 @@ settings here will make far more sense afterwards.
 | `run_farm.py` | the same idea with a different chain, and boards that graduate: built, endered once, then deeply endered into `elite.csv` and never searched again | days |
 | `run_cycles.sh` | fresh boards in parallel cycles: a beam that only grows row-11 partials over many border configurations (no end dives), then the distiller on them; every cycle's best boards collect in `best.csv`. The route that made the 464s of `data/best_464.csv` (rows 4-8) | 25 min a cycle on 4 threads, as many slots as the cores allow |
 | `run_halo.sh` | boards to row 12 with the top-right quadrant open (`--backtrack_unlock_right 3,8`), perfect and one-break (`--incomplete_top`), each completed by diver dives; the best few of each round polished a few seconds | hours |
-| `run_anneal_finalize.sh` | being tried: annealed double-decker frames, the one whose interior dives best grown by the finalizer from each of its four sides (rows 0-1 and 14-15 locked) | ~2.5 min an iteration on 4 threads |
+| `run_anneal_finalize.sh` | being tried: annealed double-decker frames, each grown by the finalizer from each of its four sides (rows 0-1 locked), every board finished by diver dives with its top rows lifted | ~11 min an iteration on 4 threads |
 | `topper_sweep.sh` | one plan of topper passes over a slice of a board file | minutes |
 | `slurm_wrapper.sh` | runs any of the above as a batch job | -- |
 
@@ -639,23 +639,19 @@ is spent; no chain database file is needed.
 
 | step | tool | what it does |
 |---|---|---|
-| A | `E555_edge_annealer.py --double_decker ALL` | `ANNEAL_RESTARTS` (12) borders, each with a witness board: the frame plus the second ring, rows 0,1,14,15 and columns 0,1,14,15 |
-| K | `E555_sort_rotations.py --sort score_dd` | the best `KEEP` (half) by `Score_dd`, and their witnesses |
-| D | `E555_diver` | each kept witness's interior dived (`DIVES`, `DIVE_POLISH`); the witness that dives best is chosen. The dive only selects: the witness itself goes on |
-| F | `E555_rotate.py`, `E555_finalizer` | the witness turned 0, 180, 90 and 270 degrees, one finalizer call: rows 0..`FIN_FROM` (1) and rows 14-15 locked, a beam `FIN_WIDTH` wide, exhaustive from `FIN_BACKTRACK` (6) to `FIN_STOP` (11), `FIN_TIME` seconds per configuration, end dives. The centre clue is held, unpinned. 0 and 180 degrees lock the same pieces, as do 90 and 270, so the reduced database is built twice |
-| R | `E555_rank.py` | every finished board into `best.csv` (`BEST_KEEP`); one above `RECORD` (465) is announced |
+| A | `E555_edge_annealer.py --double_decker ALL` | only when the frame pool runs low: `ANNEAL_RESTARTS` (12) borders, each with a witness board, the frame plus the second ring (rows 0,1,14,15 and columns 0,1,14,15) |
+| S | `E555_sort_rotations.py`, `E555_diver` | the best `KEEP` (half) by `Score_dd` dived (`SEL_DIVES`, `SEL_POLISH`) and queued in `pool.csv`, best dive first; the witness itself is queued, not the dived board |
+| F | `E555_rotate.py`, `E555_finalizer --free_top` | the `FRAMES` (3) witnesses at the head of the pool, each at 0/90/180/270 degrees: rows 0..`FIN_FROM` (1) locked, the rest freed, a beam `FIN_WIDTH` (100000) wide to `FIN_BACKTRACK` (5), exhaustive over every root to `FIN_STOP` (11); centre clue in frames `CLUE_ORIENT` (0,3); unsorted database (`NO_SORT`) |
+| D | `E555_diver --holes top:LIFT` | every stop-row board finished: its top `LIFT` (5) rows lifted, then `DIVES` dives and `DIVE_POLISH` polish rounds |
+| P | `E555_diver --reopen auto` | the `POLISH_TOP` (4) best of the iteration re-dived `POLISH_TIME` (15) s each, never worse |
+| R | `E555_rank.py` | everything into `best.csv` (`BEST_KEEP`); one above `RECORD` (465) is announced |
 
-A finished board is named `<witness>_t<degrees>_<finalizer id>`. `RUN_DIR`
-(`anneal_finalize_out`) holds `best.csv`, `witnesses.csv` (every chosen
-witness), `witness_dives.csv` (every kept witness, dived), `borders.csv`,
-`run.log` (one line per iteration, with each turn's boards and best) and
-`logs/`. A rerun with the same `RUN_DIR` goes on with its iteration count.
-
-**First measurements** (4 threads, defaults): an iteration takes ~2m20s
-(annealer ~75 s, dives ~1 s, finalizer ~70 s: two database builds of ~30 s,
-build plus fan-out sort, then ~0.2-0.4 s per turn and orientation). On the first
-witnesses tried, no turn reached row 11: the exhaustive search from row 6 over
-~240k roots completed row 9 on 71 boards, row 10 on 2, row 11 on none.
+A finished board is named `<witness>_t<degrees>_<n>`. `RUN_DIR`
+(`anneal_finalize_out`) holds `best.csv`, `finished.csv.gz` and `stop.csv.gz`
+(every finished and every stop-row board), `pool.csv`, `witnesses.csv`,
+`borders.csv`, `run.log` (one line per iteration: stage times, stop-row boards
+per turn, dived mean and best, polished best) and `logs/`. A rerun with the
+same `RUN_DIR` goes on with its iteration count and pool.
 
 ## The topper sweep
 
