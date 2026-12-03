@@ -35,3 +35,6 @@ bin/E555_beamer data/seed_Edge5.txt --random_edges --samples 0 --exhaust_border_
   --time_limit 300 --wall_time 10h --threads 7 \
   --db_file E555_clue3.db --out_dir beam_out_s12_b5_bw --verbose --print_cmd \
   > beamer_s12_b5_bw_f20.out 2>&1
+
+# 2026-12-03 -- first trial of the anneal-finalize loop: double-decker frames, the best-diving one grown by the finalizer from its four sides (~2.5 min an iteration on 4 threads).
+bash pipeline/run_anneal_finalize.sh ITERATIONS=10 RUN_DIR=af_trial > af_trial.out 2>&1

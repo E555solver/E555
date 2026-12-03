@@ -17,6 +17,7 @@ settings here will make far more sense afterwards.
 | `run_farm.py` | the same idea with a different chain, and boards that graduate: built, endered once, then deeply endered into `elite.csv` and never searched again | days |
 | `run_cycles.sh` | fresh boards in parallel cycles: a beam that only grows row-11 partials over many border configurations (no end dives), then the distiller on them; every cycle's best boards collect in `best.csv`. The route that made the 464s of `data/best_464.csv` (rows 4-8) | 25 min a cycle on 4 threads, as many slots as the cores allow |
 | `run_halo.sh` | boards to row 12 with the top-right quadrant open (`--backtrack_unlock_right 3,8`), perfect and one-break (`--incomplete_top`), each completed by diver dives; the best few of each round polished a few seconds | hours |
+| `run_anneal_finalize.sh` | being tried: annealed double-decker frames, the one whose interior dives best grown by the finalizer from each of its four sides (rows 0-1 and 14-15 locked) | ~2.5 min an iteration on 4 threads |
 | `topper_sweep.sh` | one plan of topper passes over a slice of a board file | minutes |
 | `slurm_wrapper.sh` | runs any of the above as a batch job | -- |
 
@@ -29,6 +30,7 @@ bash pipeline/run_whirlpool_jewels.sh DB_FILE=E555.db   # jewels for an hour, al
 bash pipeline/run_board_farm.sh MAX_HOURS=48        # the farm, two days
 python3 pipeline/run_farm.py DB=/tmp/E555.db THREADS=10   # the graduating farm
 bash pipeline/run_halo.sh TOTAL_TIME=4h             # the halo loop, four hours
+bash pipeline/run_anneal_finalize.sh ITERATIONS=10  # double-decker frames grown from four sides, ten iterations
 bash pipeline/run_cycles.sh TOTAL_TIME=1d DB_FILE=/data/E555.db   # cycles on every core, a day
 bash pipeline/run_cycles.sh INPUT=partials.csv.gz RUN_DIR=elite_out THREADS=$(nproc)   # distil one big file of partials
 ```
@@ -629,6 +631,31 @@ The frontier ratchet (`FILL=ratchet`) on 12 of the same boards, the halo lifted:
 - A round on 4 threads, `BOARDS=60`, `LIFT=both`: the beam 13-17 s (63 and 150
   boards), the dives 15-35 s, unlifted mean 454.0-454.1 against 450.3-452.1
   lifted.
+
+## Frames grown from four sides: `run_anneal_finalize.sh`
+
+Being tried. A loop of iterations, until `ITERATIONS` are done or `TOTAL_TIME`
+is spent; no chain database file is needed.
+
+| step | tool | what it does |
+|---|---|---|
+| A | `E555_edge_annealer.py --double_decker ALL` | `ANNEAL_RESTARTS` (12) borders, each with a witness board: the frame plus the second ring, rows 0,1,14,15 and columns 0,1,14,15 |
+| K | `E555_sort_rotations.py --sort score_dd` | the best `KEEP` (half) by `Score_dd`, and their witnesses |
+| D | `E555_diver` | each kept witness's interior dived (`DIVES`, `DIVE_POLISH`); the witness that dives best is chosen. The dive only selects: the witness itself goes on |
+| F | `E555_rotate.py`, `E555_finalizer` | the witness turned 0, 180, 90 and 270 degrees, one finalizer call: rows 0..`FIN_FROM` (1) and rows 14-15 locked, a beam `FIN_WIDTH` wide, exhaustive from `FIN_BACKTRACK` (6) to `FIN_STOP` (11), `FIN_TIME` seconds per configuration, end dives. The centre clue is held, unpinned. 0 and 180 degrees lock the same pieces, as do 90 and 270, so the reduced database is built twice |
+| R | `E555_rank.py` | every finished board into `best.csv` (`BEST_KEEP`); one above `RECORD` (465) is announced |
+
+A finished board is named `<witness>_t<degrees>_<finalizer id>`. `RUN_DIR`
+(`anneal_finalize_out`) holds `best.csv`, `witnesses.csv` (every chosen
+witness), `witness_dives.csv` (every kept witness, dived), `borders.csv`,
+`run.log` (one line per iteration, with each turn's boards and best) and
+`logs/`. A rerun with the same `RUN_DIR` goes on with its iteration count.
+
+**First measurements** (4 threads, defaults): an iteration takes ~2m20s
+(annealer ~75 s, dives ~1 s, finalizer ~70 s: two database builds of ~30 s,
+build plus fan-out sort, then ~0.2-0.4 s per turn and orientation). On the first
+witnesses tried, no turn reached row 11: the exhaustive search from row 6 over
+~240k roots completed row 9 on 71 boards, row 10 on 2, row 11 on none.
 
 ## The topper sweep
 
