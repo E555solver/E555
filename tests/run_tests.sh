@@ -1802,7 +1802,7 @@ step_roundhouse_synth() {
         # fixture because two specs share W=0 and would otherwise collide.
         comp="$OUT/rh_${src%.csv}_$w.csv"
         bin/E555_roundhouse data/synth_seed.txt "$OUT/$src" "$comp" --rounds 1 \
-            --strip_width "$w" --ties 50 --passes 1 > "$OUT/roundhouse_$w.log"
+            --strip_width "$w" --ties 50 > "$OUT/roundhouse_$w.log"
         [ -s "$comp" ] || { tail -5 "$OUT/roundhouse_$w.log"; fail "roundhouse ($src) emitted nothing"; }
         python3 - "$comp" data/synth_solution_480.csv "$src" <<'EOF' || exit 1
 import sys
@@ -1838,7 +1838,7 @@ step_roundhouse_two_rounds() {
     rh_fixtures
     comp="$OUT/rh_r2.csv"
     bin/E555_roundhouse data/synth_seed.txt "$OUT/rh_rows10.csv" "$comp" --rounds 2 \
-        --strip_width 5 --ties 50 --passes 1 --wall_time 300 > "$OUT/roundhouse_r2.log"
+        --strip_width 5 --ties 50 --wall_time 300 > "$OUT/roundhouse_r2.log"
     [ -s "$comp" ] || { tail -5 "$OUT/roundhouse_r2.log"; fail "two-round run emitted nothing"; }
     python3 - "$comp" data/synth_solution_480.csv <<'EOF' || exit 1
 import sys
@@ -1915,7 +1915,7 @@ step_roundhouse_cw() {
         src="${spec%%:*}"; w="${spec##*:}"
         comp="$OUT/rh_cw_$w.csv"
         bin/E555_roundhouse data/synth_seed.txt "$OUT/$src" "$comp" --cw --rounds 1 \
-            --strip_width "$w" --ties 50 --passes 1 > "$OUT/roundhouse_cw_$w.log"
+            --strip_width "$w" --ties 50 > "$OUT/roundhouse_cw_$w.log"
         [ -s "$comp" ] || { tail -5 "$OUT/roundhouse_cw_$w.log"; fail "--cw ($src) emitted nothing"; }
         python3 - "$comp" data/synth_solution_480.csv "$src" <<'EOF' || exit 1
 import sys
@@ -1963,7 +1963,7 @@ EOF
         pid="${spec%%:*}"; want="${spec##*:}"
         got="$OUT/rh_cw_pin$pid.csv"
         bin/E555_roundhouse data/synth_seed.txt data/synth_solution_480.csv "$got" --cw \
-            --rounds 1 --strip_width 3 --rotate 3 --ties 50 --passes 1 --BL "$pid" \
+            --rounds 1 --strip_width 3 --rotate 3 --ties 50 --BL "$pid" \
             > "$OUT/roundhouse_cw_pin$pid.log"
         python3 - "$got" data/synth_solution_480.csv "$pid" "$want" <<'EOF' || exit 1
 import sys
@@ -2028,7 +2028,7 @@ EOF
     # The [hold] line is a --verbose line; kept=24 is 8 levels x W=3.
     comp="$OUT/rh_hold.out.csv"
     bin/E555_roundhouse data/synth_seed.txt "$OUT/rh_hold.csv" "$comp" --rounds 1 \
-        --strip_width 3 --rotate 0 --hold_band --ties 1 --passes 1 --verbose \
+        --strip_width 3 --rotate 0 --hold_band --ties 1 --verbose \
         > "$OUT/roundhouse_hold.log" 2>&1
     grep -qE "\[hold\].*status=ACTIVE.*kept=24" "$OUT/roundhouse_hold.log" || \
         { cat "$OUT/roundhouse_hold.log"; fail "--hold_band did not hold the standing levels"; }

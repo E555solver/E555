@@ -48,7 +48,7 @@
  *   picked, among those --tie_depth apart from all of them.
  *
  * Passes
- *   --passes N (default 2) is a large-neighbourhood search over the frame, as a
+ *   --passes N is a large-neighbourhood search over the frame, as a
  *   tree: each later pass starts one search from every tie of each search of
  *   the pass before, reverses the spiral and keeps the same final side.  It
  *   uses 4 rounds when the board's 4-round shape is complete (rounds 3 only),
@@ -119,7 +119,7 @@ static int      o_rounds       = 3;
 static int      o_rotate       = 1;
 static bool     o_reverse      = false; /* --cw for pass 1 */
 static bool     o_hold_band    = false;
-static int      o_passes       = 0;     /* 0: 2, or 1 with --stop_row */
+static int      o_passes       = 1;
 static int      g_stop_level   = -1;    /* --stop_row, -1 = the strip's last */
 static int      g_pin_corner[4] = { -1, -1, -1, -1 };   /* BL BR TL TR (input) */
 static uint32_t g_ties         = 1;     /* boards to emit at the deepest reach */
@@ -3076,7 +3076,7 @@ static const char *k_usage =
 "  --BL/--BR/--TL/--TR P  pin an input-board corner piece\n"
 "\n"
 "SEARCH\n"
-"  --passes N             passes (default 2; 1 with --stop_row). Each later pass\n"
+"  --passes N             passes (default 1). Each later pass\n"
 "                         searches again from every tie of the pass before (up\n"
 "                         to ties^N boards per input), reverses the spiral and\n"
 "                         keeps the final side: 4 rounds when that shape is\n"
@@ -3238,10 +3238,7 @@ int main(int argc, char **argv) {
         else if (!strcmp(a, "--ccw")) o_reverse = false;
         else if (!strcmp(a, "--stop_row") && i+1 < argc) g_stop_level = cli_int(a, argv[++i]);
         else if (!strcmp(a, "--hold_band")) o_hold_band = true;
-        else if (!strcmp(a, "--passes") && i+1 < argc) {
-            o_passes = cli_int(a, argv[++i]);
-            if (o_passes < 1) fatal("--passes must be 1..%d", MAX_PASSES);
-        }
+        else if (!strcmp(a, "--passes") && i+1 < argc) o_passes = cli_int(a, argv[++i]);
         else if (!strcmp(a, "--breaks") && i+1 < argc) g_max_breaks = cli_int(a, argv[++i]);
         else if (!strcmp(a, "--clue_center")) g_clue_mask |= CLUE_CENTER;
         else if (!strcmp(a, "--clue_corners")) g_clue_mask |= CLUE_CORNERS;
@@ -3261,7 +3258,7 @@ int main(int argc, char **argv) {
     if (o_W && (o_W < 2 || o_W > MAX_W)) fatal("--strip_width must be 0 or 2..%d", MAX_W);
     if (o_rotate < -3 || o_rotate > 3) fatal("--rotate must be -3..3");
     o_rotate = (o_rotate + 4) & 3;
-    if (o_passes < 0 || o_passes > MAX_PASSES) fatal("--passes must be 1..%d", MAX_PASSES);
+    if (o_passes < 1 || o_passes > MAX_PASSES) fatal("--passes must be 1..%d", MAX_PASSES);
     if (g_ties < 1) fatal("--ties must be >= 1");
     if (g_stop_level < -1 || g_stop_level > 15) fatal("--stop_row must be 0..15");
     if (o_hold_band && g_stop_level >= 0)
@@ -3274,7 +3271,6 @@ int main(int argc, char **argv) {
     if (g_max_breaks < 0) fatal("--breaks must be >= 0");
     if (g_config_time_sec < 0.0 || g_max_wall_sec < 0.0) fatal("time limits must be non-negative");
     if (nthreads < 0) fatal("--threads must be >= 0");
-    if (!o_passes) o_passes = g_stop_level >= 0 ? 1 : 2;
     g_tie_pool = g_ties > 256 ? 4 * g_ties : 1024;
 
     omp_set_dynamic(0);

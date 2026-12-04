@@ -27,9 +27,7 @@ THREADS=8
 ROUNDS=1                # 1, 2 or 3 bands, freed and refilled in turn
 WIDTH=4                 # 2..5 chain length; 0 = narrowest that keeps the board
 ROTATE=1                # which side round 1 attacks; -3..3, see the README
-PASSES=1                # 2 = then search back the other way round from
-                        # every tie (examples/06)
-TIES=1                  # boards to emit per search at its deepest reach
+TIES=1                  # boards to emit at the deepest reach
 BREAKS=0                # >0: also emit a complete board bought with mismatches
 FIRST_LINE=0
 N_LINES=1
@@ -55,7 +53,7 @@ OUT_CSV="$OUT_DIR/strip.csv"
 bin/E555_roundhouse "$SEED" "$BOARDS" "$OUT_CSV" "${CLUE_ARG[@]}" \
     --start_row "$FIRST_LINE" --num_rows "$N_LINES" \
     --rounds "$ROUNDS" --strip_width "$WIDTH" --rotate "$ROTATE" \
-    --passes "$PASSES" --ties "$TIES" --breaks "$BREAKS" --threads "$THREADS" \
+    --ties "$TIES" --breaks "$BREAKS" --threads "$THREADS" \
     --wall_time "$MAX_WALL" --print_cmd --verbose
 
 # Every board goes to the one file named above -- break-free, hold-join and

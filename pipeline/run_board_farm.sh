@@ -178,7 +178,7 @@ resample() {  # RUN_DIR ITER
     mkdir -p "$run/rh"
     bin/E555_roundhouse "$SEED" "$run/in.csv" "$run/rh/boards.csv" "${CLUE_ARG[@]}" \
         --threads "$THREADS" \
-        --rounds 1 --strip_width 5 --rotate "$rot" --passes 1 \
+        --rounds 1 --strip_width 5 --rotate "$rot" \
         --num_rows 0 --wall_time "$PASS_RH_WALL" || rc=$?
 
     # Harvest whatever did get written even when a tool died: half a phase of

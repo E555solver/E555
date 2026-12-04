@@ -2040,22 +2040,22 @@ median, 90th percentile and maximum of `found` and `apart`, to calibrate N.
 (the backtracker's stuck dive) with at most B mismatches; measured on 455-457
 boards: 48 freed cells refilled for 27-40 breaks, 160 for 48-52.
 
-**`--passes N`** (default 2; 1 with `--stop_row`) is a large-neighbourhood
-search over the border, as a tree: each later pass starts one search from
-every tie of each search of the pass before, reverses the spiral and ends on
-the same side: with 4 rounds when that shape is complete (`--rounds 3` only),
-else with the same rounds and `--hold_band`, which keeps what the last pass
-left in the far half of that side and searches the near half up to it. A
-branch stops after two passes without a gain. The final searches' ties are
-written, up to `ties^N` boards per input (a later search that cannot reach its
-start board writes the start board). The standing use: row-11 beamer boards
-with `--rotate -1 --rounds 3 --strip_width 4 --ties 20` re-search three sides,
-pulling pieces into the top gap from both directions. Measured on 474 distinct
-row-11 boards (192 pieces), 4 threads: pass 1 adds 8 pieces on average (+24
-at most), pass 2 brings it to 14.2 in 40 s (1,371 pass-2 searches, 206 of them
-duplicates; 2,225 boards written, two thirds at their line's best depth); with
-`--tie_depth 0`, 14.7 in 82 s (41,089 boards). A third and fourth pass from one
-tie each added under 0.1.
+**`--passes N`** is a large-neighbourhood search over the border, as a tree:
+each later pass starts one search from every tie of each search of the pass
+before, reverses the spiral and ends on the same side: with 4 rounds when that
+shape is complete (`--rounds 3` only), else with the same rounds and
+`--hold_band`, which keeps what the last pass left in the far half of that
+side and searches the near half up to it. A branch stops after two passes
+without a gain. The final searches' ties are written, up to `ties^N` boards
+per input (a later search that cannot reach its start board writes the start
+board). The standing use: row-11 beamer boards with `--rotate -1 --rounds 3
+--strip_width 4 --passes 2 --ties 20` re-search three sides, pulling pieces
+into the top gap from both directions. Measured on 474 distinct row-11 boards
+(192 pieces), 4 threads: pass 1 adds 8 pieces on average (+24 at most), pass 2
+brings it to 14.2 in 40 s (1,371 pass-2 searches, 206 of them duplicates;
+2,225 boards written, two thirds at their line's best depth); with
+`--tie_depth 0`, 14.7 in 82 s (41,089 boards). A third and fourth pass from
+one tie each added under 0.1.
 Through the distiller at equal budget the 2,225 boards finished at 463, like
 the raw beamer boards and the old single-line passes, but nine of the top ten
 (the 463 among them) came from a pass-1 tie other than the first. The 41,089
@@ -2102,7 +2102,7 @@ well short of the top. The useful output is the deepest board, for Stage C.
 | `--rotate K` | 1 | -3..3 quarter-turns before the cut |
 | `--ccw` / `--cw` | `--ccw` | spiral direction (of pass 1) |
 | `--hold_band` | off | rounds 1..3: keep the occupied cells in the half of the final side opposite the traversal and search the other half |
-| `--passes N` | 2 (1 with `--stop_row`) | passes, alternating direction, each from every tie of the last (7.3) |
+| `--passes N` | 1 | passes, alternating direction, each from every tie of the last (7.3) |
 | `--stop_row R` | -- | stop the final side at frame level R (not with `--hold_band` or `--passes` above 1) |
 | `--BL/--BR/--TL/--TR P` | -- | pin a corner piece by its role on the input board |
 | `--ties N`, `--tie_depth N` | 1, 2 | most different boards kept per search, and how much they differ (7.3) |
