@@ -3,13 +3,16 @@
 #
 #   bash examples/06_roundhouse_both_ways.sh
 #   bash examples/06_roundhouse_both_ways.sh BOARDS=beam_out/beam_completions_random_11.csv N_LINES=20
-#   bash examples/06_roundhouse_both_ways.sh OUT_DIR=bw1 PASSES=4 TIES=8
+#   bash examples/06_roundhouse_both_ways.sh OUT_DIR=bw1 PASSES=3 TIES=8
 #
-# With --passes N the roundhouse runs N searches per board, a large-neighbourhood
-# search over the border: pass 1 re-searches ROUNDS sides; each later pass starts
-# from the deepest board so far, turns the spiral the other way round and ends on
-# the same side (4 rounds when that shape is complete, else the same rounds with
-# --hold_band, which keeps what the pass before left in the far half of that side).
+# With --passes N the roundhouse runs a large-neighbourhood search over the
+# border: pass 1 re-searches ROUNDS sides and keeps up to TIES boards at its
+# deepest reach (the most different ones); each later pass searches again from
+# every one of them, turns the spiral the other way round and ends on the same
+# side (4 rounds when that shape is complete, else the same rounds with
+# --hold_band, which keeps what the pass before left in the far half of that
+# side). So up to TIES^PASSES boards per input; the summary's "ties per search"
+# line says how many there were to choose from.
 #
 # The script runs it twice, once starting CCW (chain a) and once CW (chain b),
 # from the same boards, and says per board which start reached further.
@@ -25,12 +28,12 @@ THREADS=8
 ROUNDS=3                # 3 reaches the top band at ROTATE=-1
 WIDTH=4                 # 2..5 chain length
 ROTATE=-1               # pass 1 starts on the input's bottom
-PASSES=2                # searches per board; a board stops after 2 without gain
-TIES=4                  # boards written per input at its deepest reach
+PASSES=2                # a branch stops after 2 passes without gain
+TIES=4                  # boards kept per search at its deepest reach
 TIE_DEPTH=3             # ties must differ this many chain levels back
 FIRST_LINE=0
 N_LINES=1
-TIME_LIMIT=120          # seconds per board and pass, 0 = unlimited
+TIME_LIMIT=120          # seconds per search, 0 = unlimited
 CLUES=0                 # 1 = hold the published Eternity II clue pieces
 # -----------------------------------------------------------------------------
 for arg in "$@"; do
@@ -59,11 +62,12 @@ chain() {
 chain a --ccw
 chain b --cw
 
-# Best score per input line. Ids end in _<line>p<pass><tag><k>, field 2 is the score.
+# Best score per input line. Ids end in _<line>p<pass><tag><k>[-<k>...] (the tie
+# of each pass), field 2 is the score.
 best() {
     [ -s "$1" ] || return 0
     awk -F, '!/^ *[#%]/ {
-        if (match($1, /_[0-9]+p[0-9]+[dsjf][0-9]+$/)) {
+        if (match($1, /_[0-9]+p[0-9]+[dsjf][0-9]+(-[0-9]+)*$/)) {
             s = substr($1, RSTART + 1); sub(/p.*/, "", s)
             if (!(s in b) || $2 + 0 > b[s]) b[s] = $2 + 0
         } }

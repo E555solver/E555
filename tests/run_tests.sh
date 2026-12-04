@@ -1802,7 +1802,7 @@ step_roundhouse_synth() {
         # fixture because two specs share W=0 and would otherwise collide.
         comp="$OUT/rh_${src%.csv}_$w.csv"
         bin/E555_roundhouse data/synth_seed.txt "$OUT/$src" "$comp" --rounds 1 \
-            --strip_width "$w" --ties 50 > "$OUT/roundhouse_$w.log"
+            --strip_width "$w" --ties 50 --passes 1 > "$OUT/roundhouse_$w.log"
         [ -s "$comp" ] || { tail -5 "$OUT/roundhouse_$w.log"; fail "roundhouse ($src) emitted nothing"; }
         python3 - "$comp" data/synth_solution_480.csv "$src" <<'EOF' || exit 1
 import sys
@@ -1838,7 +1838,7 @@ step_roundhouse_two_rounds() {
     rh_fixtures
     comp="$OUT/rh_r2.csv"
     bin/E555_roundhouse data/synth_seed.txt "$OUT/rh_rows10.csv" "$comp" --rounds 2 \
-        --strip_width 5 --ties 50 --wall_time 300 > "$OUT/roundhouse_r2.log"
+        --strip_width 5 --ties 50 --passes 1 --wall_time 300 > "$OUT/roundhouse_r2.log"
     [ -s "$comp" ] || { tail -5 "$OUT/roundhouse_r2.log"; fail "two-round run emitted nothing"; }
     python3 - "$comp" data/synth_solution_480.csv <<'EOF' || exit 1
 import sys
@@ -1863,8 +1863,8 @@ EOF
 # rotation in both directions must give the complete board back.
 #
 # Then --passes: pass 1 refills three sides of the row-12 partial, pass 2 turns
-# the spiral round and takes 4 rounds (the shape is complete by then), and the
-# ids carry the pass that found each board.
+# the spiral round from each pass-1 tie and takes 4 rounds (the shape is
+# complete by then), and the ids carry the tie of each pass.
 step_roundhouse_cache() {
     rh_fixtures
     for dir in --ccw --cw; do
@@ -1882,15 +1882,20 @@ step_roundhouse_cache() {
     comp="$OUT/rh_passes.csv"
     bin/E555_roundhouse data/synth_seed.txt "$OUT/rh_rows12.csv" "$comp" --rounds 3 \
         --strip_width 4 --rotate -1 --passes 2 --ties 4 > "$OUT/roundhouse_passes.log"
-    grep -qE "\[board\] .*pass=2 status=DONE .*spiral=CW:[A-Z]+>[A-Z]+>[A-Z]+>TOP " \
+    grep -qE "\[board\] .*pass=2( branch=[0-9-]+)? status=DONE .*spiral=CW:[A-Z]+>[A-Z]+>[A-Z]+>TOP " \
         "$OUT/roundhouse_passes.log" || \
         { grep "\[board\]" "$OUT/roundhouse_passes.log"; fail "pass 2 did not take 4 rounds ending on TOP"; }
+    # Pass 2 starts one search from each of the 4 pass-1 ties (branch=4: the
+    # fourth), and the summary counts the ties found to calibrate --ties.
+    grep -qE "\[board\] .*pass=2 branch=4 status=(DONE|DUP)" "$OUT/roundhouse_passes.log" && \
+        grep -qE "\[sum\] ties per search: found median [0-9]+" "$OUT/roundhouse_passes.log" || \
+        { grep -E "\[board\]|\[sum\]" "$OUT/roundhouse_passes.log"; fail "pass 2 did not search from every pass-1 tie"; }
     python3 - "$comp" <<'EOF' || exit 1
 import re, sys
 def rows(p): return [[x.strip() for x in l.split(",")] for l in open(p) if l.strip() and not l.startswith("#")]
 got = rows(sys.argv[1])
 assert got, "--passes wrote nothing"
-bad = [r[0] for r in got if not re.fullmatch(r"board_0p[12][sdj][0-9]+", r[0])]
+bad = [r[0] for r in got if not re.fullmatch(r"board_0p[12][sdj][0-9]+(-[0-9]+)*", r[0])]
 assert not bad, "ids without their pass: %s" % bad[:3]
 assert all("999" not in r[-512:-256] and r[1] == "480" for r in got), "a board is not a complete 480"
 print("ok: --passes 2 wrote %d complete board(s), ids %s.." % (len(got), got[0][0]))
@@ -1910,7 +1915,7 @@ step_roundhouse_cw() {
         src="${spec%%:*}"; w="${spec##*:}"
         comp="$OUT/rh_cw_$w.csv"
         bin/E555_roundhouse data/synth_seed.txt "$OUT/$src" "$comp" --cw --rounds 1 \
-            --strip_width "$w" --ties 50 > "$OUT/roundhouse_cw_$w.log"
+            --strip_width "$w" --ties 50 --passes 1 > "$OUT/roundhouse_cw_$w.log"
         [ -s "$comp" ] || { tail -5 "$OUT/roundhouse_cw_$w.log"; fail "--cw ($src) emitted nothing"; }
         python3 - "$comp" data/synth_solution_480.csv "$src" <<'EOF' || exit 1
 import sys
@@ -1958,7 +1963,7 @@ EOF
         pid="${spec%%:*}"; want="${spec##*:}"
         got="$OUT/rh_cw_pin$pid.csv"
         bin/E555_roundhouse data/synth_seed.txt data/synth_solution_480.csv "$got" --cw \
-            --rounds 1 --strip_width 3 --rotate 3 --ties 50 --BL "$pid" \
+            --rounds 1 --strip_width 3 --rotate 3 --ties 50 --passes 1 --BL "$pid" \
             > "$OUT/roundhouse_cw_pin$pid.log"
         python3 - "$got" data/synth_solution_480.csv "$pid" "$want" <<'EOF' || exit 1
 import sys
@@ -2023,7 +2028,7 @@ EOF
     # The [hold] line is a --verbose line; kept=24 is 8 levels x W=3.
     comp="$OUT/rh_hold.out.csv"
     bin/E555_roundhouse data/synth_seed.txt "$OUT/rh_hold.csv" "$comp" --rounds 1 \
-        --strip_width 3 --rotate 0 --hold_band --ties 1 --verbose \
+        --strip_width 3 --rotate 0 --hold_band --ties 1 --passes 1 --verbose \
         > "$OUT/roundhouse_hold.log" 2>&1
     grep -qE "\[hold\].*status=ACTIVE.*kept=24" "$OUT/roundhouse_hold.log" || \
         { cat "$OUT/roundhouse_hold.log"; fail "--hold_band did not hold the standing levels"; }
@@ -4097,7 +4102,7 @@ step_example_bothways() {
     nf=$(awk -F, '!/^ *[#%]/{print NF; exit}' "$comp")
     [ "$nf" = "514" ] || fail "examples/06 wrote $nf fields, want 514"
     id=$(awk -F, '!/^ *[#%]/{print $1; exit}' "$comp")
-    case "$id" in board_0p1s*) ;; *) fail "id lost its provenance: $id" ;; esac
+    case "$id" in board_0p[12]s[0-9]*) ;; *) fail "id lost its provenance: $id" ;; esac
     grep -q "\[board\] .*pass=2" "$OUT/ex06/a.log" || \
         { tail -5 "$OUT/ex06/a.log"; fail "the second pass reported nothing"; }
     echo "ok: examples/06 ran both chains to 480, id $id"

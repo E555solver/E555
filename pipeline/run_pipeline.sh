@@ -259,7 +259,7 @@ echo
 mkdir -p strip
 "$BIN/E555_roundhouse" "$SEED" "$FIN_OUT" strip/boards.csv "${CLUE_ARG[@]}" \
     --threads "$THREADS" \
-    --rounds 1 --strip_width "$RH_WIDTH" --rotate "$RH_ROTATE" \
+    --rounds 1 --strip_width "$RH_WIDTH" --rotate "$RH_ROTATE" --passes 1 \
     --num_rows "$RH_LINES" --wall_time "$RH_WALL" --print_cmd --verbose
 
 # The output file is named above, so this only asks whether anything reached it.

@@ -12,7 +12,7 @@
  * signatures that cannot reach that endpoint.  An unrestricted final side
  * instead uses a maximum-reachable-depth oracle: branches need not reach the
  * far border, but branches that cannot beat the deepest board already found
- * are skipped (or tie it, once --ties boards are kept).  DFS always enforces
+ * are skipped; every board that ties it is counted.  DFS always enforces
  * piece uniqueness.  Every record caches its successor signature and its piece
  * ids, so the hot loop decodes only records that survive both tests.
  *
@@ -41,19 +41,26 @@
  *   checked again at output; a change is a fatal invariant failure.  A
  *   mismatched open seam is emitted with the `j` provenance tag.
  *
+ * Ties
+ *   A search counts every board at its deepest reach and keeps a uniform
+ *   sample (reservoir) of them.  --ties N picks from it the first found, then
+ *   repeatedly the board farthest (most pieces placed differently) from those
+ *   picked, among those --tie_depth apart from all of them.
+ *
  * Passes
- *   --passes N chains N searches per board, a large-neighbourhood search over
- *   the frame: each later pass starts from the deepest board so far, reverses
- *   the spiral and keeps the same final side.  It uses 4 rounds when the
- *   board's 4-round shape is complete (rounds 3 only), otherwise the rounds of
- *   pass 1 with --hold_band.  A board stops after two passes without a gain.
+ *   --passes N (default 2) is a large-neighbourhood search over the frame, as a
+ *   tree: each later pass starts one search from every tie of each search of
+ *   the pass before, reverses the spiral and keeps the same final side.  It
+ *   uses 4 rounds when the board's 4-round shape is complete (rounds 3 only),
+ *   otherwise the rounds of pass 1 with --hold_band.  A branch stops after two
+ *   passes without a gain.  Searches with the same kept region are made once.
  *
  * Parallelism
- *   With more boards than threads every thread runs its own board (its own
- *   database, oracles and DFS).  With fewer, boards run one at a time: the
+ *   With more searches in a pass than threads every thread runs its own (its
+ *   own database, oracles and DFS).  With fewer, they run one at a time: the
  *   database and the oracle sweeps use every thread, and round 1 is split into
  *   many subtrees that the threads take dynamically, sharing the deepest depth
- *   and the tie list.  Thread scheduling can change which tied boards are kept.
+ *   and the tie sample.  Thread scheduling can change which tied boards are kept.
  *
  * Input/output
  *   CSV readers use the final 512 fields as pos[256],rot[256], so leading legacy
@@ -112,11 +119,12 @@ static int      o_rounds       = 3;
 static int      o_rotate       = 1;
 static bool     o_reverse      = false; /* --cw for pass 1 */
 static bool     o_hold_band    = false;
-static int      o_passes       = 1;
+static int      o_passes       = 0;     /* 0: 2, or 1 with --stop_row */
 static int      g_stop_level   = -1;    /* --stop_row, -1 = the strip's last */
 static int      g_pin_corner[4] = { -1, -1, -1, -1 };   /* BL BR TL TR (input) */
 static uint32_t g_ties         = 1;     /* boards to emit at the deepest reach */
 static uint32_t g_tie_depth    = 2;     /* changed chain levels behind the frontier */
+static uint32_t g_tie_pool     = 1024;  /* ties sampled per search for the selection */
 static int      g_max_breaks   = 0;     /* --breaks: greedy fill budget */
 static double   g_config_time_sec = 600.0;
 static double   g_max_wall_sec = 0.0;
@@ -150,11 +158,11 @@ static struct {
     uint32_t gain_pos, gain_zero, gain_neg;           /* final board vs input */
     uint32_t stuck_round[NRD];      /* pass ended without completing round r */
     uint32_t skip_why[4];           /* empty cell, break, misfit, other */
-    uint32_t rounds4, hold_passes;  /* later passes: 4-round shape, held band */
+    uint32_t rounds4, hold_passes, later_dup;  /* later passes: 4-round shape, held band, DUP */
     uint64_t nodes;
     uint64_t emit_solved, emit_deepest, emit_joined, emit_filled;
     double   db_sec, oracle_sec, search_sec;
-    int      best_placed, best_score; uint32_t best_line; char best_id[192];
+    int      best_placed, best_score; uint32_t best_line; char best_id[256];
 } g_stats;
 
 /* Input-board side corresponding to frame-right in each rotation. Under --cw
@@ -264,9 +272,11 @@ typedef enum { HOLD_REPORT_OFF, HOLD_REPORT_ACTIVE, HOLD_REPORT_EMPTY,
 /* Search state shared by every thread working on one board. */
 typedef struct {
     omp_lock_t lock;
-    Snap      *best; uint32_t best_n, best_cap;
+    Snap      *best; uint32_t best_n, best_cap;   /* a uniform sample of the ties */
+    uint64_t   found;                   /* boards found at best_depth */
+    uint64_t   rng;
     int        best_depth;
-    uint64_t   bound;                   /* depth<<1 | list full, read lock-free */
+    uint64_t   bound;                   /* best_depth + 1, read lock-free */
     bool       truncated;
     volatile int stop;                  /* time budget hit: every worker stops */
     double     t_config;
@@ -1183,82 +1193,110 @@ static void snapshot(Snap *s) {
         }
 }
 
-static bool snap_same(const Snap *a, const Snap *b) {
-    return memcmp(a->pos, b->pos, sizeof a->pos) == 0 &&
-           memcmp(a->rot, b->rot, sizeof a->rot) == 0;
+/* The newest placement of a board: ties are compared behind it. */
+static int snap_newest(const Snap *s) {
+    int n = 0;
+    for (int p = 0; p < NUM_PIECES; p++) if (s->order[p] > n) n = s->order[p];
+    return n;
 }
 
-/* Keep ties only when they differ behind the last --tie_depth complete chain
-   levels: cosmetic last-level variants are dropped. */
-static bool best_is_new(const RhShared *sh, const Snap *s) {
-    uint16_t newest_s = 0;
-    for (int p = 0; p < NUM_PIECES; p++) if (s->order[p] > newest_s) newest_s = s->order[p];
-    uint64_t separation = (uint64_t)g_tie_depth * (uint64_t)RH->W;
-    int cut_s = separation > (uint64_t)INT_MAX ? INT_MIN : (int)newest_s - (int)separation;
-    for (uint32_t k = 0; k < sh->best_n; k++) {
-        const Snap *b = &sh->best[k];
-        if (snap_same(s, b)) return false;
-        uint16_t newest_b = 0;
-        for (int p = 0; p < NUM_PIECES; p++) if (b->order[p] > newest_b) newest_b = b->order[p];
-        int cut_b = separation > (uint64_t)INT_MAX ? INT_MIN : (int)newest_b - (int)separation;
-        bool deep = false;
-        for (int p = 0; p < NUM_PIECES && !deep; p++) {
-            if (s->pos[p] == b->pos[p] && s->rot[p] == b->rot[p]) continue;
-            if ((s->pos[p] != 999 && (int)s->order[p] <= cut_s) ||
-                (b->pos[p] != 999 && (int)b->order[p] <= cut_b))
-                deep = true;
-        }
-        if (!deep) return false;
+/* Two ties are apart when they differ somewhere behind the last --tie_depth
+   chain levels of either: last-level variants are not. */
+static bool ties_apart(const Snap *a, int newest_a, const Snap *b, int newest_b) {
+    long sep = (long)g_tie_depth * RH->W;
+    long cut_a = newest_a - sep, cut_b = newest_b - sep;
+    for (int p = 0; p < NUM_PIECES; p++) {
+        if (a->pos[p] == b->pos[p] && a->rot[p] == b->rot[p]) continue;
+        if ((a->pos[p] != 999 && a->order[p] <= cut_a) ||
+            (b->pos[p] != 999 && b->order[p] <= cut_b)) return true;
     }
-    return true;
+    return false;
 }
 
-/* Can a board of `depth` pieces still change the result? No when it is below
-   the deepest found, or ties it while --ties boards are already kept. Read
-   without the lock: a stale bound is an older, lower one, which only prunes
-   less. */
+/* Pieces placed differently (cell or spin): the diversity distance. */
+static int snap_distance(const Snap *a, const Snap *b) {
+    int d = 0;
+    for (int p = 0; p < NUM_PIECES; p++) d += a->pos[p] != b->pos[p] || a->rot[p] != b->rot[p];
+    return d;
+}
+
+/* Can a board of `depth` pieces still change the result? Only when it reaches
+   the deepest found: every tie there is counted. Read without the lock: a
+   stale bound is an older, lower one, which only prunes less. */
 static inline bool cannot_help(int depth) {
     uint64_t b;
     #pragma omp atomic read
     b = RH->sh->bound;
-    int best = (int)(b >> 1) - 1;
-    return depth < best || (depth == best && (b & 1));
+    return depth < (int)b - 1;
 }
 
-static void sh_reset(RhShared *sh) {
-    sh->best_n = 0; sh->best_depth = -1; sh->bound = 0;
+static void sh_reset(RhShared *sh, uint64_t seed) {
+    sh->best_n = 0; sh->best_depth = -1; sh->bound = 0; sh->found = 0;
+    sh->rng = seed | 1;
     sh->truncated = false; sh->stop = 0;
+    if (sh->best_cap < g_tie_pool) {
+        sh->best_cap = g_tie_pool;
+        sh->best = xrealloc(sh->best, sh->best_cap * sizeof(Snap));
+    }
 }
 
-/* Offer the current board as the furthest reached. Cheap from every dead end:
-   in the common case one atomic read decides. */
-static bool offer_board(void) {
-    if (cannot_help(RH->n_placed)) return false;
+/* Offer the current board as the furthest reached. Every board at the deepest
+   reach is counted; the first g_tie_pool are kept, later ones replace a random
+   kept one (reservoir sampling), so the pool is a uniform sample of them all. */
+static void offer_board(void) {
+    if (cannot_help(RH->n_placed)) return;
     RhShared *sh = RH->sh;
-    Snap s; snapshot(&s);
-    bool ok = false;
     omp_set_lock(&sh->lock);
     if (RH->n_placed > sh->best_depth) {
-        sh->best_n = 0; sh->best_depth = RH->n_placed;
+        sh->best_n = 0; sh->found = 0; sh->best_depth = RH->n_placed;
+        __atomic_store_n(&sh->bound, (uint64_t)(sh->best_depth + 1), __ATOMIC_RELAXED);
         int gain = RH->n_placed - RH->input_placed;
         #pragma omp critical(gain)
         if (gain > g_best_gain) g_best_gain = gain;
     }
-    if (RH->n_placed == sh->best_depth && sh->best_n < g_ties && best_is_new(sh, &s)) {
-        if (sh->best_n == sh->best_cap) {
-            sh->best_cap = sh->best_cap ? sh->best_cap*2 : 8;
-            sh->best = xrealloc(sh->best, sh->best_cap * sizeof(Snap));
+    if (RH->n_placed == sh->best_depth) {
+        uint64_t k = sh->found++;
+        uint64_t slot = k;
+        if (k >= g_tie_pool) {
+            sh->rng ^= sh->rng << 13; sh->rng ^= sh->rng >> 7; sh->rng ^= sh->rng << 17;
+            slot = sh->rng % (k + 1);
         }
-        sh->best[sh->best_n++] = s;
-        ok = true;
+        if (slot < g_tie_pool) {
+            snapshot(&sh->best[slot]);
+            if (slot == sh->best_n) sh->best_n++;
+        }
     }
-    uint64_t nb = ((uint64_t)(sh->best_depth + 1) << 1) | (sh->best_n >= g_ties ? 1u : 0u);
-    __atomic_store_n(&sh->bound, nb, __ATOMIC_RELAXED);
     omp_unset_lock(&sh->lock);
-    return ok;
 }
 
-/* -- Strip search ---------------------------------------------------------- */
+/* Pick up to --ties diverse boards from the pool: the first found, then each
+   time the board farthest (most pieces placed differently) from those picked,
+   among the boards apart from all of them by --tie_depth. Returns how many
+   picks were possible (the ties apart); picks[] holds the first `want`. */
+static uint32_t select_ties(const Snap *pool, uint32_t n, uint32_t want, uint32_t *picks) {
+    if (!n) return 0;
+    int *mind = xmalloc(n * sizeof *mind), *newest = xmalloc(n * sizeof *newest);
+    bool *ok = xmalloc(n * sizeof *ok);
+    for (uint32_t i = 0; i < n; i++) { mind[i] = INT_MAX; ok[i] = true; newest[i] = snap_newest(&pool[i]); }
+    uint32_t got = 0, pick = 0;
+    for (;;) {
+        if (got < want) picks[got] = pick;
+        got++;
+        ok[pick] = false;
+        long far = -1; uint32_t next = 0;
+        for (uint32_t i = 0; i < n; i++) {
+            if (!ok[i]) continue;
+            if (!ties_apart(&pool[i], newest[i], &pool[pick], newest[pick])) { ok[i] = false; continue; }
+            int d = snap_distance(&pool[i], &pool[pick]);
+            if (d < mind[i]) mind[i] = d;
+            if (mind[i] > far) { far = mind[i]; next = i; }
+        }
+        if (far < 0) break;
+        pick = next;
+    }
+    free(mind); free(newest); free(ok);
+    return got;
+}
 
 static void run_round(int round);
 
@@ -2338,10 +2376,6 @@ static void ub_arrays(const UBoard *u, int pos[NUM_PIECES], int rot[NUM_PIECES])
     for (int p = 0; p < NUM_PIECES; p++) { pos[p] = u->pos[p]; rot[p] = u->rot[p]; }
 }
 
-static bool ub_same(const UBoard *a, const UBoard *b) {
-    return !memcmp(a->pos, b->pos, sizeof a->pos) && !memcmp(a->rot, b->rot, sizeof a->rot);
-}
-
 /* --hold_band is an immutability promise: a held piece that moved is a bug. */
 static void verify_hold(const Snap *s) {
     if (!RH->hold_active) return;
@@ -2427,7 +2461,7 @@ static void progress_tick(void) {
             done = g_boards_done;
             char b1[32], b2[32];
             double el = now - g_t_start;
-            printf("[progress] %s pass %d: %u/%u boards finished; best gain over a pass start %s%d; "
+            printf("[progress] %s pass %d: %u/%u searches finished; best gain over a pass start %s%d; "
                    "nodes %s (%.0f M/s)\n",
                    fmt_dur(b1, sizeof b1, el), g_pass, done, g_boards_total,
                    g_best_gain == INT_MIN ? "n/a " : g_best_gain >= 0 ? "+" : "",
@@ -2443,33 +2477,73 @@ static void progress_tick(void) {
 enum { ST_DONE, ST_BUDGET, ST_STOPPED, ST_SKIP, ST_DUP };
 static const char *k_status[] = { "DONE", "BUDGET", "STOPPED", "SKIP", "DUP" };
 
+/* An input board. */
 typedef struct {
     uint32_t line;
     char     id[96];
     char     bad[160];                  /* set when the row is not a board */
-    UBoard   input, cur;                /* cur: the board the next pass starts from */
-    UBoard  *pool; uint32_t pool_n;     /* boards at the deepest reach so far */
-    int      best;                      /* pieces of the pool's boards, -1 = none */
-    int      no_gain;
-    bool     final, searched;
-    int      start_rounds;              /* config of the last search, for the summary */
-    uint32_t written;
+    UBoard   input;
+    int      best;                      /* deepest board written, -1 = none */
+    int      reach;                     /* deepest board reached, -1 = none */
+    uint32_t written, searches;
+    bool     searched;                  /* pass 1 searched it (not SKIP or DUP) */
+} Line;
+
+/* One search: an input board in pass 1, and in each later pass one tie of a
+   search of the pass before. path names the tie it starts from ("3-1": tie 1
+   of the pass-2 search from pass-1 tie 3); a written tie appends its index. */
+#define PATH_LEN 96
+typedef struct {
+    uint32_t li;                        /* index into g_lines */
+    int      pass;
+    char     path[PATH_LEN];
+    UBoard   cur;                       /* the start board */
+    UBoard  *ties; uint32_t n_ties;     /* result: its ties, or the start board */
+    bool     ties_are_cur;              /* the result is the start board itself */
+    int      no_gain;                   /* passes in a row without a gain */
+    bool     ran, leaf, written;
 } Job;
 
+static Line    *g_lines = NULL;
+static uint32_t g_nlines = 0;
 static Job     *g_jobs = NULL;
-static uint32_t g_njobs = 0;
-static uint32_t g_ties_pool = 1;        /* pool capacity per board */
+static uint32_t g_njobs = 0, g_jobs_cap = 0;
 
-static void write_row(const Job *j, const UBoard *u, uint32_t k) {
-    char id[192];
-    if (o_passes > 1) snprintf(id, sizeof id, "%s_%up%u%c%u", j->id, j->line, u->pass, u->tag, k);
-    else              snprintf(id, sizeof id, "%s_%u%c%u", j->id, j->line, u->tag, k);
+/* Ties found per search, for the summary. */
+static uint64_t *g_found = NULL; static uint32_t *g_apart = NULL;
+static uint32_t g_nfound = 0, g_found_cap = 0, g_apart_over = 0;
+
+static Job *job_new(void) {
+    if (g_njobs == g_jobs_cap) {
+        g_jobs_cap = g_jobs_cap ? g_jobs_cap * 2 : 256;
+        g_jobs = xrealloc(g_jobs, (size_t)g_jobs_cap * sizeof(Job));
+    }
+    Job *j = &g_jobs[g_njobs++];
+    memset(j, 0, sizeof *j);
+    return j;
+}
+
+/* The path of result k of a job: the job's own when the result is its start. */
+static void tie_path(const Job *j, uint32_t k, char out[PATH_LEN]) {
+    int n;
+    if (j->ties_are_cur) n = snprintf(out, PATH_LEN, "%s", j->path);
+    else if (j->path[0]) n = snprintf(out, PATH_LEN, "%s-%u", j->path, k + 1);
+    else n = snprintf(out, PATH_LEN, "%u", k + 1);
+    if (n < 0 || n >= PATH_LEN) fatal("board path too long (lower --passes or --ties)");
+}
+
+static void write_row(Line *L, const char *path, const UBoard *u) {
+    char id[256];
+    if (o_passes > 1) snprintf(id, sizeof id, "%s_%up%u%c%s", L->id, L->line, u->pass, u->tag, path);
+    else              snprintf(id, sizeof id, "%s_%u%c%s", L->id, L->line, u->tag, path);
     fprintf(g_out_fp, "%s, %d", id, u->score);
     for (int i = 0; i < NUM_PIECES; i++) fprintf(g_out_fp, ", %d", u->pos[i]);
     for (int i = 0; i < NUM_PIECES; i++) fprintf(g_out_fp, ", %d", u->rot[i]);
     fputc('\n', g_out_fp);
     #pragma omp atomic
     g_emitted++;
+    L->written++;
+    if (u->placed > L->best) L->best = u->placed;
     switch (u->tag) {
         case 's': g_stats.emit_solved++; break;
         case 'j': g_stats.emit_joined++; break;
@@ -2479,21 +2553,22 @@ static void write_row(const Job *j, const UBoard *u, uint32_t k) {
     if (u->placed > g_stats.best_placed ||
         (u->placed == g_stats.best_placed && u->score > g_stats.best_score)) {
         g_stats.best_placed = u->placed; g_stats.best_score = u->score;
-        g_stats.best_line = j->line;
+        g_stats.best_line = L->line;
         snprintf(g_stats.best_id, sizeof g_stats.best_id, "%s", id);
     }
 }
 
-/* A board is final: greedy fill if asked, then write its pool. Runs on the
-   thread of its last pass (RH is that thread's context). */
-static void finish_job(Job *j) {
-    if (j->final && j->written) return;
-    j->final = true;
+/* A job's result is final: write it, plus a greedy fill of its first board
+   when --breaks asks. The fill runs on the calling thread's context, which
+   still holds this job's pass. */
+static void write_job(Job *j, bool can_fill) {
+    if (j->written || !j->n_ties) { j->written = true; return; }
+    j->written = true;
+    Line *L = &g_lines[j->li];
     UBoard fill; bool have_fill = false; int fill_spent = -1;
-    if (g_max_breaks > 0 && j->searched) {
-        const UBoard *b = j->pool_n ? &j->pool[0] : &j->cur;
+    if (g_max_breaks > 0 && can_fill) {
         int pos[NUM_PIECES], rot[NUM_PIECES];
-        ub_arrays(b, pos, rot);
+        ub_arrays(&j->ties[0], pos, rot);
         if (g_reverse) mirror_line(pos, rot);
         Snap s; memset(&s, 0, sizeof s);
         for (int p = 0; p < NUM_PIECES; p++) { s.pos[p] = pos[p]; s.rot[p] = rot[p]; if (pos[p] != 999) s.placed++; }
@@ -2503,39 +2578,30 @@ static void finish_job(Job *j) {
         if (fill_spent <= g_max_breaks) {
             Snap f; snapshot(&f);
             snap_to_user(&f, &fill);
-            fill.tag = 'f'; fill.pass = (uint8_t)g_pass;
+            fill.tag = 'f'; fill.pass = (uint8_t)j->pass;
             have_fill = true;
         }
     }
     #pragma omp critical(report)
     {
-        uint32_t k = 0;
-        for (; k < j->pool_n; k++) {
+        char path[PATH_LEN];
+        for (uint32_t k = 0; k < j->n_ties; k++) {
             if (g_max_boards > 0 && g_emitted >= g_max_boards) break;
-            write_row(j, &j->pool[k], k + 1);
+            tie_path(j, k, path);
+            write_row(L, path, &j->ties[k]);
         }
-        j->written = k;
         if (have_fill && (!g_max_boards || g_emitted < g_max_boards)) {
-            write_row(j, &fill, 1);
-            j->written++;
+            tie_path(j, 0, path);
+            write_row(L, path, &fill);
         }
         fflush(g_out_fp);
-        if (j->searched) {
-            int fin = j->pool_n ? j->best : -1;
-            if (fin < 0 || fin < j->input.placed) g_stats.gain_neg++;
-            else if (fin == j->input.placed) g_stats.gain_zero++;
-            else g_stats.gain_pos++;
-        }
-        if (g_max_breaks > 0 && j->searched)
-            printf("[fill] line=%u id=%s breaks=%d %s\n", j->line, j->id, fill_spent,
+        if (g_max_breaks > 0 && can_fill) {
+            printf("[fill] line=%u id=%s%s%s breaks=%d %s\n", L->line, L->id,
+                   j->path[0] ? " branch=" : "", j->path, fill_spent,
                    have_fill ? "written" : "over --breaks, not written");
-        if (o_passes > 1 && j->searched) {
-            int fin = j->pool_n ? j->best : j->input.placed;
-            printf("[final] line=%u id=%s pieces=%d->%d (%+d) written=%u\n",
-                   j->line, j->id, j->input.placed, fin, fin - j->input.placed, j->written);
         }
     }
-    free(j->pool); j->pool = NULL;
+    free(j->ties); j->ties = NULL;
 }
 
 static int skip_class(const char *why) {
@@ -2545,20 +2611,31 @@ static int skip_class(const char *why) {
     return 3;
 }
 
-/* One pass of one board, on the calling thread's context. */
-static void run_job_pass(Job *j, int pass) {
-    Rh *rh = RH;
-    char passtxt[16] = "";
-    if (o_passes > 1) snprintf(passtxt, sizeof passtxt, " pass=%d", pass);
+/* The result of a later pass that found nothing better is its start board. */
+static void result_is_cur(Job *j) {
+    if (j->pass == 1) return;
+    j->ties = xmalloc(sizeof(UBoard));
+    j->ties[0] = j->cur; j->n_ties = 1; j->ties_are_cur = true;
+}
 
-    if (j->bad[0]) {
+/* One search, on the calling thread's context. */
+static void run_job_pass(Job *j) {
+    Rh *rh = RH;
+    Line *L = &g_lines[j->li];
+    const int pass = j->pass;
+    char passtxt[PATH_LEN + 32] = "";
+    if (o_passes > 1)
+        snprintf(passtxt, sizeof passtxt, " pass=%d%s%s", pass, j->path[0] ? " branch=" : "", j->path);
+    j->ran = true;
+
+    if (L->bad[0]) {
         #pragma omp critical(report)
         {
-            printf("[board] line=%u id=%s%s status=SKIP reason=\"%s\"\n", j->line, j->id, passtxt, j->bad);
+            printf("[board] line=%u id=%s%s status=SKIP reason=\"%s\"\n", L->line, L->id, passtxt, L->bad);
             g_stats.skip++; g_stats.skip_why[3]++;
             g_boards_done++;
         }
-        j->final = true;
+        j->leaf = true;
         return;
     }
 
@@ -2571,60 +2648,68 @@ static void run_job_pass(Job *j, int pass) {
     bool ok = false;
     if (pass == 1) {
         rh->rounds = o_rounds; rh->rotate = o_rotate; rh->hold_band = o_hold_band;
-        ok = load_and_cut(j->line, j->id, pos, rot, o_W);
+        ok = load_and_cut(L->line, L->id, pos, rot, o_W);
     } else {
         if (o_rounds >= 3) {
             rh->rounds = 4; rh->rotate = rotate_for(g_reverse, 4, F); rh->hold_band = false;
-            ok = load_and_cut(j->line, j->id, pos, rot, o_W);
+            ok = load_and_cut(L->line, L->id, pos, rot, o_W);
             if (!ok) snprintf(why4, sizeof why4, "%s", rh->board_reason);
         }
         if (!ok && o_rounds < 4) {
             rh->rounds = o_rounds; rh->rotate = rotate_for(g_reverse, o_rounds, F); rh->hold_band = true;
-            ok = load_and_cut(j->line, j->id, pos, rot, o_W);
+            ok = load_and_cut(L->line, L->id, pos, rot, o_W);
         }
     }
     if (!ok) {
         #pragma omp critical(report)
         {
             printf("[board] line=%u id=%s%s status=SKIP reason=\"%s\"\n",
-                   j->line, j->id, passtxt, rh->board_reason);
+                   L->line, L->id, passtxt, rh->board_reason);
             if (pass == 1) { g_stats.skip++; g_stats.skip_why[skip_class(rh->board_reason)]++; }
             else g_stats.later_skip++;
             g_boards_done++;
         }
-        finish_job(j);
+        result_is_cur(j);
+        j->leaf = true;
+        write_job(j, false);
+        return;
+    }
+
+    /* The same kept region (and pass) as a search already made: same result. */
+    uint64_t key = mix64(mix64(core_hash(), (uint64_t)pass), (uint64_t)(rh->rounds * 8 + rh->rotate));
+    uint32_t prev;
+    #pragma omp critical(dedup)
+    prev = dup_insert(key, (uint32_t)(j - g_jobs));
+    if (prev != UINT32_MAX) {
+        const Job *pj = &g_jobs[prev];
+        #pragma omp critical(report)
+        {
+            printf("[board] line=%u id=%s%s status=DUP reason=\"same kept region as line %u%s%s, "
+                   "which is searched instead\"\n", L->line, L->id, passtxt, g_lines[pj->li].line,
+                   pj->path[0] ? " branch " : "", pj->path);
+            if (pass == 1) g_stats.dup++; else g_stats.later_dup++;
+            if (pass > 1 && j->cur.placed > L->reach) L->reach = j->cur.placed;
+            g_boards_done++;
+        }
+        j->leaf = true;
         return;
     }
     if (pass == 1) {
-        uint64_t key = core_hash();
-        uint32_t prev;
-        #pragma omp critical(dedup)
-        prev = dup_insert(key, j->line);
-        if (prev != UINT32_MAX) {
-            #pragma omp critical(report)
-            {
-                printf("[board] line=%u id=%s%s status=DUP reason=\"same kept region as line %u, "
-                       "which is searched instead\"\n", j->line, j->id, passtxt, prev);
-                g_stats.dup++;
-                g_boards_done++;
-            }
-            j->final = true;
-            return;
-        }
-        j->searched = true;
+        L->searched = true;
         #pragma omp atomic
         g_stats.searched++;
-    } else if (rh->rounds == 4) {
-        #pragma omp atomic
-        g_stats.rounds4++;
     } else {
-        #pragma omp atomic
-        g_stats.hold_passes++;
+        if (rh->rounds == 4) {
+            #pragma omp atomic
+            g_stats.rounds4++;
+        } else {
+            #pragma omp atomic
+            g_stats.hold_passes++;
+        }
     }
-    j->start_rounds = rh->rounds;
     if (g_verbose && why4[0])
-        printf("[pass] line=%u pass=%d rounds=4 unusable (%s); rounds=%d with --hold_band\n",
-               j->line, pass, why4, rh->rounds);
+        printf("[pass] line=%u pass=%d%s%s rounds=4 unusable (%s); rounds=%d with --hold_band\n",
+               L->line, pass, j->path[0] ? " branch=" : "", j->path, why4, rh->rounds);
 
     /* The database: every piece but the kept ones, reused while that set holds. */
     uint64_t ex[4];
@@ -2636,14 +2721,14 @@ static void run_job_pass(Job *j, int pass) {
     double db_sec = omp_get_wtime() - t0;
     if (g_verbose)
         printf("[db] line=%u W=%d reuse=%d records=%" PRIu64 " cells=%" PRIu64 " bytes=%.2fGB sec=%.2f\n",
-               j->line, rh->W, reuse ? 1 : 0, d->records, d->used_cells,
+               L->line, rh->W, reuse ? 1 : 0, d->records, d->used_cells,
                (double)(d->bytes + d->succ_bytes + d->pids_bytes) / 1e9, db_sec);
     if (g_verbose && rh->hold_band && !rh->hold_active && rh->hold_reason[0] && pass > 1)
-        printf("[hold] line=%u note=\"%s\"\n", j->line, rh->hold_reason);
+        printf("[hold] line=%u note=\"%s\"\n", L->line, rh->hold_reason);
 
     /* The search. */
     RhShared *sh = rh->sh;
-    sh_reset(sh);
+    sh_reset(sh, mix64(mix64(key, L->line), 0x5eed));
     memset(&rh->ct, 0, sizeof rh->ct);
     rh->nodes = rh->nodes_flushed = 0; rh->tick = 0; rh->stop_now = false;
     memset(rh->verbose_seen, 0, sizeof rh->verbose_seen);
@@ -2662,36 +2747,29 @@ static void run_job_pass(Job *j, int pass) {
     }
     int status = !sh->truncated ? ST_DONE : run_stopped() ? ST_STOPPED : ST_BUDGET;
 
-    /* Results: the tied boards at the deepest reach, past the kept region. */
+    /* Results: the most diverse ties at the deepest reach, past the kept region. */
     int got = sh->best_depth;
-    UBoard *cand = sh->best_n ? xmalloc(sh->best_n * sizeof(UBoard)) : NULL;
-    uint32_t nc = 0;
-    for (uint32_t k = 0; k < sh->best_n; k++) {
-        const Snap *s = &sh->best[k];
-        verify_hold(s);
-        if (s->placed <= rh->base_kept) continue;
-        UBoard *u = &cand[nc++];
-        snap_to_user(s, u);
-        u->pass = (uint8_t)pass;
-        u->tag = u->placed == NUM_PIECES ? 's' : (u->breaks > 0 && rh->hold_active) ? 'j' : 'd';
-    }
-    const int prev = j->best > j->input.placed ? j->best : j->input.placed;
-    if (nc) {
-        if (got > j->best) {
-            if (!j->pool) j->pool = xmalloc(g_ties_pool * sizeof(UBoard));
-            j->pool_n = 0; j->best = got;
+    uint32_t pool_n = got > rh->base_kept ? sh->best_n : 0;
+    uint64_t found = pool_n ? sh->found : 0;
+    uint32_t *picks = xmalloc((g_ties ? g_ties : 1) * sizeof *picks);
+    uint32_t apart = select_ties(sh->best, pool_n, g_ties, picks);
+    uint32_t nc = apart < g_ties ? apart : g_ties;
+    if (nc && got >= start_placed) {
+        j->ties = xmalloc(nc * sizeof(UBoard)); j->n_ties = nc;
+        for (uint32_t k = 0; k < nc; k++) {
+            const Snap *s = &sh->best[picks[k]];
+            verify_hold(s);
+            UBoard *u = &j->ties[k];
+            snap_to_user(s, u);
+            u->pass = (uint8_t)pass;
+            u->tag = u->placed == NUM_PIECES ? 's' : (u->breaks > 0 && rh->hold_active) ? 'j' : 'd';
         }
-        if (got == j->best)
-            for (uint32_t k = 0; k < nc && j->pool_n < g_ties_pool; k++) {
-                bool dup = false;
-                for (uint32_t q = 0; q < j->pool_n && !dup; q++) dup = ub_same(&j->pool[q], &cand[k]);
-                if (!dup) j->pool[j->pool_n++] = cand[k];
-            }
-        if (got >= j->cur.placed) j->cur = cand[0];
+    } else {
+        result_is_cur(j);
     }
-    bool gained = nc && got > prev;
+    free(picks);
+    bool gained = nc && got > start_placed;
     j->no_gain = gained ? 0 : j->no_gain + 1;
-    free(cand);
 
     /* Why a pass fell short of its start: the first round that never completed. */
     char why[200] = "";
@@ -2711,7 +2789,7 @@ static void run_job_pass(Job *j, int pass) {
         }
     }
 
-    bool final_now = pass >= o_passes || j->no_gain >= 2 || status == ST_STOPPED;
+    j->leaf = pass >= o_passes || j->no_gain >= 2 || status == ST_STOPPED || !j->n_ties;
     char sp[64]; spiral_text(g_reverse, rh->rotate, rh->rounds, true, sp, sizeof sp);
     char hold[32] = "";
     if (rh->hold_band)
@@ -2722,9 +2800,10 @@ static void run_job_pass(Job *j, int pass) {
     double osec = rh->ct.oracle_sec;
     #pragma omp critical(report)
     {
-        printf("[board] line=%u id=%s%s status=%s pieces=%d->%d (%+d) ties=%u spiral=%s W=%d%s sec=%.1f",
-               j->line, j->id, passtxt, k_status[status], start_placed, got, got - start_placed,
-               nc, sp, rh->W, hold, sec);
+        printf("[board] line=%u id=%s%s status=%s pieces=%d->%d (%+d) ties=%u apart=%u%s found=%" PRIu64
+               " spiral=%s W=%d%s sec=%.1f",
+               L->line, L->id, passtxt, k_status[status], start_placed, got, got - start_placed,
+               nc, apart, found > pool_n ? "+" : "", found, sp, rh->W, hold, sec);
         if (why[0]) printf(" why=\"%s\"", why);
         printf("\n");
         if (g_verbose) {
@@ -2732,13 +2811,24 @@ static void run_job_pass(Job *j, int pass) {
             for (int r = 1; r <= MAX_ROUNDS; r++) evals += rh->rd[r].oc.evals;
             char b1[32], b2[32];
             printf("[result] line=%u%s kept=%d nodes=%s db=%.2fs oracle_states=%s "
-                   "strips(entered/completed)=", j->line, passtxt, rh->base_kept,
+                   "strips(entered/completed)=", L->line, passtxt, rh->base_kept,
                    fmt_cnt(b1, sizeof b1, rh->nodes), db_sec, fmt_cnt(b2, sizeof b2, evals - evals0));
             for (int r = 1; r <= rh->rounds; r++)
                 printf("%s%u/%u", r == 1 ? "" : ",", rh->ct.strips[r], rh->ct.done[r]);
             printf("\n");
         }
         fflush(stdout);
+        if (found) {
+            if (g_nfound == g_found_cap) {
+                g_found_cap = g_found_cap ? g_found_cap * 2 : 1024;
+                g_found = xrealloc(g_found, g_found_cap * sizeof *g_found);
+                g_apart = xrealloc(g_apart, g_found_cap * sizeof *g_apart);
+            }
+            g_found[g_nfound] = found; g_apart[g_nfound++] = apart;
+            if (apart > g_ties) g_apart_over++;
+        }
+        L->searches++;
+        if (j->n_ties && j->ties[0].placed > L->reach) L->reach = j->ties[0].placed;
         g_stats.nodes += rh->nodes;
         g_stats.db_sec += db_sec; g_stats.oracle_sec += osec; g_stats.search_sec += sec;
         if (status == ST_DONE) g_stats.done++;
@@ -2747,7 +2837,7 @@ static void run_job_pass(Job *j, int pass) {
         if (stuck) g_stats.stuck_round[stuck]++;
         g_boards_done++;
     }
-    if (final_now) finish_job(j);
+    if (j->leaf) write_job(j, true);
 }
 
 /* Seed space of a pass: --cw works on the mirrored seed. Everything derived from
@@ -2765,19 +2855,39 @@ static void set_direction(bool rev) {
     g_dir_ready = true;
 }
 
+/* Each result board of an unfinished search of the pass before starts a search
+   of this pass. */
+static void spawn_children(int pass) {
+    uint32_t n = g_njobs;
+    for (uint32_t i = 0; i < n; i++) {
+        if (g_jobs[i].pass != pass - 1 || !g_jobs[i].ran || g_jobs[i].leaf) continue;
+        for (uint32_t k = 0; k < g_jobs[i].n_ties; k++) {
+            Job *c = job_new();                 /* may move g_jobs */
+            const Job *p = &g_jobs[i];
+            c->li = p->li; c->pass = pass; c->no_gain = p->no_gain;
+            c->cur = p->ties[k];
+            tie_path(p, k, c->path);
+        }
+        free(g_jobs[i].ties); g_jobs[i].ties = NULL; g_jobs[i].n_ties = 0;
+        g_jobs[i].written = true;           /* handed on to its children */
+    }
+}
+
 static void run_pass(int pass) {
+    if (run_stopped()) return;
+    if (pass > 1) spawn_children(pass);
     uint32_t *act = xmalloc((g_njobs ? g_njobs : 1) * sizeof *act), n = 0;
-    for (uint32_t i = 0; i < g_njobs; i++) if (!g_jobs[i].final) act[n++] = i;
-    if (!n || run_stopped()) { free(act); return; }
+    for (uint32_t i = 0; i < g_njobs; i++) if (g_jobs[i].pass == pass && !g_jobs[i].ran) act[n++] = i;
+    if (!n) { free(act); return; }
     g_pass = pass; g_boards_done = 0; g_boards_total = n;
     set_direction(o_reverse ^ ((pass - 1) & 1));
     bool parallel = g_nthreads > 1 && n >= (uint32_t)g_nthreads;
     g_split = !parallel;
     if (o_passes > 1) {
         char b[32];
-        printf("\n[pass] %d of %d: %s, %u board(s), %s (elapsed %s)\n", pass, o_passes,
+        printf("\n[pass] %d of %d: %s, %u search(es), %s (elapsed %s)\n", pass, o_passes,
                g_reverse ? "CW" : "CCW", n,
-               parallel ? "one board per thread" : "boards one at a time, split over the threads",
+               parallel ? "one search per thread" : "searches one at a time, split over the threads",
                fmt_dur(b, sizeof b, omp_get_wtime() - g_t_start));
         fflush(stdout);
     }
@@ -2788,16 +2898,42 @@ static void run_pass(int pass) {
             #pragma omp for schedule(dynamic, 1)
             for (uint32_t i = 0; i < n; i++) {
                 if (run_stopped()) continue;
-                run_job_pass(&g_jobs[act[i]], pass);
+                run_job_pass(&g_jobs[act[i]]);
             }
             RH = NULL;
         }
     } else {
         RH = g_ctx[0];
-        for (uint32_t i = 0; i < n && !run_stopped(); i++) run_job_pass(&g_jobs[act[i]], pass);
+        for (uint32_t i = 0; i < n && !run_stopped(); i++) run_job_pass(&g_jobs[act[i]]);
         RH = NULL;
     }
     free(act);
+}
+
+/* After the last pass (or a stop): every result not yet written is, and each
+   board's line says how far it got. */
+static void finish_run(void) {
+    RH = g_ctx[0];
+    for (uint32_t i = 0; i < g_njobs; i++) {
+        Job *j = &g_jobs[i];
+        if (j->written) continue;
+        if (!j->ran) { if (j->pass > 1) result_is_cur(j); else continue; }
+        write_job(j, false);
+    }
+    RH = NULL;
+    for (uint32_t i = 0; i < g_nlines; i++) {
+        Line *L = &g_lines[i];
+        if (!L->searched) continue;
+        int fin = L->reach;
+        if (fin < 0 || fin < L->input.placed) g_stats.gain_neg++;
+        else if (fin == L->input.placed) g_stats.gain_zero++;
+        else g_stats.gain_pos++;
+        if (o_passes > 1)
+            printf("[final] line=%u id=%s pieces=%d->%d (%+d) searches=%u written=%u%s\n",
+                   L->line, L->id, L->input.placed, fin < 0 ? L->input.placed : fin,
+                   fin < 0 ? 0 : fin - L->input.placed, L->searches, L->written,
+                   L->written ? "" : " (its searches repeat other boards' searches, written there)");
+    }
 }
 
 /* -- Input ------------------------------------------------------------------- */
@@ -2822,43 +2958,46 @@ static uint32_t read_jobs(const char *path, uint32_t *data_rows) {
     FILE *f = fopen(path, "r");
     if (!f) fatal("cannot open boards CSV %s: %s", path, strerror(errno));
     char *line = NULL; size_t cap = 0;
-    uint32_t idx = 0, jcap = 0;
+    uint32_t idx = 0, lcap = 0;
     char id[96]; int pos[NUM_PIECES], rot[NUM_PIECES];
     while (read_next_board(f, &line, &cap, &idx, id, pos, rot)) {
         uint32_t li = idx - 1;
         if (li < o_line_first) continue;
         if (o_line_count && li >= o_line_first + o_line_count) continue;
-        if (g_njobs == jcap) { jcap = jcap ? jcap * 2 : 256; g_jobs = xrealloc(g_jobs, jcap * sizeof(Job)); }
-        Job *j = &g_jobs[g_njobs++];
-        memset(j, 0, sizeof *j);
-        j->line = li; j->best = -1;
-        snprintf(j->id, sizeof j->id, "%s", id[0] ? id : "p");
-        for (int p = 0; p < NUM_PIECES && !j->bad[0]; p++) {
+        if (g_nlines == lcap) { lcap = lcap ? lcap * 2 : 256; g_lines = xrealloc(g_lines, lcap * sizeof(Line)); }
+        Line *L = &g_lines[g_nlines++];
+        memset(L, 0, sizeof *L);
+        L->line = li; L->best = L->reach = -1;
+        snprintf(L->id, sizeof L->id, "%s", id[0] ? id : "p");
+        for (int p = 0; p < NUM_PIECES && !L->bad[0]; p++) {
             if (pos[p] == 999) continue;
             if (pos[p] < 0 || pos[p] >= NUM_PIECES || rot[p] < 0 || rot[p] > 3)
-                snprintf(j->bad, sizeof j->bad, "not a board: piece %d has cell %d and spin %d",
+                snprintf(L->bad, sizeof L->bad, "not a board: piece %d has cell %d and spin %d",
                          p, pos[p], rot[p]);
         }
         for (int p = 0; p < NUM_PIECES; p++) {
-            bool ok = !j->bad[0];
-            j->input.pos[p] = (int16_t)(ok ? pos[p] : 999);
-            j->input.rot[p] = (uint8_t)(ok ? rot[p] : 0);
+            bool ok = !L->bad[0];
+            L->input.pos[p] = (int16_t)(ok ? pos[p] : 999);
+            L->input.rot[p] = (uint8_t)(ok ? rot[p] : 0);
         }
-        score_user(&j->input);
-        j->cur = j->input;
     }
     free(line); fclose(f);
     *data_rows = idx;
-    return g_njobs;
+    return g_nlines;
 }
 
 /* -- Summary ------------------------------------------------------------------ */
+
+static int cmp_u64(const void *a, const void *b) {
+    uint64_t x = *(const uint64_t *)a, y = *(const uint64_t *)b;
+    return x < y ? -1 : x > y;
+}
 
 static void print_summary(double wall) {
     char b1[32], b2[32], b3[32], b4[32];
     printf("\n================= run summary =================\n");
     printf("[sum] boards: %u read, %u searched, %u duplicate, %u skipped",
-           g_njobs, g_stats.searched, g_stats.dup, g_stats.skip);
+           g_nlines, g_stats.searched, g_stats.dup, g_stats.skip);
     if (g_stats.skip) {
         static const char *nm[4] = { "kept cell empty", "break in kept region", "piece misfit", "other" };
         printf(" (");
@@ -2871,9 +3010,28 @@ static void print_summary(double wall) {
     printf("[sum] searches: %u done, %u out of time (--time_limit), %u stopped",
            g_stats.done, g_stats.budget, g_stats.stopped);
     if (o_passes > 1)
-        printf("; later passes: %u with 4 rounds, %u with --hold_band, %u unusable",
-               g_stats.rounds4, g_stats.hold_passes, g_stats.later_skip);
+        printf("; later passes: %u with 4 rounds, %u with --hold_band, %u unusable, %u duplicate",
+               g_stats.rounds4, g_stats.hold_passes, g_stats.later_skip, g_stats.later_dup);
     printf("\n");
+    if (o_passes > 1) {
+        uint32_t per[MAX_PASSES + 1] = { 0 };
+        for (uint32_t i = 0; i < g_njobs; i++) if (g_jobs[i].ran) per[g_jobs[i].pass]++;
+        printf("[sum] searches per pass:");
+        for (int p = 1; p <= o_passes; p++) printf(" %d:%u", p, per[p]);
+        printf(" (each later search starts from one tie of the pass before)\n");
+    }
+    if (g_nfound) {
+        uint64_t *f = xmalloc(g_nfound * sizeof *f), *a = xmalloc(g_nfound * sizeof *a);
+        for (uint32_t i = 0; i < g_nfound; i++) { f[i] = g_found[i]; a[i] = g_apart[i]; }
+        qsort(f, g_nfound, sizeof *f, cmp_u64); qsort(a, g_nfound, sizeof *a, cmp_u64);
+        uint32_t m = g_nfound / 2, q = (uint32_t)(0.9 * (g_nfound - 1));
+        printf("[sum] ties per search: found median %" PRIu64 ", 90%% %" PRIu64 ", max %" PRIu64
+               "; apart by --tie_depth %u: median %" PRIu64 ", 90%% %" PRIu64 ", max %" PRIu64
+               "; %u of %u searches had more than --ties %u apart\n",
+               f[m], f[q], f[g_nfound - 1], g_tie_depth, a[m], a[q], a[g_nfound - 1],
+               g_apart_over, g_nfound, g_ties);
+        free(f); free(a);
+    }
     if (g_stats.searched)
         printf("[sum] result vs input: %u gained pieces, %u equal, %u fell short\n",
                g_stats.gain_pos, g_stats.gain_zero, g_stats.gain_neg);
@@ -2918,16 +3076,18 @@ static const char *k_usage =
 "  --BL/--BR/--TL/--TR P  pin an input-board corner piece\n"
 "\n"
 "SEARCH\n"
-"  --passes N             N searches per board (default 1). Each later pass starts\n"
-"                         from the deepest board so far, reverses the spiral and\n"
+"  --passes N             passes (default 2; 1 with --stop_row). Each later pass\n"
+"                         searches again from every tie of the pass before (up\n"
+"                         to ties^N boards per input), reverses the spiral and\n"
 "                         keeps the final side: 4 rounds when that shape is\n"
 "                         complete (with --rounds 3), else the same rounds with\n"
-"                         --hold_band. A board stops after 2 passes without gain\n"
-"  --ties N               boards kept and written per board at its deepest reach\n"
-"                         (default 1)\n"
+"                         --hold_band. A branch stops after 2 passes without gain\n"
+"  --ties N               boards kept per search at its deepest reach (default\n"
+"                         1): the first found, then each time the one farthest\n"
+"                         (most pieces placed differently) from those kept\n"
 "  --tie_depth N          kept ties differ at least N chain levels behind the\n"
 "                         newest placement (default 2)\n"
-"  --time_limit S         search seconds per board and pass (default 600; 0=none)\n"
+"  --time_limit S         seconds per search (default 600; 0=none)\n"
 "  --wall_time S          seconds for the whole run (default 0=none)\n"
 "  --max_emitted N        stop after N written boards (default 0=none)\n"
 "  --breaks B             also write the best board greedily completed with\n"
@@ -3078,7 +3238,10 @@ int main(int argc, char **argv) {
         else if (!strcmp(a, "--ccw")) o_reverse = false;
         else if (!strcmp(a, "--stop_row") && i+1 < argc) g_stop_level = cli_int(a, argv[++i]);
         else if (!strcmp(a, "--hold_band")) o_hold_band = true;
-        else if (!strcmp(a, "--passes") && i+1 < argc) o_passes = cli_int(a, argv[++i]);
+        else if (!strcmp(a, "--passes") && i+1 < argc) {
+            o_passes = cli_int(a, argv[++i]);
+            if (o_passes < 1) fatal("--passes must be 1..%d", MAX_PASSES);
+        }
         else if (!strcmp(a, "--breaks") && i+1 < argc) g_max_breaks = cli_int(a, argv[++i]);
         else if (!strcmp(a, "--clue_center")) g_clue_mask |= CLUE_CENTER;
         else if (!strcmp(a, "--clue_corners")) g_clue_mask |= CLUE_CORNERS;
@@ -3098,7 +3261,7 @@ int main(int argc, char **argv) {
     if (o_W && (o_W < 2 || o_W > MAX_W)) fatal("--strip_width must be 0 or 2..%d", MAX_W);
     if (o_rotate < -3 || o_rotate > 3) fatal("--rotate must be -3..3");
     o_rotate = (o_rotate + 4) & 3;
-    if (o_passes < 1 || o_passes > MAX_PASSES) fatal("--passes must be 1..%d", MAX_PASSES);
+    if (o_passes < 0 || o_passes > MAX_PASSES) fatal("--passes must be 1..%d", MAX_PASSES);
     if (g_ties < 1) fatal("--ties must be >= 1");
     if (g_stop_level < -1 || g_stop_level > 15) fatal("--stop_row must be 0..15");
     if (o_hold_band && g_stop_level >= 0)
@@ -3111,7 +3274,8 @@ int main(int argc, char **argv) {
     if (g_max_breaks < 0) fatal("--breaks must be >= 0");
     if (g_config_time_sec < 0.0 || g_max_wall_sec < 0.0) fatal("time limits must be non-negative");
     if (nthreads < 0) fatal("--threads must be >= 0");
-    g_ties_pool = g_ties;
+    if (!o_passes) o_passes = g_stop_level >= 0 ? 1 : 2;
+    g_tie_pool = g_ties > 256 ? 4 * g_ties : 1024;
 
     omp_set_dynamic(0);
     omp_set_max_active_levels(1);
@@ -3143,9 +3307,9 @@ int main(int argc, char **argv) {
     char wtxt[16];
     if (o_W) snprintf(wtxt, sizeof wtxt, "%d", o_W); else snprintf(wtxt, sizeof wtxt, "auto");
     printf("[cfg] seed_file=%s output=%s\n", seed_path, g_out_path);
-    if (g_njobs)
+    if (g_nlines)
         printf("[cfg] boards=%s: %u data rows, using rows %u..%u (%u board%s)\n", csv_path, data_rows,
-               g_jobs[0].line, g_jobs[g_njobs-1].line, g_njobs, g_njobs == 1 ? "" : "s");
+               g_lines[0].line, g_lines[g_nlines-1].line, g_nlines, g_nlines == 1 ? "" : "s");
     else
         printf("[cfg] boards=%s: %u data rows, none selected by --start_row %u\n", csv_path,
                data_rows, o_line_first);
@@ -3153,14 +3317,16 @@ int main(int argc, char **argv) {
            o_rotate == 3 ? -1 : o_rotate, wtxt, o_hold_band ? "on" : "off");
     if (g_stop_level >= 0) printf("%d\n", g_stop_level); else printf("none (deepest reach)\n");
     if (o_passes > 1)
-        printf("[cfg] passes=%d: each later pass reverses the spiral from the deepest board so far "
-               "and ends on %s again (%s); a board stops after 2 passes without a gain\n",
+        printf("[cfg] passes=%d: each later pass searches again from every tie of the pass before "
+               "(up to ties^passes boards per input), reverses the spiral and ends on %s again (%s); "
+               "a branch stops after 2 passes without a gain\n",
                o_passes, side_text(o_reverse, o_rotate, o_rounds),
                o_rounds == 4 ? "4 rounds" : o_rounds == 3
                    ? "4 rounds when that shape is complete, else 3 rounds with --hold_band"
                    : "the same rounds with --hold_band");
-    printf("[cfg] ties=%u tie_depth=%u breaks=%d time_limit=", g_ties, g_tie_depth, g_max_breaks);
-    if (g_config_time_sec > 0) printf("%gs per board and pass", g_config_time_sec); else printf("none");
+    printf("[cfg] ties=%u per search, the most different of up to %u sampled; tie_depth=%u breaks=%d time_limit=",
+           g_ties, g_tie_pool, g_tie_depth, g_max_breaks);
+    if (g_config_time_sec > 0) printf("%gs per search", g_config_time_sec); else printf("none");
     printf(" wall_time=");
     if (g_max_wall_sec > 0) printf("%gs", g_max_wall_sec); else printf("none");
     printf(" max_emitted=");
@@ -3182,7 +3348,11 @@ int main(int argc, char **argv) {
         if (g_pin_corner[k] >= 0 &&
             (g_pin_corner[k] >= NUM_PIECES || rh_zero_count(g_pin_corner[k]) != 2))
             fatal("--%s %d is not a corner piece", k_corner_name[k], g_pin_corner[k]);
-    for (uint32_t i = 0; i < g_njobs; i++) score_user(&g_jobs[i].input), g_jobs[i].cur = g_jobs[i].input;
+    for (uint32_t i = 0; i < g_nlines; i++) {
+        score_user(&g_lines[i].input);
+        Job *j = job_new();
+        j->li = i; j->pass = 1; j->cur = g_lines[i].input;
+    }
 
     g_ctx = xmalloc((size_t)g_nthreads * sizeof(Rh *));
     g_wctx = xmalloc((size_t)g_nthreads * sizeof(Rh *));
@@ -3198,10 +3368,7 @@ int main(int argc, char **argv) {
     manifest_add(g_out_path);
 
     for (int pass = 1; pass <= o_passes; pass++) run_pass(pass);
-    RH = g_ctx[0];
-    for (uint32_t i = 0; i < g_njobs; i++)
-        if (!g_jobs[i].final && g_jobs[i].searched) finish_job(&g_jobs[i]);
-    RH = NULL;
+    finish_run();
     if (g_stop) printf("[stop] interrupted: the boards found so far were written\n");
     else if (g_max_wall_sec > 0.0 && omp_get_wtime() - g_t_start >= g_max_wall_sec)
         printf("[stop] --wall_time reached: the boards found so far were written\n");

@@ -291,7 +291,7 @@ echo
 mkdir -p strip
 "$BIN/E555_roundhouse" "$SEED" "$CURRENT" strip/boards.csv \
     --threads "$THREADS" \
-    --rounds "$RH_ROUNDS" --strip_width "$RH_WIDTH" --rotate "$RH_ROTATE" \
+    --rounds "$RH_ROUNDS" --strip_width "$RH_WIDTH" --rotate "$RH_ROTATE" --passes 1 \
     --num_rows "$RH_LINES" --wall_time "$RH_WALL" --print_cmd --verbose "${CLUE_ARG[@]}"
 
 # The output path is chosen here rather than discovered, so the "emitted

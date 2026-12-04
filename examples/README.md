@@ -179,10 +179,12 @@ boards. The run writes up to five CSVs, listed in `$OUT.outputs.txt`.
 ## 06 -- roundhouse both ways
 
 Runs the roundhouse with `--passes` twice, once starting `--ccw` (chain a) and
-once `--cw` (chain b). Each later pass reverses the spiral from the deepest
-board so far and ends on the same side, with 4 rounds when that shape is
-complete, else keeping the far half of that side (`--hold_band`). The tally
-says which first direction reached further. Ids end in `_<line>p<pass><tag><k>`.
+once `--cw` (chain b). Each later pass searches again from every tie of the
+pass before (the `TIES` most different boards of each search), reverses the
+spiral and ends on the same side, with 4 rounds when that shape is complete,
+else keeping the far half of that side (`--hold_band`). The tally says which
+first direction reached further. Ids end in `_<line>p<pass><tag><k>-<k>...`,
+one tie index per pass.
 
 ## 07 -- the whole chain, barebones
 
