@@ -1954,16 +1954,25 @@ Excluding the retained board shrinks it further (a W = 5 three-round core:
 47.8 M records, ~2 s). No `--db_file` is needed.
 
 Dropping the no-reuse rule turns a strip into a layered graph (nodes
-`(level, signature)`, arcs database records). One backward sweep gives which
-signatures can still finish the strip and in how many ways (0.4 s per strip at
-W = 5). A branch whose signature is dead is cut by one bitset test, so a live
-branch can only fail by piece reuse; an empty live set proves the band cannot
-be filled by any pieces, reported as `[round] ... status=COLOR_DEAD level=L`.
-`--verbose` prints the live count per level.
+`(level, signature)`, arcs database records), and reachability in it is an
+exact relaxation: a branch whose signature cannot finish the strip is cut by
+one table lookup, so a live branch can only fail by piece reuse. If no start
+chain is live, no pieces at all fill the band (`--verbose`: `[round] ...
+status=COLOR_DEAD`).
+
+The oracle is evaluated lazily: a state is computed when the search first asks
+for it, depth first, and memoised with a generation per level. A later round is
+entered once per completion of the round before, and only the walls of its
+first levels change between entries, so only those levels are invalidated (the
+closure seed is computed against the pieces kept at the start, a sound
+superset). Every database record also caches its successor signature and piece
+ids, so the search decodes only records that pass both. Measured on 671 row-11
+boards (W = 4, 3 rounds, 4 threads): 39 s against 11 min for the eager-sweep
+version, same depths.
 
 - **Earlier sides** of a multi-round run must finish (the next round needs their
   wall), so they use this endpoint oracle.
-- **The final side** has no such obligation: with no `--stop_row/--stop_after`
+- **The final side** has no such obligation: with no `--stop_row`
   it uses a **depth oracle**, the maximum number of further levels reachable
   when pieces may repeat, and cuts a branch only when that upper bound cannot
   tie the deepest board found. The deepest exact prefix is kept.
@@ -2001,30 +2010,51 @@ returns a complete board or proves none exists for that core and pool.
 frees no new region; it traverses each band the other way, a different search
 over the same cells.
 
-W defaults to 5; `--strip_width 0` picks the narrowest width whose kept region
+W defaults to 4; `--strip_width 0` picks the narrowest width whose kept region
 is complete and break-free (`16 - rows filled` for a board filled in whole rows).
 The centre cells are inside the core at every width, so a centre clue is
 inherited, never placed.
 
-### 7.3 What it writes
+### 7.3 Output, passes and threads
 
-The search is exhaustive and deterministic. A complete board is a solution; an
-exhausted search is a proof that this core admits no break-free refill of these
-bands, unless a budget (`--max_nodes`, `--time_limit`, `--wall_time`,
-`--max_emitted`) stopped it: each input's `[board]` line reports `status=DONE`,
-`BUDGET` or `TARGET` (`--target_ties` reached).
+The search is exhaustive. Each input gets one `[board]` line per pass:
+`status=DONE` (exhausted: a complete board is a solution, otherwise no
+break-free refill of these bands goes further), `BUDGET` (`--time_limit` hit),
+`STOPPED` (`--wall_time`, `--max_emitted` or a signal), `SKIP` with the reason
+the board cannot be cut this way (the kept region, in input coordinates), or
+`DUP` (same kept region as an earlier line). It shows `pieces=before->after`,
+the ties kept, the spiral, and, when a pass fell short of its start,
+`why="no RIGHT strip completes (round 2 of 3) ..."`. The summary counts
+statuses, skip reasons and the rounds that never completed.
 
-Per input board it writes the deepest board reached (most pieces placed);
-`--ties N` keeps up to N at that depth that differ at least `--tie_depth` levels
-behind the newest placement; `--target_ties N` stops an input once N boards
-reach the endpoint. `--breaks B` then fills the rest of the deepest board
-greedily (the backtracker's stuck dive), with at most B mismatches; measured on
-455-457 boards: 48 freed cells refilled for 27-40 breaks, 160 for 48-52.
+Per input it writes the deepest boards reached (most pieces placed): up to
+`--ties N` that differ at least `--tie_depth` levels behind the newest
+placement; a tie is pruned once N are kept. `--breaks B` also writes the best
+board filled greedily (the backtracker's stuck dive) with at most B mismatches;
+measured on 455-457 boards: 48 freed cells refilled for 27-40 breaks, 160 for
+48-52.
+
+**`--passes N`** is a large-neighbourhood search over the border. Each later
+pass starts from the deepest board so far, reverses the spiral and ends on the
+same side: with 4 rounds when that shape is complete (`--rounds 3` only), else
+with the same rounds and `--hold_band`, which keeps what the last pass left in
+the far half of that side and searches the near half up to it. A board stops
+after two passes without a gain. The standing use: row-11 beamer boards with
+`--rotate -1 --rounds 3 --strip_width 4 --passes 4` re-search three sides,
+pulling pieces into the top gap from both directions.
 
 Everything goes to the output CSV (replaced at startup), canonical rows with ids
-`<input-id>_<line><tag><n>`: tag `s` solved, `d` deepest, `j` hold-join,
-`f` break-filled. A break-free partial's score is `480 -` the junctions its
-holes leave open, not a measure of damage. `outputs.txt` is written beside it.
+`<input-id>_<line><tag><n>`, or `<input-id>_<line>p<pass><tag><n>` with
+`--passes`: tag `s` solved, `d` deepest, `j` hold-join (a held half met with a
+mismatched seam), `f` break-filled. A break-free partial's score is `480 -` the
+junctions its holes leave open. `outputs.txt` is written beside it.
+
+Threads: with at least as many boards as threads, each thread searches its own
+board (its own database and oracles); with fewer, boards run one at a time, the
+database and oracle sweeps use every thread, and round 1 is cut into subtrees
+the threads share, with one deepest-board bound. Which ties are kept can then
+depend on thread timing. `--verbose` adds per-round, oracle and database lines,
+a `[result]` line per board and a `[progress]` line every minute.
 
 `--clue_center` only verifies (the centre is in the core); `--clue_corners`
 holds the four corner clues, which the rounds do free, by filtering records and
@@ -2048,21 +2078,20 @@ well short of the top. The useful output is the deepest board, for Stage C.
 | option | default | meaning |
 |---|---|---|
 | `--rounds N` | 3 | 1..4 bands (7.2) |
-| `--strip_width W` | 5 | 2..5; 0 = narrowest usable |
+| `--strip_width W` | 4 | 2..5; 0 = narrowest usable |
 | `--rotate K` | 1 | -3..3 quarter-turns before the cut |
-| `--ccw` / `--cw` | `--ccw` | spiral direction |
+| `--ccw` / `--cw` | `--ccw` | spiral direction (of pass 1) |
 | `--hold_band` | off | rounds 1..3: keep the occupied cells in the half of the final side opposite the traversal and search the other half |
-| `--stop_row R`, `--stop_after N` | -- | stop the final side at frame level R, or after N new levels |
+| `--passes N` | 1 | searches per board, alternating direction (7.3) |
+| `--stop_row R` | -- | stop the final side at frame level R (not with `--hold_band` or `--passes`) |
 | `--BL/--BR/--TL/--TR P` | -- | pin a corner piece by its role on the input board |
-| `--ties N`, `--tie_depth N`, `--target_ties N` | 1, 2, 0 | output volume (7.3) |
+| `--ties N`, `--tie_depth N` | 1, 2 | output volume (7.3) |
 | `--breaks B` | 0 | greedy fill with at most B mismatches |
-| `--max_nodes N`, `--time_limit S` | 0, 600 | per input board |
+| `--time_limit S` | 600 | seconds per board and pass |
 | `--wall_time S`, `--max_emitted N` | 0, 0 | per run |
 | `--clue_center`, `--clue_corners` | off | 7.3 |
-| `--no_transition_cache` | cache on | decode successors on the fly (debug; must give identical output, checked by the gate) |
 | `--start_row N`, `--num_rows N` | 0, 0 = all | input window |
-| `--shard_count N`, `--shard_index I` | 1, 0 | every N-th row of the window, for parallel processes (use different outputs) |
-| `--threads N`, `--verbose`, `--print_cmd` | all, off, off | threads for database and oracle work; the DFS is serial |
+| `--threads N`, `--verbose`, `--print_cmd` | all, off, off | 7.3 |
 
 ---
 

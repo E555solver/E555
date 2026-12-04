@@ -41,7 +41,7 @@ in seconds.
 | `04b_CP-SAT_ender_overnight.sh` | ender | de-duplicate a large corpus and shard it over processes | corpus → ranked boards | OR-Tools, hours |
 | `04c_CP-SAT_ender_elite.sh` | ender | repeated `deep` or `superdeep` passes on a few elite boards | boards → best boards | OR-Tools, hours |
 | `05_backtracker_dives.sh` | backtracker | greedy dives (triage) or exhaustive search (proof) | board (+ mask) → boards | minutes to overnight |
-| `06_roundhouse_both_ways.sh` | roundhouse | two spiral chains per board, one each way | partial → boards | minutes |
+| `06_roundhouse_both_ways.sh` | roundhouse | `--passes`: re-search the border both ways round, from each direction | partial → boards | minutes |
 | `07_barebones_chain.sh` | beamer, finalizer, roundhouse, backtracker | the whole chain in six literal calls | seed → ranked boards | 8 GB RAM, ~15 min |
 | `08_distiller_quickstart.sh` | distiller (+ diver) | distil a corpus to the N boards worth the CP-SAT tail | corpus → N boards + ender command | minutes to hours |
 | `09_backtracker_all_sides.sh` | backtracker | fill break-free as far as possible, from several directions | break-free partials → one board each | minutes |
@@ -130,15 +130,17 @@ unless it reports that a budget stopped it.
 
 | setting | default | meaning |
 |---|---|---|
-| `WIDTH` | 5 | strip width 2..5; 0 = the narrowest that keeps the solved region. Pieces kept at `ROUNDS` 1/2/3: width 3 208/169/130, width 4 192/144/96, width 5 176/121/66 |
+| `WIDTH` | 4 | strip width 2..5; 0 = the narrowest that keeps the solved region. Pieces kept at `ROUNDS` 1/2/3: width 3 208/169/130, width 4 192/144/96, width 5 176/121/66 |
 | `ROUNDS` | 1 | bands freed and refilled in turn (right, top, left for `ROTATE` 0); the cuts nest, so work upward |
 | `ROTATE` | 1 | which side round 1 attacks: 0 right, 1 top, 2 left, 3 or -1 bottom |
 | `TIES` | 1 | boards emitted at the deepest reach |
 | `BREAKS` | 0 | B > 0: also fill the deepest board greedily with at most B mismatches |
 
-Output is one board per input, tagged `s` (solved), `d` (deepest partial) or
-`f` (filled with breaks). A cut that keeps 96 pieces or more exhausts in
-seconds; `ROUNDS=3 WIDTH=5` (66 pieces kept) ends on `MAX_WALL`.
+Output is up to `TIES` boards per input, tagged `s` (solved), `d` (deepest
+partial) or `f` (filled with breaks). The log has one `[board]` line per input:
+`DONE`/`BUDGET` with pieces before and after, `SKIP` with the reason, or `DUP`.
+A cut that keeps 96 pieces or more exhausts in seconds; `ROUNDS=3 WIDTH=5`
+(66 pieces kept) ends on `MAX_WALL`.
 
 ## 04 -- Stage C with CP-SAT (04a, 04b, 04c)
 
@@ -176,11 +178,11 @@ boards. The run writes up to five CSVs, listed in `$OUT.outputs.txt`.
 
 ## 06 -- roundhouse both ways
 
-Runs each board through two chains of two roundhouse passes, `--ccw` then
-`--cw` and `--cw` then `--ccw`, which together cover all four sides. The final
-tally says which direction won. `HOLD=1` makes the second pass keep the half of
-its final side the first left standing. Boards are tagged by pass (`_a1`,
-`_b2`).
+Runs the roundhouse with `--passes` twice, once starting `--ccw` (chain a) and
+once `--cw` (chain b). Each later pass reverses the spiral from the deepest
+board so far and ends on the same side, with 4 rounds when that shape is
+complete, else keeping the far half of that side (`--hold_band`). The tally
+says which first direction reached further. Ids end in `_<line>p<pass><tag><k>`.
 
 ## 07 -- the whole chain, barebones
 
@@ -315,8 +317,8 @@ partial for Stage C.
 
 - **A configuration goes extinct.** An empty candidate pool proves that border
   dead below the current row; the beamer moves on to another.
-- **The roundhouse reports `REFUTED`.** No arrangement of any pieces fills that
-  band; this is a proof, in milliseconds.
+- **A roundhouse `[board]` line says `why="no RIGHT strip completes ..."`.** No
+  arrangement of any pieces fills that band; this is a proof for that cut.
 - **A roundhouse board scores far below its input.** It is break-free by
   construction; the missing points are the junctions its empty cells leave open.
 
