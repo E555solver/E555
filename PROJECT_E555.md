@@ -2058,7 +2058,8 @@ duplicates; 2,225 boards written, two thirds at their line's best depth); with
 tie each added under 0.1.
 Through the distiller at equal budget the 2,225 boards finished at 463, like
 the raw beamer boards and the old single-line passes, but nine of the top ten
-(the 463 among them) came from a pass-1 tie other than the first. Picking the
+(the 463 among them) came from a pass-1 tie other than the first. The 41,089
+boards of `--tie_depth 0` (10 min to distil) also gave 463, twice. Picking the
 most different ties instead of the first found doubles the gap between the two
 closest of 4 ties (11.7 pieces moved against 5.9).
 
