@@ -2041,7 +2041,10 @@ with the same rounds and `--hold_band`, which keeps what the last pass left in
 the far half of that side and searches the near half up to it. A board stops
 after two passes without a gain. The standing use: row-11 beamer boards with
 `--rotate -1 --rounds 3 --strip_width 4 --passes 4` re-search three sides,
-pulling pieces into the top gap from both directions.
+pulling pieces into the top gap from both directions. Measured on 474 distinct
+row-11 boards (192 pieces): pass 1 adds 8 pieces on average, four passes 14
+(up to 24), in 51 s on 4 threads. Through the distiller at equal budget they
+screen 2-3 points above the raw boards and finished at the same best, 463.
 
 Everything goes to the output CSV (replaced at startup), canonical rows with ids
 `<input-id>_<line><tag><n>`, or `<input-id>_<line>p<pass><tag><n>` with

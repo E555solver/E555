@@ -686,8 +686,8 @@ roundhouse leaves it in the band of its LAST round:
 bash pipeline/topper_sweep.sh INPUT=round_out/strip.csv PRESET=closeB
 ```
 
-Read the DEPTH off the roundhouse's `[emit]` line
-(`60 empty in rows 12..15 x cols 0..14`): a run that stalls a round early leaves
+Read the depth off the roundhouse's `[board]` line (`pieces=192->196`: 60
+cells empty; the viewer shows where): a run that stalls a round early leaves
 part of a second band empty as well, and measured `--rotate 1` holes reached
 rows 0..8, which needs a wider plan than the preset's, e.g.
 `PLAN="B:9:3 B:7:0"`. The last `LOCKED=0` pass must open **every** empty cell:
