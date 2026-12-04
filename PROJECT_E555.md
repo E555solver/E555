@@ -1951,7 +1951,11 @@ Only edge-terminal chains of length W are needed:
 | 2 | 1.4 k | ~2.3 k | trivial | 85 |
 
 Excluding the retained board shrinks it further (a W = 5 three-round core:
-47.8 M records, ~2 s). No `--db_file` is needed.
+47.8 M records, ~2 s). No `--db_file` is needed. The searches of a later pass
+that start from one search's ties keep nearly the same pieces: one database
+excluding the pieces they all keep is built per such family, and each search
+takes its own by filtering it (the same records; at W = 4, 7 ms against 60 ms
+for a build).
 
 Dropping the no-reuse rule turns a strip into a layered graph (nodes
 `(level, signature)`, arcs database records), and reachability in it is an
@@ -2052,9 +2056,9 @@ board). The standing use: row-11 beamer boards with `--rotate -1 --rounds 3
 --strip_width 4 --passes 2 --ties 20` re-search three sides, pulling pieces
 into the top gap from both directions. Measured on 474 distinct row-11 boards
 (192 pieces), 4 threads: pass 1 adds 8 pieces on average (+24 at most), pass 2
-brings it to 14.2 in 40 s (1,371 pass-2 searches, 206 of them duplicates;
+brings it to 14.2 in 31 s (1,371 pass-2 searches, 206 of them duplicates;
 2,225 boards written, two thirds at their line's best depth); with
-`--tie_depth 0`, 14.7 in 82 s (41,089 boards). A third and fourth pass from
+`--tie_depth 0`, 14.7 in 46 s (41,089 boards). A third and fourth pass from
 one tie each added under 0.1.
 Through the distiller at equal budget the 2,225 boards finished at 463, like
 the raw beamer boards and the old single-line passes, but nine of the top ten

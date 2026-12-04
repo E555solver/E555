@@ -42,7 +42,7 @@ bin/E555_roundhouse data/seed_Edge5.txt beam_out/beam_completions_random_11.csv 
   --time_limit 300 --threads 8 --verbose --print_cmd > rh_p4.out 2>&1
 python3 tools/E555_distiller.py rh_out/rh_p4.csv --top 25 --threads 8 --out rh_out/distilled.csv
 
-# 2026-12-04 -- roundhouse LNS in 2 passes: pass 2 re-searches from each of the 20 most different pass-1 ties (474 row-11 boards: +14.2 pieces on average in 40 s on 4 threads; read the "ties per search" summary line to set --ties), then distil.
+# 2026-12-04 -- roundhouse LNS in 2 passes: pass 2 re-searches from each of the 20 most different pass-1 ties (474 row-11 boards: +14.2 pieces on average in 31 s on 4 threads; read the "ties per search" summary line to set --ties), then distil.
 bin/E555_roundhouse data/seed_Edge5.txt beam_out/beam_completions_random_11.csv rh_out/rh.csv \
   --rotate -1 --rounds 3 --strip_width 4 --passes 2 --ties 20 --clue_center \
   --time_limit 300 --threads 8 --verbose --print_cmd > rh.out 2>&1

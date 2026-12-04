@@ -159,6 +159,7 @@ static struct {
     uint32_t stuck_round[NRD];      /* pass ended without completing round r */
     uint32_t skip_why[4];           /* empty cell, break, misfit, other */
     uint32_t rounds4, hold_passes, later_dup;  /* later passes: 4-round shape, held band, DUP */
+    uint32_t db_how[4];             /* databases reused, built, filtered, family built */
     uint64_t nodes;
     uint64_t emit_solved, emit_deepest, emit_joined, emit_filled;
     double   db_sec, oracle_sec, search_sec;
@@ -324,6 +325,8 @@ typedef struct Rh {
     Snap      input_snap;
     RoundState rd[NRD];
     RhDb     *db;
+    RhDb     *base;                     /* the family's shared database */
+    uint32_t  base_fam;
     RhShared *sh;
     RhShared  sh_own;
     BoardCount ct;
@@ -820,6 +823,90 @@ static void build_chain_db(RhDb *d, int W, const uint64_t exclude[4]) {
     }
     d->used_cells = cells;
     d->bytes = bytes;
+    #pragma omp atomic capture
+    d->gen = ++g_board_serial_seq;
+    d->ready = true;
+}
+
+/* A database for a larger excluded set, taken from one already built: the
+ * records of `b` whose pieces are all outside `ex`, in the same order. Every
+ * record caches its piece ids, so this is one sequential pass with no
+ * enumeration, sort or decode, and the result equals build_chain_db(d, b->W,
+ * ex) whenever b->exclude is a subset of ex. Records that do not decode are
+ * kept, as a build keeps them; every reader skips them. The buffers stay
+ * mapped from one call to the next, sized for `b`: fresh pages would cost
+ * more than the copy. */
+static inline void copy_small(uint8_t *dst, const uint8_t *src, int n) {
+    switch (n) {
+        case 1: dst[0] = src[0]; break;
+        case 2: memcpy(dst, src, 2); break;
+        case 3: memcpy(dst, src, 3); break;
+        case 4: memcpy(dst, src, 4); break;
+        case 5: memcpy(dst, src, 5); break;
+        default: memcpy(dst, src, (size_t)n); break;
+    }
+}
+
+static void derive_chain_db(RhDb *d, const RhDb *b, const uint64_t ex[4]) {
+    const int W = b->W, rb = b->rec_bytes;
+    if (!d->cells || d->ncell != b->ncell || d->W != W) {
+        db_free(d);
+        d->cells = xmalloc(b->ncell * sizeof(Cell *));
+        d->rec_off = xmalloc(((size_t)b->ncell + 1u) * sizeof(uint32_t));
+    }
+    if (b->bytes > d->arena_bytes) {
+        if (d->arena) munmap(d->arena, d->arena_bytes);
+        d->arena = arena_map(b->bytes); d->arena_bytes = b->bytes;
+    }
+    if (b->records * sizeof(uint32_t) > d->succ_bytes) {
+        if (d->succ) munmap(d->succ, d->succ_bytes);
+        d->succ_bytes = b->records * sizeof(uint32_t); d->succ = arena_map(d->succ_bytes);
+    }
+    if (b->records * (uint64_t)W > d->pids_bytes) {
+        if (d->pids) munmap(d->pids, d->pids_bytes);
+        d->pids_bytes = b->records * (uint64_t)W; d->pids = arena_map(d->pids_bytes);
+    }
+    d->W = W; d->nsig = b->nsig; d->ncell = b->ncell;
+    d->lb_bits = b->lb_bits; d->term_bits = b->term_bits; d->rec_bytes = rb;
+    memcpy(d->exclude, ex, sizeof d->exclude);
+    uint8_t out[NUM_PIECES];
+    for (int p = 0; p < NUM_PIECES; p++) out[p] = used_test(ex, (uint16_t)p) ? 1 : 0;
+
+    uint64_t off = 0, cells = 0; uint32_t r = 0; d->max_cell_n = 0;
+    for (uint64_t fi = 0; fi < d->ncell; fi++) {
+        d->rec_off[fi] = r;
+        d->cells[fi] = NULL;
+        const Cell *c = b->cells[fi];
+        if (!c) continue;
+        Cell *dc = (Cell *)(d->arena + off);
+        const uint32_t r0 = b->rec_off[fi];
+        const uint32_t *bs = b->succ + r0;
+        const uint8_t *bp = b->pids + (size_t)r0 * (size_t)W;
+        uint32_t n = 0;
+        for (uint32_t j = 0; j < c->n; j++) {
+            const uint8_t *p = bp + (size_t)j * (size_t)W;
+            if (bs[j] != UINT32_MAX) {
+                uint8_t x = 0;
+                for (int i = 0; i < W; i++) x |= out[p[i]];
+                if (x) continue;
+            }
+            copy_small(dc->rec + (size_t)n * (size_t)rb, c->rec + (size_t)j * (size_t)rb, rb);
+            d->succ[r + n] = bs[j];
+            copy_small(d->pids + (size_t)(r + n) * (size_t)W, p, W);
+            n++;
+        }
+        if (!n) continue;
+        dc->n = n; dc->_pad = 0;
+        d->cells[fi] = dc;
+        off += cell_stride(n, rb);
+        r += n; cells++;
+        if (n > d->max_cell_n) d->max_cell_n = n;
+    }
+    d->rec_off[d->ncell] = r;
+    if (!cells) fatal("chain database is empty: no legal width-%d chain from this pool", W);
+    d->records = r;
+    d->used_cells = cells;
+    d->bytes = off;
     #pragma omp atomic capture
     d->gen = ++g_board_serial_seq;
     d->ready = true;
@@ -1724,6 +1811,7 @@ static void run_round(int round) {
 static Rh **g_ctx = NULL;               /* per thread: the board context */
 static Rh **g_wctx = NULL;              /* per thread: a split worker */
 static RhDb *g_dbs = NULL;              /* per thread: its chain database */
+static RhDb *g_bases = NULL;            /* per thread: a family's shared one */
 
 /* Oracle tables depend on the database and on what oracle_prepare() hashes. */
 static uint64_t g_cur_board_serial(void) { return RH->db->gen; }
@@ -2476,6 +2564,7 @@ static void progress_tick(void) {
 
 enum { ST_DONE, ST_BUDGET, ST_STOPPED, ST_SKIP, ST_DUP };
 static const char *k_status[] = { "DONE", "BUDGET", "STOPPED", "SKIP", "DUP" };
+static const char *k_db_how[4] = { "reused", "built", "filtered", "family-built+filtered" };
 
 /* An input board. */
 typedef struct {
@@ -2502,6 +2591,8 @@ typedef struct {
     bool     ties_are_cur;              /* the result is the start board itself */
     int      no_gain;                   /* passes in a row without a gain */
     bool     ran, leaf, written;
+    uint32_t fam;                       /* the search it comes from, UINT32_MAX in pass 1 */
+    uint64_t common[4];                 /* pieces placed alike in all of that search's results */
 } Job;
 
 static Line    *g_lines = NULL;
@@ -2714,14 +2805,34 @@ static void run_job_pass(Job *j) {
     /* The database: every piece but the kept ones, reused while that set holds. */
     uint64_t ex[4];
     for (int k = 0; k < 4; k++) ex[k] = rh->placed[k] & ~rh->db_reusable[k];
+    /* A later pass's searches from one search's results (a family) keep nearly
+       the same pieces: one database excluding the pieces they all keep is
+       built per family and thread, and each search filters it. */
     RhDb *d = rh->db;
     double t0 = omp_get_wtime();
-    bool reuse = d->ready && d->W == rh->W && !memcmp(d->exclude, ex, sizeof ex);
-    if (!reuse) build_chain_db(d, rh->W, ex);
+    int how = 0;                        /* 0 reused, 1 built, 2 filtered, 3 family built + filtered */
+    if (!(d->ready && d->W == rh->W && !memcmp(d->exclude, ex, sizeof ex))) {
+        if (j->fam == UINT32_MAX) {
+            build_chain_db(d, rh->W, ex); how = 1;
+        } else {
+            RhDb *b = rh->base;
+            bool ok = b->ready && b->W == rh->W && rh->base_fam == j->fam;
+            for (int k = 0; k < 4 && ok; k++) ok = (b->exclude[k] & ~ex[k]) == 0;
+            how = 2;
+            if (!ok) {
+                uint64_t be[4];
+                for (int k = 0; k < 4; k++) be[k] = ex[k] & j->common[k];
+                build_chain_db(b, rh->W, be); rh->base_fam = j->fam; how = 3;
+            }
+            derive_chain_db(d, b, ex);
+        }
+    }
     double db_sec = omp_get_wtime() - t0;
+    #pragma omp atomic
+    g_stats.db_how[how]++;
     if (g_verbose)
-        printf("[db] line=%u W=%d reuse=%d records=%" PRIu64 " cells=%" PRIu64 " bytes=%.2fGB sec=%.2f\n",
-               L->line, rh->W, reuse ? 1 : 0, d->records, d->used_cells,
+        printf("[db] line=%u W=%d %s records=%" PRIu64 " cells=%" PRIu64 " bytes=%.2fGB sec=%.3f\n",
+               L->line, rh->W, k_db_how[how], d->records, d->used_cells,
                (double)(d->bytes + d->succ_bytes + d->pids_bytes) / 1e9, db_sec);
     if (g_verbose && rh->hold_band && !rh->hold_active && rh->hold_reason[0] && pass > 1)
         printf("[hold] line=%u note=\"%s\"\n", L->line, rh->hold_reason);
@@ -2851,7 +2962,7 @@ static void set_direction(bool rev) {
     build_edge_terminal_pool();
     init_clue_table();
     bc_tables();
-    for (int t = 0; t < g_nthreads; t++) db_free(&g_dbs[t]);
+    for (int t = 0; t < g_nthreads; t++) { db_free(&g_dbs[t]); db_free(&g_bases[t]); }
     g_dir_ready = true;
 }
 
@@ -2861,11 +2972,23 @@ static void spawn_children(int pass) {
     uint32_t n = g_njobs;
     for (uint32_t i = 0; i < n; i++) {
         if (g_jobs[i].pass != pass - 1 || !g_jobs[i].ran || g_jobs[i].leaf) continue;
+        uint64_t common[4] = { 0, 0, 0, 0 };
+        {
+            const Job *p = &g_jobs[i];
+            for (int q = 0; q < NUM_PIECES; q++) {
+                bool same = p->ties[0].pos[q] != 999;
+                for (uint32_t k = 1; k < p->n_ties && same; k++)
+                    same = p->ties[k].pos[q] == p->ties[0].pos[q] && p->ties[k].rot[q] == p->ties[0].rot[q];
+                if (same) used_set(common, (uint16_t)q);
+            }
+        }
         for (uint32_t k = 0; k < g_jobs[i].n_ties; k++) {
             Job *c = job_new();                 /* may move g_jobs */
             const Job *p = &g_jobs[i];
             c->li = p->li; c->pass = pass; c->no_gain = p->no_gain;
             c->cur = p->ties[k];
+            c->fam = i;
+            memcpy(c->common, common, sizeof common);
             tie_path(p, k, c->path);
         }
         free(g_jobs[i].ties); g_jobs[i].ties = NULL; g_jobs[i].n_ties = 0;
@@ -2891,7 +3014,25 @@ static void run_pass(int pass) {
                fmt_dur(b, sizeof b, omp_get_wtime() - g_t_start));
         fflush(stdout);
     }
-    if (parallel) {
+    /* A family (the searches from one search's results, contiguous in act[])
+       runs on one thread, so its shared database is built once. */
+    uint32_t *fam = xmalloc((n + 1) * sizeof *fam), nf = 0;
+    for (uint32_t i = 0; i < n; i++)
+        if (!i || g_jobs[act[i]].fam == UINT32_MAX || g_jobs[act[i]].fam != g_jobs[act[i-1]].fam) fam[nf++] = i;
+    fam[nf] = n;
+    if (parallel && nf >= (uint32_t)g_nthreads) {
+        #pragma omp parallel num_threads(g_nthreads)
+        {
+            RH = g_ctx[omp_get_thread_num()];
+            #pragma omp for schedule(dynamic, 1)
+            for (uint32_t f = 0; f < nf; f++)
+                for (uint32_t i = fam[f]; i < fam[f+1]; i++) {
+                    if (run_stopped()) break;
+                    run_job_pass(&g_jobs[act[i]]);
+                }
+            RH = NULL;
+        }
+    } else if (parallel) {
         #pragma omp parallel num_threads(g_nthreads)
         {
             RH = g_ctx[omp_get_thread_num()];
@@ -2907,7 +3048,7 @@ static void run_pass(int pass) {
         for (uint32_t i = 0; i < n && !run_stopped(); i++) run_job_pass(&g_jobs[act[i]]);
         RH = NULL;
     }
-    free(act);
+    free(fam); free(act);
 }
 
 /* After the last pass (or a stop): every result not yet written is, and each
@@ -3042,7 +3183,9 @@ static void print_summary(double wall) {
         for (int r = 1; r < NRD; r++) if (g_stats.stuck_round[r]) printf(" %d:%u", r, g_stats.stuck_round[r]);
         printf("\n");
     }
-    printf("[sum] time: wall %s; summed over boards: database builds %s, searches %s; "
+    printf("[sum] databases: %u built, %u filtered from %u shared by a family, %u reused\n",
+           g_stats.db_how[1], g_stats.db_how[2] + g_stats.db_how[3], g_stats.db_how[3], g_stats.db_how[0]);
+    printf("[sum] time: wall %s; summed over searches: databases %s, searches %s; "
            "nodes %s (%.0f M/s of wall time)\n",
            fmt_dur(b1, sizeof b1, wall), fmt_dur(b2, sizeof b2, g_stats.db_sec),
            fmt_dur(b3, sizeof b3, g_stats.search_sec), fmt_cnt(b4, sizeof b4, g_stats.nodes),
@@ -3347,15 +3490,16 @@ int main(int argc, char **argv) {
     for (uint32_t i = 0; i < g_nlines; i++) {
         score_user(&g_lines[i].input);
         Job *j = job_new();
-        j->li = i; j->pass = 1; j->cur = g_lines[i].input;
+        j->li = i; j->pass = 1; j->cur = g_lines[i].input; j->fam = UINT32_MAX;
     }
 
     g_ctx = xmalloc((size_t)g_nthreads * sizeof(Rh *));
     g_wctx = xmalloc((size_t)g_nthreads * sizeof(Rh *));
     g_dbs = calloc((size_t)g_nthreads, sizeof(RhDb));
-    if (!g_dbs) fatal("out of memory");
+    g_bases = calloc((size_t)g_nthreads, sizeof(RhDb));
+    if (!g_dbs || !g_bases) fatal("out of memory");
     for (int t = 0; t < g_nthreads; t++) {
-        g_ctx[t] = ctx_new(); g_ctx[t]->db = &g_dbs[t];
+        g_ctx[t] = ctx_new(); g_ctx[t]->db = &g_dbs[t]; g_ctx[t]->base = &g_bases[t];
         g_wctx[t] = ctx_new();
     }
 
