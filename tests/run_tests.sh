@@ -107,7 +107,7 @@ ALL_STEPS=(
     "finalizer_top_lock|extra|finalizer|a clean border locks its top rows (--keep_ring: its ring); --backtrack_row and --end_dive reach the solution"
     "roundhouse_synth|core|roundhouse|REGRESSION: rebuilds the solution at strip widths 3 and 5"
     "roundhouse_two_rounds|extra|roundhouse|closes the board in two rounds, rotating between them"
-    "roundhouse_cache|extra|roundhouse|the transition cache agrees with decoding every record"
+    "roundhouse_cache|extra|roundhouse|the oracle cache keeps every solution; --passes reverses and takes 4 rounds"
     "roundhouse_legal|extra|roundhouse|every emitted board is break-free and frame-legal"
     "roundhouse_cw|extra|roundhouse|--cw mirrors the seed, so the spiral runs the other way round"
     "roundhouse_hold_band|extra|roundhouse|--hold_band keeps the far half of the final side and searches the near half"
@@ -134,7 +134,7 @@ ALL_STEPS=(
     "scripts_parse|core|scripts|every shipped script parses, and passes only flags that exist"
     "example_finalizer|extra|finalizer,scripts|examples/02 re-grows the synthetic board"
     "example_roundhouse|extra|roundhouse,scripts|examples/03 refills one strip"
-    "example_bothways|extra|finalizer,roundhouse,scripts|examples/06 runs both chains over one board, ids intact"
+    "example_bothways|extra|finalizer,roundhouse,scripts|examples/06 runs --passes from both directions, ids intact"
     "example_cpsat|extra|cpsat,scripts|examples/04a, scout -> promote -> polish -> close"
     "example_backtracker|extra|backtracker,scripts|examples/05 dives on the example board"
     "example_diver|extra|diver,scripts|examples/10 finishes the row-12 partial into a complete board"
@@ -1856,31 +1856,50 @@ print("ok: %d complete board(s), the known solution among them" % full)
 EOF
 }
 
-# Every prune in the strip search reads a chain record's successor signature.
-# The transition cache decodes each record once when the database is built; with
-# --no_transition_cache the DFS and both oracles decode on the fly instead. The
-# two paths must agree EXACTLY, because a wrong cached successor does not crash
-# -- it silently refutes live branches and the run still reports a clean proof.
-# So the whole emitted set is compared byte for byte, not a summary line.
+# The oracle cache: a later round reuses the sweep of the levels whose walls did
+# not change and memoises the rest by wall colours. A stale or misplaced table
+# does not crash -- it silently prunes live branches. --rounds 4 from the KNOWN
+# SOLUTION is exhaustive and keeps a fixed seam on its final side, so every
+# rotation in both directions must give the complete board back.
 #
-# This replaced the old --selfcheck check, which validated the endpoint oracle
-# against brute-force enumeration inside the binary. That machinery was removed
-# with the rewrite; the depth oracle it grew instead has no in-binary proof yet,
-# and writing one is still open work.
+# Then --passes: pass 1 refills three sides of the row-12 partial, pass 2 turns
+# the spiral round from each pass-1 tie and takes 4 rounds (the shape is
+# complete by then), and the ids carry the tie of each pass.
 step_roundhouse_cache() {
     rh_fixtures
-    for w in 3 5; do
-        bin/E555_roundhouse data/synth_seed.txt "$OUT/rh_rows12.csv" "$OUT/rh_cache_$w.csv" \
-            --rounds 1 --strip_width "$w" --ties 50 > "$OUT/roundhouse_cache_$w.log"
-        bin/E555_roundhouse data/synth_seed.txt "$OUT/rh_rows12.csv" "$OUT/rh_nocache_$w.csv" \
-            --rounds 1 --strip_width "$w" --ties 50 --no_transition_cache \
-            > "$OUT/roundhouse_nocache_$w.log"
-        [ -s "$OUT/rh_cache_$w.csv" ] || \
-            { tail -5 "$OUT/roundhouse_cache_$w.log"; fail "W=$w cached run emitted nothing"; }
-        cmp -s "$OUT/rh_cache_$w.csv" "$OUT/rh_nocache_$w.csv" || \
-            fail "W=$w: the transition cache changed the emitted boards"
+    for dir in --ccw --cw; do
+        for rot in 0 1 2 3; do
+            log="$OUT/roundhouse_r4_${dir#--}$rot.log"
+            bin/E555_roundhouse data/synth_seed.txt data/synth_solution_480.csv \
+                "$OUT/rh_r4_${dir#--}$rot.csv" --rounds 4 --strip_width 4 \
+                --rotate "$rot" "$dir" > "$log"
+            grep -q "pieces=256->256" "$log" || \
+                { grep "\[board\]" "$log"; fail "--rounds 4 $dir --rotate $rot lost the known solution"; }
+        done
     done
-    echo "ok: cached and decoded successors agree at W=3 and W=5"
+    echo "ok: --rounds 4 keeps the known solution at every rotation, both ways"
+
+    comp="$OUT/rh_passes.csv"
+    bin/E555_roundhouse data/synth_seed.txt "$OUT/rh_rows12.csv" "$comp" --rounds 3 \
+        --strip_width 4 --rotate -1 --passes 2 --ties 4 > "$OUT/roundhouse_passes.log"
+    grep -qE "\[board\] .*pass=2( branch=[0-9-]+)? status=DONE .*spiral=CW:[A-Z]+>[A-Z]+>[A-Z]+>TOP " \
+        "$OUT/roundhouse_passes.log" || \
+        { grep "\[board\]" "$OUT/roundhouse_passes.log"; fail "pass 2 did not take 4 rounds ending on TOP"; }
+    # Pass 2 starts one search from each of the 4 pass-1 ties (branch=4: the
+    # fourth), and the summary counts the ties found to calibrate --ties.
+    grep -qE "\[board\] .*pass=2 branch=4 status=(DONE|DUP)" "$OUT/roundhouse_passes.log" && \
+        grep -qE "\[sum\] ties per search: found median [0-9]+" "$OUT/roundhouse_passes.log" || \
+        { grep -E "\[board\]|\[sum\]" "$OUT/roundhouse_passes.log"; fail "pass 2 did not search from every pass-1 tie"; }
+    python3 - "$comp" <<'EOF' || exit 1
+import re, sys
+def rows(p): return [[x.strip() for x in l.split(",")] for l in open(p) if l.strip() and not l.startswith("#")]
+got = rows(sys.argv[1])
+assert got, "--passes wrote nothing"
+bad = [r[0] for r in got if not re.fullmatch(r"board_0p[12][sdj][0-9]+(-[0-9]+)*", r[0])]
+assert not bad, "ids without their pass: %s" % bad[:3]
+assert all("999" not in r[-512:-256] and r[1] == "480" for r in got), "a board is not a complete 480"
+print("ok: --passes 2 wrote %d complete board(s), ids %s.." % (len(got), got[0][0]))
+EOF
 }
 
 # --cw mirrors the seed left-right, runs the unchanged right/top/left spiral
@@ -1916,12 +1935,12 @@ EOF
     # The spiral really turned round. --rotate names the side round 1 attacks and
     # keeps it for odd K, so it is rounds 2 and 3 that have to diverge. Nothing is
     # searched here: --start_row is past the end of the one-line CSV. The side
-    # order is the middle field of the banner:
-    #   Search: CCW; TOP > LEFT > BOTTOM; rounds=3; W=3; hold=off; ...
+    # order is read from the header:
+    #   [cfg] pass 1: CCW TOP > LEFT > BOTTOM; rounds=3 rotate=1 W=3 ...
     plan() {
         bin/E555_roundhouse data/synth_seed.txt "$OUT/rh_rows12.csv" "$OUT/rh_plan.csv" \
-            --rounds 3 --strip_width 3 --rotate 1 --start_row 9 "$@" 2>&1 |
-            sed -n 's/^Search: [A-Z]*; \(.*\); rounds=.*/\1/p'
+            --rounds 3 --strip_width 3 --rotate 1 --start_row 9 "$@" > "$OUT/rh_plan.log" 2>&1
+        sed -n 's/^\[cfg\] pass 1: [A-Z]* \(.*\); rounds=.*/\1/p' "$OUT/rh_plan.log"
     }
     [ "$(plan --ccw)" = "TOP > LEFT > BOTTOM" ] || \
         fail "the CCW spiral changed: $(plan --ccw)"
@@ -4066,35 +4085,26 @@ step_example_roundhouse() {
     echo "ok: examples/03 refilled one strip, canonical output"
 }
 
-# examples/06 chains two roundhouse passes per board, once each way round, and
-# --hold_band lets the second keep the far half of what the first left. On the
-# synthetic board the first pass of each chain already closes the puzzle, so both
-# chains report 480 and the ids carry every stage: the input's own, the tool's
-# suffix, then the pass that wrote it.
-#
-# Each pass names its own output, so the file is cfg<N>/<pass>/boards.csv and
-# there is nothing to glob for.
+# examples/06 runs the roundhouse with --passes twice, starting each way round.
+# On the synthetic board pass 1 already closes the puzzle, so both chains report
+# 480, and the ids carry the line and the pass that found each board.
 step_example_bothways() {
     rh_fixtures
     bash examples/06_roundhouse_both_ways.sh SEED=data/synth_seed.txt \
         BOARDS="$OUT/rh_rows12.csv" OUT_DIR="$OUT/ex06" \
-        ROUNDS=1 WIDTH=3 ROTATE=1 N_LINES=1 HOLD=1 MAX_WALL=120 \
+        ROUNDS=1 WIDTH=3 ROTATE=1 N_LINES=1 PASSES=2 TIME_LIMIT=120 \
         THREADS=4 > "$OUT/ex06.log" \
         || { tail -5 "$OUT/ex06.log"; fail "examples/06 exited non-zero"; }
     grep -q "a=480 *b=480" "$OUT/ex06.log" || \
         { tail -8 "$OUT/ex06.log"; fail "both chains should reach the known solution"; }
-    comp="$OUT/ex06/cfg0/a1/boards.csv"
+    comp="$OUT/ex06/a.csv"
     [ -s "$comp" ] || { tail -5 "$OUT/ex06.log"; fail "examples/06 emitted nothing"; }
     nf=$(awk -F, '!/^ *[#%]/{print NF; exit}' "$comp")
     [ "$nf" = "514" ] || fail "examples/06 wrote $nf fields, want 514"
     id=$(awk -F, '!/^ *[#%]/{print $1; exit}' "$comp")
-    case "$id" in board_*_a1) ;; *) fail "id lost its provenance: $id" ;; esac
-    # The second pass holds only the far half of its final side, so it always has
-    # a near half to search even when the first pass closed the board. It must
-    # report a board, and the held pieces must survive -- verify_hold_snapshot()
-    # aborts the run if one moves, so reaching a [board] line at all proves it.
-    grep -q "\[board\]" "$OUT/ex06/cfg0/a2/log" || \
-        { tail -5 "$OUT/ex06/cfg0/a2/log"; fail "the held second pass reported nothing"; }
+    case "$id" in board_0p[12]s[0-9]*) ;; *) fail "id lost its provenance: $id" ;; esac
+    grep -q "\[board\] .*pass=2" "$OUT/ex06/a.log" || \
+        { tail -5 "$OUT/ex06/a.log"; fail "the second pass reported nothing"; }
     echo "ok: examples/06 ran both chains to 480, id $id"
 }
 

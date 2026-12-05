@@ -35,3 +35,8 @@ bin/E555_beamer data/seed_Edge5.txt --random_edges --samples 0 --exhaust_border_
   --time_limit 300 --wall_time 10h --threads 7 \
   --db_file E555_clue3.db --out_dir beam_out_s12_b5_bw --verbose --print_cmd \
   > beamer_s12_b5_bw_f20.out 2>&1
+
+# 2026-12-04 -- roundhouse LNS on row-11 beamer boards: two passes, the second re-searching from each of the 20 most different first-pass ties (474 boards: +14.2 break-free pieces on average in 31 s on 4 threads; the "ties per search" summary line tells whether --ties 20 is enough).
+bin/E555_roundhouse data/seed_Edge5.txt beam_out/beam_completions_random_11.csv rh_p2.csv \
+  --rotate -1 --rounds 3 --strip_width 4 --passes 2 --ties 20 --clue_center \
+  --time_limit 300 --threads 8 --verbose --print_cmd > rh_p2.out 2>&1
