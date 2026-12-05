@@ -2060,16 +2060,15 @@ brings it to 14.2 in 31 s (1,371 pass-2 searches, 206 of them duplicates;
 2,225 boards written, two thirds at their line's best depth); with
 `--tie_depth 0`, 14.7 in 46 s (41,089 boards). A third and fourth pass from
 one tie each added under 0.1.
-Through the distiller at equal budget the 2,225 boards finished at 463, like
-the raw beamer boards and the old single-line passes, but nine of the top ten
-(the 463 among them) came from a pass-1 tie other than the first. The 41,089
-boards of `--tie_depth 0` (10 min to distil) also gave 463, twice. Finished
-directly with the diver (5,000 dives, 2,000 polish rounds), 150 beamer boards
-beat their deepest roundhouse board: 457.75 against 457.09 on average, better
-on 85, worse on 32 (sign test p = 1e-6); at equal dive budget the best of up
-to 5 roundhouse boards still lost to the best of as many raw finishes (72 to
-35). Filling more of the gap break-free leaves the dives a harder remainder:
-as a step before the diver, the roundhouse does not pay on row-11 boards. Picking the
+Through the distiller at equal budget (one beamer run) the 2,225 boards
+finished at 463, like the raw beamer boards and the old single-line passes,
+but nine of the top ten (the 463 among them) came from a pass-1 tie other than
+the first. The 41,089 boards of `--tie_depth 0` (10 min to distil) also gave
+463, twice. Finished directly with the diver (5,000 dives, 2,000 polish
+rounds), 150 of these beamer boards scored 457.75 on average against 457.09
+for their deepest roundhouse board. That is one beamer run, too few boards to
+judge, and the diver's broken-edge finish is not what the roundhouse aims at:
+extending a board without breaks. Picking the
 most different ties instead of the first found doubles the gap between the two
 closest of 4 ties (11.7 pieces moved against 5.9).
 
