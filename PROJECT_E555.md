@@ -2040,6 +2040,8 @@ time the board farthest from those picked (most pieces placed differently),
 among those that differ from all of them at least `--tie_depth` chain levels
 behind the newest placement. The summary's `ties per search` line gives the
 median, 90th percentile and maximum of `found` and `apart`, to calibrate N.
+Picking the most different ties instead of the first found doubles the gap
+between the two closest of 4 ties (11.7 pieces moved against 5.9).
 `--breaks B` also writes, per final search, its first board filled greedily
 (the backtracker's stuck dive) with at most B mismatches; measured on 455-457
 boards: 48 freed cells refilled for 27-40 breaks, 160 for 48-52.
@@ -2060,6 +2062,7 @@ brings it to 14.2 in 31 s (1,371 pass-2 searches, 206 of them duplicates;
 2,225 boards written, two thirds at their line's best depth); with
 `--tie_depth 0`, 14.7 in 46 s (41,089 boards). A third and fourth pass from
 one tie each added under 0.1.
+
 Through the distiller at equal budget (one beamer run) the 2,225 boards
 finished at 463, like the raw beamer boards and the old single-line passes,
 but nine of the top ten (the 463 among them) came from a pass-1 tie other than
@@ -2068,22 +2071,23 @@ the first. The 41,089 boards of `--tie_depth 0` (10 min to distil) also gave
 rounds), 150 of these beamer boards scored 457.75 on average against 457.09
 for their deepest roundhouse board. That is one beamer run, too few boards to
 judge, and the diver's broken-edge finish is not what the roundhouse aims at:
-extending a board without breaks. Picking the
-most different ties instead of the first found doubles the gap between the two
-closest of 4 ties (11.7 pieces moved against 5.9).
+extending a board without breaks.
 
-Everything goes to the output CSV (replaced at startup), canonical rows with ids
-`<input-id>_<line><tag><n>`, or `<input-id>_<line>p<pass><tag><n1>-<n2>...`
-with `--passes` (the tie picked in each pass): tag `s` solved, `d` deepest, `j` hold-join (a held half met with a
-mismatched seam), `f` break-filled. A break-free partial's score is `480 -` the
-junctions its holes leave open. `outputs.txt` is written beside it.
+Everything goes to the output CSV (replaced at startup), canonical rows with
+ids `<input-id>_<line><tag><n>`, or
+`<input-id>_<line>p<pass><tag><n1>-<n2>...` with `--passes` (the tie picked in
+each pass): tag `s` solved, `d` deepest, `j` hold-join (a held half met with a
+mismatched seam), `f` break-filled. A break-free partial's score is `480 -`
+the junctions its holes leave open. `outputs.txt` is written beside it.
 
 Threads: with at least as many searches in a pass as threads, each thread runs
-its own (its own database and oracles); with fewer, they run one at a time, the
-database and oracle sweeps use every thread, and round 1 is cut into subtrees
-the threads share, with one deepest-board bound. Which ties are kept can then
-depend on thread timing. `--verbose` adds per-round, oracle and database lines,
-a `[result]` line per board and a `[progress]` line every minute.
+its own (its own database and oracles; with as many families as threads, a
+family's searches run on one thread and share its database); with fewer, they
+run one at a time, the database and oracle sweeps use every thread, and round
+1 is cut into subtrees the threads share, with one deepest-board bound. Which
+ties are kept can then depend on thread timing. `--verbose` adds per-round,
+oracle and database lines, a `[result]` line per board and a `[progress]` line
+every minute.
 
 `--clue_center` only verifies (the centre is in the core); `--clue_corners`
 holds the four corner clues, which the rounds do free, by filtering records and
@@ -2116,7 +2120,7 @@ well short of the top. The useful output is the deepest board, for Stage C.
 | `--BL/--BR/--TL/--TR P` | -- | pin a corner piece by its role on the input board |
 | `--ties N`, `--tie_depth N` | 1, 2 | most different boards kept per search, and how much they differ (7.3) |
 | `--breaks B` | 0 | greedy fill with at most B mismatches |
-| `--time_limit S` | 600 | seconds per board and pass |
+| `--time_limit S` | 600 | seconds per search |
 | `--wall_time S`, `--max_emitted N` | 0, 0 | per run |
 | `--clue_center`, `--clue_corners` | off | 7.3 |
 | `--start_row N`, `--num_rows N` | 0, 0 = all | input window |

@@ -36,12 +36,6 @@ bin/E555_beamer data/seed_Edge5.txt --random_edges --samples 0 --exhaust_border_
   --db_file E555_clue3.db --out_dir beam_out_s12_b5_bw --verbose --print_cmd \
   > beamer_s12_b5_bw_f20.out 2>&1
 
-# 2026-12-04 -- roundhouse LNS on row-11 beamer boards: re-search 3 sides both ways round (--passes), many ties per board, then distil (474 boards: +14 pieces on average in 51 s on 4 threads).
-bin/E555_roundhouse data/seed_Edge5.txt beam_out/beam_completions_random_11.csv rh_out/rh_p4.csv \
-  --rotate -1 --rounds 3 --strip_width 4 --passes 4 --ties 20 --tie_depth 0 --clue_center \
-  --time_limit 300 --threads 8 --verbose --print_cmd > rh_p4.out 2>&1
-python3 tools/E555_distiller.py rh_out/rh_p4.csv --top 25 --threads 8 --out rh_out/distilled.csv
-
 # 2026-12-04 -- roundhouse LNS in 2 passes: pass 2 re-searches from each of the 20 most different pass-1 ties (474 row-11 boards: +14.2 pieces on average in 31 s on 4 threads; read the "ties per search" summary line to set --ties), then distil.
 bin/E555_roundhouse data/seed_Edge5.txt beam_out/beam_completions_random_11.csv rh_out/rh.csv \
   --rotate -1 --rounds 3 --strip_width 4 --passes 2 --ties 20 --clue_center \
