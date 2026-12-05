@@ -319,7 +319,7 @@ typedef struct Rh {
     uint8_t   hold_expected_rot[NUM_PIECES];
     HoldReport hold_report;
     char      hold_reason[128];
-    char      board_reason[256];
+    char      board_reason[512];
     uint64_t  db_reusable[4];
     /* search */
     Snap      input_snap;
@@ -2735,7 +2735,7 @@ static void run_job_pass(Job *j) {
     int pos[NUM_PIECES], rot[NUM_PIECES];
     ub_arrays(&j->cur, pos, rot);
     const int F = side_index(o_reverse, o_rotate, o_rounds);
-    char why4[256] = "";
+    char why4[512] = "";
     bool ok = false;
     if (pass == 1) {
         rh->rounds = o_rounds; rh->rotate = o_rotate; rh->hold_band = o_hold_band;
