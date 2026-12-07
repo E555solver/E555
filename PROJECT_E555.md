@@ -2179,6 +2179,38 @@ example with another `--rotate`. The strip-search flags (`--rounds --passes
 --ties --tie_depth --hold_band --stop_row --breaks` and the corner pins) are
 refused.
 
+Measured on the 671 row-11 beamer boards of the real puzzle (192 pieces, the
+centre clue on), 4 threads, defaults otherwise. Every output was checked
+outside the tool: break-free, legal against the frame, no piece twice, no
+column lower.
+
+| `--rotate` | pieces added: mean (max) | windows searched, at the limit | wall |
+|---|---|---|---|
+| 0 | +39.9 (45) | 9394, 0 | 0 s |
+| 1 | +29.5 (43) | 2684, 90 | 4m34s |
+| 2 | +45.4 (50) | 9394, 0 | 1 s |
+| 3 | +41.2 (46) | 2684, 121 | 5m34s |
+
+- `--cw` is within 0.8 of `--ccw` at every rotation.
+- At rotations 1 and 3 the complete rows 0..11 become complete frame columns,
+  so only the windows at the empty band are searched.
+- The bound is exact: a build without it wrote the same boards at rotations 0
+  and 2, 66 to 700 times slower. An independent plain enumeration found the
+  same best refill for the first window of 293 cut boards (complete columns
+  cut to random heights, some with floating pieces).
+- The limit hardly matters here. On 100 of the boards, `--time_limit 0.1`
+  gives the same gain as 10 (rotation 1: +28.9 against +28.7; rotation 3:
+  +41.1 against +41.5), in 4 s instead of minutes.
+- Wider windows gain a little more (rotation 2, 100 boards: W=1 +41.6, W=3
+  +45.4, W=5 +46.3, W=8 +46.7), but from W=6 windows start hitting the limit.
+- A second sweep in the same direction adds nothing; one at rotation 0 after
+  rotation 2 adds +1.8.
+- The fill is not a good start for a dive. The diver (`--end_dive 5000
+  --end_polish 2000`) finished the swept boards 7 to 8 points below the
+  inputs, lower on almost every board (rotation 2: 451.0 against 457.9 on
+  average). Packing the most pieces break-free leaves the top with the pieces
+  that fit worst.
+
 ---
 
 ## 8. The whirlpool -- re-growing from every side

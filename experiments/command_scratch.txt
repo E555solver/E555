@@ -40,3 +40,9 @@ bin/E555_beamer data/seed_Edge5.txt --random_edges --samples 0 --exhaust_border_
 bin/E555_roundhouse data/seed_Edge5.txt beam_out/beam_completions_random_11.csv rh_p2.csv \
   --rotate -1 --rounds 3 --strip_width 4 --passes 2 --ties 20 --clue_center \
   --time_limit 300 --threads 8 --verbose --print_cmd > rh_p2.out 2>&1
+
+# 2026-12-07 -- roundhouse --columns on row-11 beamer boards: refill 3-column windows growing from the top edge, then sweep once more from the bottom (671 boards: +45.4 then +1.8 break-free pieces per board, seconds on 4 threads; diving these boards scored 7 points below diving the inputs).
+bin/E555_roundhouse data/seed_Edge5.txt beam_out/beam_completions_random_11.csv rh_cols2.csv \
+  --columns --rotate 2 --clue_center --time_limit 1 --threads 8 --print_cmd > rh_cols2.out 2>&1
+bin/E555_roundhouse data/seed_Edge5.txt rh_cols2.csv rh_cols20.csv \
+  --columns --rotate 0 --clue_center --time_limit 1 --threads 8 --print_cmd > rh_cols20.out 2>&1
