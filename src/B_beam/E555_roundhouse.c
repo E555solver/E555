@@ -37,9 +37,11 @@
  * Hold mode
  *   For rounds 1..3, --hold_band retains occupied cells in the half of the
  *   final side opposite the current traversal and searches the other half.
- *   The retained half is a ceiling, not a required endpoint.  Held cells are
- *   checked again at output; a change is a fatal invariant failure.  A
- *   mismatched open seam is emitted with the `j` provenance tag.
+ *   The retained half is a ceiling, not a required endpoint.  With 4 rounds
+ *   it retains the complete levels before the final side's fixed end, which
+ *   join that end.  Held cells are checked again at output; a change is a
+ *   fatal invariant failure.  A mismatched open seam is emitted with the `j`
+ *   provenance tag.
  *
  * Ties
  *   A search counts every board at its deepest reach and keeps a uniform
@@ -51,9 +53,10 @@
  *   --passes N is a large-neighbourhood search over the frame, as a
  *   tree: each later pass starts one search from every tie of each search of
  *   the pass before, reverses the spiral and keeps the same final side.  It
- *   uses 4 rounds when the board's 4-round shape is complete (rounds 3 only),
- *   otherwise the rounds of pass 1 with --hold_band.  A branch stops after two
- *   passes without a gain.  Searches with the same kept region are made once.
+ *   uses 4 rounds when the board's 4-round shape is complete (rounds 3 only;
+ *   held as --hold_band says), otherwise the rounds of pass 1 with
+ *   --hold_band.  A branch stops after two passes without a gain.  Searches
+ *   with the same kept region are made once.
  *
  * Columns
  *   --columns is a separate mode on the same frame transform: a window of W
@@ -1640,7 +1643,7 @@ static bool strip_geometry(int round) {
 
     for (int r = prefix; r <= wall_top; r++) {
         int n = level_occupancy(r);
-        if (RH->hold_active && round == rounds && r >= HOLD_SPLIT) continue;
+        if (RH->hold_active && rounds < 4 && round == rounds && r >= HOLD_SPLIT) continue;
         if (rounds == 4 && round == 4 && r >= suffix_start) continue;
         if (rounds == 4 && round == 4 && n == 1 && RH->has[r][PUZZLE_SIDE-1]) {
             rd->pin_term_pid[r] = (int16_t)RH->grid[r][PUZZLE_SIDE-1].piece_id;
@@ -1652,7 +1655,7 @@ static bool strip_geometry(int round) {
 
     int natural_last = (rounds == 4 && round == 4 && rd->suffix_n) ? suffix_start - 1 : wall_top;
     int last = natural_last;
-    if (RH->hold_active && round == rounds) {
+    if (RH->hold_active && rounds < 4 && round == rounds) {
         if (HOLD_SPLIT > natural_last) return false;
         last = HOLD_SPLIT - 1;
         rd->relaxed_hold = true;
@@ -2197,8 +2200,45 @@ static bool retained_for_hold_check(int r, int c, int W) {
     return cell_kept(r,c,W) || RH->hold_mask[r][c];
 }
 
-/* Select and validate the occupied cells in the far half of the final side.
-   The seam itself is intentionally open. */
+/* --rounds 4: round 4 already ends on fixed pieces (the wall line, then round
+   1's strip). Mark, in initial-frame cells, the complete levels just before
+   them, so they join that fixed end. Returns the cells marked. */
+static int hold4_mark(int W, bool mark[PUZZLE_SIDE][PUZZLE_SIDE]) {
+    int lr[PUZZLE_SIDE][MAX_W], lc[PUZZLE_SIDE][MAX_W], n[PUZZLE_SIDE] = {0};
+    for (int r = 0; r < PUZZLE_SIDE; r++)
+        for (int c = 0; c < PUZZLE_SIDE; c++) {
+            int R, C;
+            turn_cell_cw(r, c, 3, &R, &C);
+            if (C < PUZZLE_SIDE-W || n[R] >= MAX_W) continue;
+            lr[R][n[R]] = r; lc[R][n[R]++] = c;
+        }
+    int R = PUZZLE_SIDE-1, kept = 0;
+    for (; R >= 1; R--) {                     /* the fixed end: kept or round 1's */
+        bool fixed = true;
+        for (int k = 0; k < n[R]; k++)
+            if (!cell_kept(lr[R][k], lc[R][k], W) && lc[R][k] < PUZZLE_SIDE-W) fixed = false;
+        if (!fixed) break;
+    }
+    for (; R >= 1; R--) {                     /* complete levels before it */
+        bool full = n[R] == W;
+        for (int k = 0; k < n[R] && full; k++) full = RH->has[lr[R][k]][lc[R][k]];
+        /* never on an earlier round's strip or wall line, which would move
+           that round's end */
+        for (int k = 0; k < n[R] && full; k++)
+            for (int t = 0; t < 3 && full; t++) {
+                int R2, C2;
+                turn_cell_cw(lr[R][k], lc[R][k], t, &R2, &C2);
+                if (C2 >= PUZZLE_SIDE-1-W) full = false;
+            }
+        if (!full) break;
+        for (int k = 0; k < n[R]; k++) { mark[lr[R][k]][lc[R][k]] = true; kept++; }
+    }
+    return kept;
+}
+
+/* Select and validate the held cells of the final side: with rounds 1..3 the
+   occupied cells of its far half (the seam is intentionally open), with
+   --rounds 4 its complete levels before the fixed end (hold4_mark). */
 static void hold_band_prepare(void) {
     Rh *rh = RH;
     memset(rh->hold_mask, 0, sizeof rh->hold_mask);
@@ -2210,10 +2250,13 @@ static void hold_band_prepare(void) {
     if (!rh->hold_band) return;
     const char *fs = side_text(g_reverse, rh->rotate, rh->rounds);
 
+    bool held4[PUZZLE_SIDE][PUZZLE_SIDE];
+    memset(held4, 0, sizeof held4);
+    if (rh->rounds == 4) hold4_mark(rh->W, held4);
     int hr0=PUZZLE_SIDE, hr1=-1, hc0=PUZZLE_SIDE, hc1=-1;
     for (int r = 0; r < PUZZLE_SIDE; r++)
         for (int c = 0; c < PUZZLE_SIDE; c++) {
-            int half = hold_half(r,c,rh->W);
+            int half = rh->rounds == 4 ? (held4[r][c] ? 1 : -1) : hold_half(r,c,rh->W);
             if (half == 0 && rh->has[r][c]) rh->hold_near_occupied++;
             if (half == 1 && rh->has[r][c]) {
                 rh->hold_mask[r][c] = true;
@@ -2233,7 +2276,11 @@ static void hold_band_prepare(void) {
             }
         }
     if (!rh->hold_kept) {
-        snprintf(rh->hold_reason, sizeof rh->hold_reason, "no pieces in the far half of %s", fs);
+        if (rh->rounds == 4)
+            snprintf(rh->hold_reason, sizeof rh->hold_reason,
+                     "no complete level before the fixed end of %s", fs);
+        else
+            snprintf(rh->hold_reason, sizeof rh->hold_reason, "no pieces in the far half of %s", fs);
         if (g_verbose)
             printf("[hold] line=%u status=EMPTY side=%s near_half_occupied=%d\n",
                    rh->line_id, fs, rh->hold_near_occupied);
@@ -2276,8 +2323,9 @@ static void hold_band_prepare(void) {
     rh->hold_report = HOLD_REPORT_ACTIVE;
     if (g_verbose)
         printf("[hold] line=%u status=ACTIVE side=%s kept=%d box=%d..%d,%d..%d "
-               "near_half_occupied=%d seam=open\n",
-               rh->line_id, fs, rh->hold_kept, hr0,hr1,hc0,hc1,rh->hold_near_occupied);
+               "near_half_occupied=%d seam=%s\n",
+               rh->line_id, fs, rh->hold_kept, hr0,hr1,hc0,hc1,rh->hold_near_occupied,
+               rh->rounds == 4 ? "fixed" : "open");
 }
 
 /* Load one board into the frame under this context's configuration, apply the
@@ -2760,7 +2808,7 @@ static void run_job_pass(Job *j) {
         ok = load_and_cut(L->line, L->id, pos, rot, o_W);
     } else {
         if (o_rounds >= 3) {
-            rh->rounds = 4; rh->rotate = rotate_for(g_reverse, 4, F); rh->hold_band = false;
+            rh->rounds = 4; rh->rotate = rotate_for(g_reverse, 4, F); rh->hold_band = o_hold_band;
             ok = load_and_cut(L->line, L->id, pos, rot, o_W);
             if (!ok) snprintf(why4, sizeof why4, "%s", rh->board_reason);
         }
@@ -3992,7 +4040,8 @@ static const char *k_usage =
 "  --rotate K             -3..3 quarter-turns before the cut (default 1)\n"
 "  --ccw | --cw           spiral direction of pass 1 (default CCW)\n"
 "  --hold_band            rounds 1..3: keep the occupied far half of the final\n"
-"                         side and search the near half up to it\n"
+"                         side and search the near half up to it; 4 rounds:\n"
+"                         keep the complete levels before its fixed end\n"
 "  --stop_row R           end the final side at frame level R (0..15)\n"
 "  --BL/--BR/--TL/--TR P  pin an input-board corner piece\n"
 "\n"
@@ -4247,8 +4296,6 @@ int main(int argc, char **argv) {
     if (o_passes > 1 && g_stop_level >= 0)
         fatal("--passes holds the final side's far half in later passes, which already fixes "
               "its endpoint; remove --stop_row");
-    if (o_hold_band && o_rounds == 4)
-        fatal("--hold_band is for --rounds 1..3; round 4 already keeps fixed anchors");
     if (g_max_breaks < 0) fatal("--breaks must be >= 0");
     if (g_config_time_sec < 0.0 || g_max_wall_sec < 0.0) fatal("time limits must be non-negative");
     if (nthreads < 0) fatal("--threads must be >= 0");

@@ -2014,6 +2014,16 @@ returns a complete board or proves none exists for that core and pool.
 frees no new region; it traverses each band the other way, a different search
 over the same cells.
 
+**`--hold_band` with 4 rounds.** The fourth side already ends on fixed pieces:
+the wall column, then round 1's strip. With the flag, the complete levels just
+before them (whole W-cell lines across the band, e.g. clean columns next to the
+wall column on a top-gap board) are kept as well and join that fixed end, so
+round 4 searches up to them and must match them to close. A level on an
+earlier round's strip or wall column is never held, since that would move
+that round's end. Without the flag those levels are freed, and round 4, which
+grows from its start, rarely reaches them again: on a top-gap board with 6
+clean left columns (`--ccw --rotate 2`, wall column 4) column 5 was lost.
+
 W defaults to 4; `--strip_width 0` picks the narrowest width whose kept region
 is complete and break-free (`16 - rows filled` for a board filled in whole rows).
 The centre cells are inside the core at every width, so a centre clue is
@@ -2049,7 +2059,8 @@ boards: 48 freed cells refilled for 27-40 breaks, 160 for 48-52.
 **`--passes N`** is a large-neighbourhood search over the border, as a tree:
 each later pass starts one search from every tie of each search of the pass
 before, reverses the spiral and ends on the same side: with 4 rounds when that
-shape is complete (`--rounds 3` only), else with the same rounds and
+shape is complete (`--rounds 3` only; holding its complete levels too when
+`--hold_band` is given, 7.2), else with the same rounds and
 `--hold_band`, which keeps what the last pass left in the far half of that
 side and searches the near half up to it. A branch stops after two passes
 without a gain. The final searches' ties are written, up to `ties^N` boards
@@ -2115,7 +2126,7 @@ well short of the top. The useful output is the deepest board, for Stage C.
 | `--rotate K` | 1 | -3..3 quarter-turns before the cut (`--columns`: default 0) |
 | `--ccw` / `--cw` | `--ccw` | spiral direction (of pass 1) |
 | `--columns [a,b,..]` | off | slide a W-column window across the frame, refilling it from the bottom; no column ends lower. With a list, only the windows starting at those frame columns, in that order (7.6) |
-| `--hold_band` | off | rounds 1..3: keep the occupied cells in the half of the final side opposite the traversal and search the other half |
+| `--hold_band` | off | rounds 1..3: keep the occupied cells in the half of the final side opposite the traversal and search the other half; 4 rounds: keep the complete levels before the final side's fixed end (7.2) |
 | `--passes N` | 1 | passes, alternating direction, each from every tie of the last (7.3) |
 | `--stop_row R` | -- | stop the final side at frame level R (not with `--hold_band` or `--passes` above 1) |
 | `--BL/--BR/--TL/--TR P` | -- | pin a corner piece by its role on the input board |
