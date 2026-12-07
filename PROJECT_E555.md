@@ -2111,20 +2111,73 @@ well short of the top. The useful output is the deepest board, for Stage C.
 | option | default | meaning |
 |---|---|---|
 | `--rounds N` | 3 | 1..4 bands (7.2) |
-| `--strip_width W` | 4 | 2..5; 0 = narrowest usable |
-| `--rotate K` | 1 | -3..3 quarter-turns before the cut |
+| `--strip_width W` | 4 | 2..5; 0 = narrowest usable (`--columns`: the window, 1..8, default 3) |
+| `--rotate K` | 1 | -3..3 quarter-turns before the cut (`--columns`: default 0) |
 | `--ccw` / `--cw` | `--ccw` | spiral direction (of pass 1) |
+| `--columns` | off | slide a W-column window across the frame, refilling it from the bottom; no column ends lower (7.6) |
 | `--hold_band` | off | rounds 1..3: keep the occupied cells in the half of the final side opposite the traversal and search the other half |
 | `--passes N` | 1 | passes, alternating direction, each from every tie of the last (7.3) |
 | `--stop_row R` | -- | stop the final side at frame level R (not with `--hold_band` or `--passes` above 1) |
 | `--BL/--BR/--TL/--TR P` | -- | pin a corner piece by its role on the input board |
 | `--ties N`, `--tie_depth N` | 1, 2 | most different boards kept per search, and how much they differ (7.3) |
 | `--breaks B` | 0 | greedy fill with at most B mismatches |
-| `--time_limit S` | 600 | seconds per search |
+| `--time_limit S` | 600 | seconds per search (`--columns`: per window, default 10) |
 | `--wall_time S`, `--max_emitted N` | 0, 0 | per run |
 | `--clue_center`, `--clue_corners` | off | 7.3 |
 | `--start_row N`, `--num_rows N` | 0, 0 = all | input window |
 | `--threads N`, `--verbose`, `--print_cmd` | all, off, off | 7.3 |
+
+### 7.6 `--columns` -- sliding column windows
+
+```
+bin/E555_roundhouse seed.txt boards.csv output.csv --columns [--strip_width W] [--rotate K] [--cw]
+```
+
+A separate mode on the same frame. A window of W columns (default 3) slides
+across the frame one column at a time (windows at columns 0..16-W). Each
+window is freed from frame row 0 up, border cells included, and refilled from
+the bottom by exhaustive backtracking with the freed pieces and every piece not
+on the board. A column's height is its filled cells contiguous from row 0. The
+columns of a window end at their own heights, but none may end lower than it
+started: the cells below the start heights must all be refilled, break-free,
+and only those above may stay empty. The refill with the most pieces, then the
+tallest columns from left to right (the first found among equals), replaces the
+window only when it places more pieces than were freed; otherwise the window
+stays as it was. Each window sees the windows before it, and a window whose
+columns are all complete is skipped. A piece above a gap in its column, and a
+clue piece on its cell under `--clue_center`/`--clue_corners`, stays where it
+is and the refill must match it; an empty clue cell takes only its clue piece.
+
+The search goes row by row from the bottom. The cells below the start heights
+try their own pieces first, so the first refill found is the original plus
+whatever grows on it. The bound is a relaxed reach per column: how high it
+could grow from its current top colour if pieces could repeat and only the
+cells already on the board constrained it. A branch that cannot beat the best
+refill, or that has a column unable to regain its start height, is cut. A
+window that runs out of `--time_limit` (default 10 s per window here) keeps the
+best refill found. Next to a complete column with no wall beside it over many
+rows the refills cannot be exhausted, and those windows run to the limit.
+
+| `--rotate` | `--ccw`: columns grow from, sweep starts at | `--cw` |
+|---|---|---|
+| 0 (default) | bottom, left | bottom, right |
+| 1 | right, bottom | left, bottom |
+| 2 | top, right | top, left |
+| 3 or -1 | left, top | right, top |
+
+One board per input is written, rows in input order, ids
+`<input-id>_<line><tag><gain>`: tag `s` complete, `c` otherwise, and the
+pieces added (`c0` is the input unchanged). The output does not depend on the
+thread count unless a window hits `--time_limit` or `--wall_time`. Each board
+gets one `[board]` line: `pieces=a->b (+d)`, the windows searched, improved,
+out of time and skipped as complete, and `moved=`, the pieces relocated below
+the start heights. `--verbose` adds a `[window]` line per searched window
+(heights before and after, nodes, seconds). An input with a break, a piece
+seated against the frame wrongly or a misplaced clue is reported `SKIP` with
+the cell and not written. For another sweep, run it again on its output, for
+example with another `--rotate`. The strip-search flags (`--rounds --passes
+--ties --tie_depth --hold_band --stop_row --breaks` and the corner pins) are
+refused.
 
 ---
 

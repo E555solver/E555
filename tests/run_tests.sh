@@ -111,6 +111,7 @@ ALL_STEPS=(
     "roundhouse_legal|extra|roundhouse|every emitted board is break-free and frame-legal"
     "roundhouse_cw|extra|roundhouse|--cw mirrors the seed, so the spiral runs the other way round"
     "roundhouse_hold_band|extra|roundhouse|--hold_band keeps the far half of the final side and searches the near half"
+    "roundhouse_columns|extra|roundhouse|--columns refills column windows from the bottom: skylines rebuilt to 480, rotated and mirrored"
     "backtracker_dives|extra|backtracker|greedy dives on the example board, plus an own-output round-trip"
     "backtracker_exhaustive|core|backtracker|exhaustive enumeration identical at 1 and 4 threads"
     "backtracker_stop_band|extra|backtracker|--stop_row/--stop_column emit exact, finalizer-shaped bands"
@@ -2066,6 +2067,100 @@ EOF
     grep -q "already fixes the final-side endpoint" "$OUT/roundhouse_hold_bad.log" || \
         { cat "$OUT/roundhouse_hold_bad.log"; fail "the conflicting pair was not explained"; }
     echo "ok: held levels met, a damaged band falls back and still runs, --stop_row refused"
+}
+
+# --columns slides a W-column window across the frame and refills it from the
+# bottom; no column may end lower than it started. Fixtures cut columns of the
+# known solution to uneven heights: the sweep must rebuild a complete 480, and
+# columns that no searched window touched must come back byte-identical -- a
+# board left rotated or mirrored would still score 480, so only that catches
+# a broken map back to the input.
+step_roundhouse_columns() {
+    python3 - data/synth_solution_480.csv "$OUT/rh_cols.csv" "$OUT/rh_cols_rot1.csv" <<'EOF'
+import sys
+src, out0, out1 = sys.argv[1:4]
+line = [l for l in open(src) if l.strip() and not l.lstrip().startswith(("#", "%"))][0]
+f = [t.strip() for t in line.split(",")]
+pos, rot = [int(x) for x in f[-512:-256]], f[-256:]
+def cut(heights, turned):
+    # turned: cut the columns of the frame --rotate 1 sees, i.e. input row c
+    # loses its cells from the left edge up to 15 - height.
+    out = []
+    for x in pos:
+        r, c = divmod(x, 16)
+        col, h = (r, 15 - c) if turned else (c, r)
+        out.append(x if h < heights.get(col, 16) else 999)
+    return out
+def write(dst, boards):
+    with open(dst, "w") as fh:
+        for name, p in boards:
+            fh.write(name + ", 0, " + ", ".join(str(x) for x in p) + ", " + ", ".join(rot) + "\n")
+sky = {4: 9, 5: 12, 6: 7, 11: 13}
+write(out0, [("sky", cut(sky, False)), ("full", pos), ("low", cut({2: 3, 3: 0, 8: 5, 9: 11}, False)),
+             ("mid", cut({6: 8, 7: 8, 8: 8}, False)), ("edge", cut({0: 4, 15: 6}, False)),
+             ("r11", cut({c: 12 for c in range(16)}, False))])
+write(out1, [("sky", cut(sky, True))])
+print("ok: column fixtures written")
+EOF
+    local t
+    for t in 1 4; do
+        bin/E555_roundhouse data/synth_seed.txt "$OUT/rh_cols.csv" "$OUT/rh_cols_t$t.csv" \
+            --columns --threads "$t" > "$OUT/roundhouse_cols_t$t.log"
+    done
+    cmp -s "$OUT/rh_cols_t1.csv" "$OUT/rh_cols_t4.csv" || fail "--columns output differs between 1 and 4 threads"
+    bin/E555_roundhouse data/synth_seed.txt "$OUT/rh_cols.csv" "$OUT/rh_cols_cw.csv" \
+        --columns --cw --num_rows 1 > "$OUT/roundhouse_cols_cw.log"
+    bin/E555_roundhouse data/synth_seed.txt "$OUT/rh_cols_rot1.csv" "$OUT/rh_cols_r1.csv" \
+        --columns --rotate 1 > "$OUT/roundhouse_cols_r1.log"
+    python3 - data/synth_seed.txt "$OUT/rh_cols.csv" "$OUT/rh_cols_t1.csv" "$OUT/rh_cols_cw.csv" \
+              "$OUT/rh_cols_rot1.csv" "$OUT/rh_cols_r1.csv" <<'EOF' || exit 1
+import sys
+seed = [list(map(int, l.split()[-4:])) for l in open(sys.argv[1])
+        if len(l.split()) >= 4 and all(t.lstrip("-").isdigit() for t in l.split()[-4:])]
+def rows(p): return [[x.strip() for x in l.split(",")] for l in open(p) if l.strip() and not l.startswith("#")]
+def cells(r):
+    pos, rot = [int(x) for x in r[-512:-256]], [int(x) for x in r[-256:]]
+    return {pos[p]: (p, rot[p]) for p in range(256) if pos[p] != 999}
+def breaks(g):
+    n = 0
+    for cell, (p, s) in g.items():
+        e = [seed[p][(d + s) % 4] for d in range(4)]          # top right bottom left
+        r, c = divmod(cell, 16)
+        if c < 15 and cell + 1 in g:
+            q, t = g[cell + 1]; n += e[1] != seed[q][(3 + t) % 4]
+        if r < 15 and cell + 16 in g:
+            q, t = g[cell + 16]; n += e[0] != seed[q][(2 + t) % 4]
+    return n
+def same_outside(a, b, keep):
+    return all(a.get(x) == b.get(x) for x in range(256) if (x % 16) in keep)
+inp, t1, cw, inp1, r1 = (rows(p) for p in sys.argv[2:7])
+names = [r[0] for r in t1]
+assert names == ["sky_0s23", "full_1s0", "low_2s45", "mid_3s24", "edge_4s22", "r11_5s64"], names
+for a, b in zip(inp, t1):
+    ga, gb = cells(a), cells(b)
+    assert len(gb) == 256 and b[1] == "480" and breaks(gb) == 0, "%s is not a complete 480" % b[0]
+    assert len({p for p, _ in gb.values()}) == 256, "a piece twice in " + b[0]
+assert t1[1][2:] == inp[1][2:], "a complete board must come back unchanged"
+# Windows 2-4 .. 9-11 hold the cut columns of sky: 0-1 and 12-15 are never searched.
+assert same_outside(cells(inp[0]), cells(t1[0]), {0, 1, 12, 13, 14, 15}), "untouched columns moved"
+assert cw[0][1] == "480" and same_outside(cells(inp[0]), cells(cw[0]), {0, 1, 12, 13, 14, 15}), \
+    "--cw: untouched columns moved (a missing un-mirror?)"
+assert r1[0][1] == "480", "--rotate 1 did not rebuild the turned skyline"
+untouched = {x for x in range(256) if x // 16 in (0, 1, 12, 13, 14, 15)}
+a, b = cells(inp1[0]), cells(r1[0])
+assert all(a.get(x) == b.get(x) for x in untouched), "--rotate 1: untouched rows moved (a missing un-rotate?)"
+print("ok: --columns rebuilt 6 skylines to 480 (identical at 1 and 4 threads), --cw and --rotate 1 too")
+EOF
+    # The row-11 cut is only rebuilt by moving pieces below the start heights.
+    grep -q "id=r11 status=DONE pieces=192->256 (+64) .* moved=[1-9]" "$OUT/roundhouse_cols_t1.log" || \
+        { grep "^\[board\]" "$OUT/roundhouse_cols_t1.log"; fail "the row-11 cut was not rebuilt by reorganising"; }
+    if bin/E555_roundhouse data/synth_seed.txt "$OUT/rh_cols.csv" "$OUT/rh_cols_bad.csv" \
+            --columns --passes 2 > "$OUT/roundhouse_cols_bad.log" 2>&1; then
+        fail "--columns --passes 2 was accepted"
+    fi
+    grep -q "strip-search option" "$OUT/roundhouse_cols_bad.log" || \
+        { cat "$OUT/roundhouse_cols_bad.log"; fail "--columns --passes 2: no refusal message"; }
+    echo "ok: a strip-search flag is refused with --columns"
 }
 
 # The roundhouse only ever places pieces matching on every committed side, so a

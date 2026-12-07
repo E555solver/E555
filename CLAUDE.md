@@ -62,6 +62,8 @@ Stage B  src/B_beam/E555_beamer.c             5-5-5 chain DB + wide beam + colou
          src/B_beam/E555_roundhouse.c         rotate 90 deg, grow a W-wide strip; exhaustive, lazy DP oracle;
                                                --passes re-searches the other way round
                                                from every tie (LNS)
+                                               --columns slides a W-column window, refilling it
+                                               bottom-up (no column ends lower)
 Stage C  src/C_tail/E555_topper.py            CP-SAT break minimizer over bands / --holes masks
          src/C_tail/E555_backtracker.c        greedy dives + exhaustive DFS + ratchet + break schedule; --holes auto repair;
                                                --stop_row/--stop_column bands
