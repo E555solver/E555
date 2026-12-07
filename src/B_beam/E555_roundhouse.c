@@ -62,7 +62,9 @@
  *   heights, never lower than they started, and replaces the original only
  *   with more pieces. One board per input, one board per thread.
  *   --columns a,b,.. visits only the windows starting at those frame columns,
- *   in that order.
+ *   in that order. --breaks N lets each column hold N breaks on the left or
+ *   bottom sides of its pieces: each window is searched without new breaks,
+ *   then with them.
  *
  * Parallelism
  *   With more searches in a pass than threads every thread runs its own (its
@@ -3155,6 +3157,7 @@ static uint32_t read_jobs(const char *path, uint32_t *data_rows) {
  * own pieces first, so that refill is at least the original plus growth. */
 
 #define CX_MAX_W 8
+#define CX_MAX_M 4                      /* break layers of the reach bound */
 #define CX_ANY   NUM_COLORS_TOTAL       /* a side with no neighbour to match */
 
 /* Candidates by frame class (bit 0 bottom row, 1 top row, 2 left column, 3
@@ -3215,11 +3218,21 @@ typedef struct {
     int      h0[CX_MAX_W];
     int      hgt[CX_MAX_W];             /* PUZZLE_SIDE while open, else where it ended */
     uint8_t  reach[CX_MAX_W][PUZZLE_SIDE + 1][NUM_COLORS_TOTAL];
+    /* --breaks: reachb[..][m-1] is the reach with m mismatches to spend */
+    uint8_t  reachb[CX_MAX_W][PUZZLE_SIDE + 1][NUM_COLORS_TOTAL][CX_MAX_M];
+    int      M;                         /* layers of reachb filled */
+    /* Breaks owned per column: index j < W the window's columns, W the
+       column right of it (its pieces' left sides face the window). base:
+       on joints the window does not touch; nb: placed by the search; cap:
+       the most the column may end with. */
+    int      base[CX_MAX_W + 1], nb[CX_MAX_W + 1], cap[CX_MAX_W + 1];
+    int      breaks;                    /* sum of nb */
+    bool     allow, has_out;            /* allow: phase B, breaks may be placed */
     Oriented orig[PUZZLE_SIDE][CX_MAX_W];   /* the freed pieces, tried first */
     uint64_t used[4];                   /* pieces on the board outside the free cells */
     const uint64_t *clue_bar;           /* clue pieces: only on their own cell */
     int      placed;
-    int      best[1 + CX_MAX_W];        /* (pieces, heights left to right) */
+    int      best[2 + CX_MAX_W];        /* (pieces, -breaks, heights left to right) */
     Oriented bg[PUZZLE_SIDE][CX_MAX_W];
     bool     bhas[PUZZLE_SIDE][CX_MAX_W];
     bool     found, stop, budget, halted;
@@ -3239,6 +3252,30 @@ static void cx_clock(CxWin *w) {
     } else if (g_config_time_sec > 0.0 && now - w->t0 >= g_config_time_sec) {
         w->stop = true; w->budget = true;
     }
+}
+
+/* Height reachable by column k from height r with colour b on top, spending
+   at most m mismatches (beyond CX_MAX_M: no bound). */
+static inline int cx_H(const CxWin *w, int k, int r, int b, int m) {
+    if (r == PUZZLE_SIDE) return PUZZLE_SIDE;
+    if (m <= 0) return w->reach[k][r][b];
+    if (m > w->M) return PUZZLE_SIDE;
+    return w->reachb[k][r][b][m - 1];
+}
+
+/* Breaks the window's column j may still place; its right side is owned by
+   column j+1, or by the column right of the window. */
+static inline int cx_rem(const CxWin *w, int j) { return w->cap[j] - w->base[j] - w->nb[j]; }
+static inline int cx_rem_right(const CxWin *w, int j) {
+    return j < w->W - 1 ? cx_rem(w, j + 1) : w->has_out ? cx_rem(w, w->W) : 0;
+}
+
+/* Mismatches of o on a cell's constrained sides: xo on those its own column
+   owns (bottom, left, a fixed piece above), xr on its right side. The frame
+   never mismatches: the cell's class admits only pieces seated on it. */
+static inline void cx_mis(const Oriented *o, int b, int l, int rt, int tp, int *xo, int *xr) {
+    *xo = (o->bottom != b) + (l != CX_ANY && o->left != l) + (tp != CX_ANY && o->top != tp);
+    *xr = rt != CX_ANY && o->right != rt;
 }
 
 /* reach[k][r][b]: the highest column k can grow to from height r with colour b
@@ -3277,6 +3314,49 @@ static void cx_reach(CxWin *w) {
     }
 }
 
+/* The reach of cx_reach with m = 1..M mismatches to spend: a cell costs the
+   mismatches of its piece against the bottom colour, the walls and fixed
+   cells. Sound for the search, which spends at most a column's own budget
+   plus its right neighbour's along the column. */
+static void cx_reach_breaks(CxWin *w) {
+    const int W = w->W;
+    for (int m = 1; m <= w->M; m++)
+        for (int k = 0; k < W; k++) {
+            for (int b = 0; b < NUM_COLORS_TOTAL; b++) w->reachb[k][PUZZLE_SIDE][b][m-1] = PUZZLE_SIDE;
+            for (int r = PUZZLE_SIDE - 1; r >= 0; r--) {
+                const int l  = k ? (w->fixed[r][k-1] ? w->g[r][k-1].right : CX_ANY) : w->wall_l[r];
+                const int rt = k < W-1 ? (w->fixed[r][k+1] ? w->g[r][k+1].left : CX_ANY) : w->wall_r[r];
+                const int tp = r < PUZZLE_SIDE-1 && w->fixed[r+1][k] ? w->g[r+1][k].bottom : CX_ANY;
+                for (int b = 0; b < NUM_COLORS_TOTAL; b++) {
+                    int best = r, xo, xr;
+                    if (w->fixed[r][k]) {
+                        const int x = w->g[r][k].bottom != b;
+                        if (x <= m) best = cx_H(w, k, r+1, w->g[r][k].top, m - x);
+                    } else if (w->clue_pid[r][k] >= 0) {
+                        Oriented o = rh_oriented((uint16_t)w->clue_pid[r][k], w->clue_spin[r][k]);
+                        cx_mis(&o, b, l, rt, tp, &xo, &xr);
+                        if (!used_test(w->used, o.piece_id) && xo + xr <= m)
+                            best = cx_H(w, k, r+1, o.top, m - xo - xr);
+                    } else {
+                        const int cl = w->cls[r][k];
+                        for (int bb = 0; bb < NUM_COLORS_TOTAL && best < PUZZLE_SIDE; bb++) {
+                            const Oriented *e = g_cx_ent + g_cx_off[cl][bb][CX_ANY];
+                            for (uint32_t i = 0, n = g_cx_cnt[cl][bb][CX_ANY]; i < n && best < PUZZLE_SIDE; i++) {
+                                const Oriented *o = &e[i];
+                                cx_mis(o, b, l, rt, tp, &xo, &xr);
+                                if (xo + xr > m) continue;
+                                if (used_test(w->used, o->piece_id) || used_test(w->clue_bar, o->piece_id)) continue;
+                                const int h = cx_H(w, k, r+1, o->top, m - xo - xr);
+                                if (h > best) best = h;
+                            }
+                        }
+                    }
+                    w->reachb[k][r][b][m-1] = (uint8_t)best;
+                }
+            }
+        }
+}
+
 /* Cells row by row from the bottom, left to right; a column's cells bottom-up,
    so the cell below is always decided. A neighbour not decided yet is matched
    when it is placed. Each cell either takes a piece or, at or above its
@@ -3290,16 +3370,17 @@ static void cx_dfs(CxWin *w, int idx) {
         if (w->hgt[j] <= r || w->fixed[r][j]) { idx++; continue; }
         break;
     }
-    int v[1 + CX_MAX_W];
-    for (int k = 0; k < W; k++) v[1 + k] = w->hgt[k];
+    int v[2 + CX_MAX_W];
+    v[1] = -w->breaks;
+    for (int k = 0; k < W; k++) v[2 + k] = w->hgt[k];
     if (idx == w->ncell) {
         v[0] = w->placed;
-        if (cx_cmp(v, w->best, 1 + W) > 0) {
-            memcpy(w->best, v, sizeof(int) * (size_t)(1 + W));
+        if (cx_cmp(v, w->best, 2 + W) > 0) {
+            memcpy(w->best, v, sizeof(int) * (size_t)(2 + W));
             memcpy(w->bg, w->g, sizeof w->bg);
             memcpy(w->bhas, w->has, sizeof w->bhas);
             w->found = true;
-            if (w->placed == w->n_cells) w->stop = true;   /* every cell filled */
+            if (w->placed == w->n_cells && !w->breaks) w->stop = true;   /* every cell, no break */
         }
         return;
     }
@@ -3310,26 +3391,31 @@ static void cx_dfs(CxWin *w, int idx) {
     for (int k = 0; k < W; k++) {
         if (w->hgt[k] != PUZZLE_SIDE) continue;
         const int nr = k < j ? r + 1 : r;
-        const int H = nr == PUZZLE_SIDE ? PUZZLE_SIDE
-                    : w->reach[k][nr][nr ? w->g[nr-1][k].top : 0];
+        const int m = w->allow ? cx_rem(w, k) + cx_rem_right(w, k) : 0;
+        const int H = cx_H(w, k, nr, nr ? w->g[nr-1][k].top : 0, m);
         if (H < w->h0[k]) return;
-        v[1 + k] = H;
+        v[2 + k] = H;
         rest += w->free_above[nr][k] - w->free_above[H][k];
     }
     v[0] = w->placed + rest;
-    if (cx_cmp(v, w->best, 1 + W) <= 0) return;
+    if (cx_cmp(v, w->best, 2 + W) <= 0) return;
 
     const int b  = r ? w->g[r-1][j].top : 0;
     const int l  = j ? (w->has[r][j-1] ? w->g[r][j-1].right : CX_ANY) : w->wall_l[r];
     const int rt = j < W-1 ? (w->has[r][j+1] ? w->g[r][j+1].left : CX_ANY) : w->wall_r[r];
     const int tp = r < PUZZLE_SIDE-1 && w->has[r+1][j] ? w->g[r+1][j].bottom : CX_ANY;
     const int k  = w->cls[r][j];
+    const int ri = j < W-1 ? j + 1 : W;          /* owner of the right side */
     if (w->clue_pid[r][j] >= 0) {
         Oriented o = rh_oriented((uint16_t)w->clue_pid[r][j], w->clue_spin[r][j]);
-        if (!used_test(w->used, o.piece_id) && o.bottom == b && (l == CX_ANY || o.left == l) &&
-            (rt == CX_ANY || o.right == rt) && (tp == CX_ANY || o.top == tp)) {
+        int xo, xr;
+        cx_mis(&o, b, l, rt, tp, &xo, &xr);
+        if (!used_test(w->used, o.piece_id) &&
+            (!(xo + xr) || (w->allow && xo <= cx_rem(w, j) && xr <= cx_rem_right(w, j)))) {
             w->g[r][j] = o; w->has[r][j] = true; used_set(w->used, o.piece_id); w->placed++;
+            w->nb[j] += xo; w->nb[ri] += xr; w->breaks += xo + xr;
             cx_dfs(w, idx + 1);
+            w->nb[j] -= xo; w->nb[ri] -= xr; w->breaks -= xo + xr;
             w->placed--; used_clear(w->used, o.piece_id); w->has[r][j] = false;
         }
     } else {
@@ -3354,6 +3440,24 @@ static void cx_dfs(CxWin *w, int idx) {
             cx_dfs(w, idx + 1);
             w->placed--; used_clear(w->used, o->piece_id); w->has[r][j] = false;
         }
+        /* Phase B: then the pieces that break a side whose owner has budget
+           left, every bottom colour scanned, in index order. */
+        const int ro = w->allow ? cx_rem(w, j) : 0, rr = w->allow ? cx_rem_right(w, j) : 0;
+        for (int bb = 0; bb < NUM_COLORS_TOTAL && (ro > 0 || rr > 0) && !w->stop; bb++) {
+            const Oriented *e = g_cx_ent + g_cx_off[k][bb][CX_ANY];
+            for (uint32_t i = 0, n = g_cx_cnt[k][bb][CX_ANY]; i < n && !w->stop; i++) {
+                const Oriented *o = &e[i];
+                int xo, xr;
+                cx_mis(o, b, l, rt, tp, &xo, &xr);
+                if (!(xo + xr) || xo > ro || xr > rr) continue;
+                if (used_test(w->used, o->piece_id) || used_test(w->clue_bar, o->piece_id)) continue;
+                w->g[r][j] = *o; w->has[r][j] = true; used_set(w->used, o->piece_id); w->placed++;
+                w->nb[j] += xo; w->nb[ri] += xr; w->breaks += xo + xr;
+                cx_dfs(w, idx + 1);
+                w->nb[j] -= xo; w->nb[ri] -= xr; w->breaks -= xo + xr;
+                w->placed--; used_clear(w->used, o->piece_id); w->has[r][j] = false;
+            }
+        }
     }
     /* End column j here: never below where it started. */
     if (r >= w->h0[j] && !w->stop) {
@@ -3363,9 +3467,9 @@ static void cx_dfs(CxWin *w, int idx) {
     }
 }
 
-/* Whole-board check in frame space: legal seats, no break, each piece once.
-   Names the first fault in input coordinates. */
-static bool cx_board_ok(char *why, size_t n) {
+/* Whole-board check in frame space: legal seats, each piece once and, unless
+   breaks are allowed, no break. Names the first fault in input coordinates. */
+static bool cx_board_ok(char *why, size_t n, bool allow_breaks) {
     uint64_t seen[4] = { 0, 0, 0, 0 };
     for (int r = 0; r < PUZZLE_SIDE; r++)
         for (int c = 0; c < PUZZLE_SIDE; c++) {
@@ -3381,6 +3485,7 @@ static bool cx_board_ok(char *why, size_t n) {
                 snprintf(why, n, "piece %u does not fit cell (%d,%d)", o->piece_id, ar, ac);
                 return false;
             }
+            if (allow_breaks) continue;
             int nr = -1, nc = -1;
             if (c+1 < PUZZLE_SIDE && RH->has[r][c+1] && o->right != RH->grid[r][c+1].left) { nr = r; nc = c+1; }
             else if (r+1 < PUZZLE_SIDE && RH->has[r+1][c] && o->top != RH->grid[r+1][c].bottom) { nr = r+1; nc = c; }
@@ -3399,8 +3504,33 @@ static int cx_height(int c) {
     return h;
 }
 
+/* A board cell the window w at c0 frees (a placed cell that is not fixed). */
+static inline bool cx_freed(const CxWin *w, int c0, int r, int c) {
+    return w && c >= c0 && c < c0 + w->W && !w->fixed[r][c - c0];
+}
+
+/* Breaks column c owns: the left and bottom sides of its pieces. With w, the
+   joints touching a cell the window frees are left out. */
+static int cx_col_breaks(int c, const CxWin *w, int c0) {
+    int n = 0;
+    for (int r = 0; r < PUZZLE_SIDE; r++) {
+        if (!RH->has[r][c] || cx_freed(w, c0, r, c)) continue;
+        if (c > 0 && RH->has[r][c-1] && !cx_freed(w, c0, r, c-1) &&
+            RH->grid[r][c-1].right != RH->grid[r][c].left) n++;
+        if (r > 0 && RH->has[r-1][c] && !cx_freed(w, c0, r-1, c) &&
+            RH->grid[r-1][c].top != RH->grid[r][c].bottom) n++;
+    }
+    return n;
+}
+
+static int cx_board_breaks(void) {
+    int n = 0;
+    for (int c = 0; c < PUZZLE_SIDE; c++) n += cx_col_breaks(c, NULL, 0);
+    return n;
+}
+
 typedef struct {
-    int      searched, improved, budget, complete, moved, gain;
+    int      searched, improved, budget, complete, moved, gain, by_break;
     bool     halted;
     uint64_t nodes;
 } CxCount;
@@ -3441,12 +3571,35 @@ static void cx_window(CxWin *w, int c0, const uint64_t clue_bar[4], const Line *
         w->wall_r[r] = c0 + W == PUZZLE_SIDE ? 0
                      : RH->has[r][c0+W] ? RH->grid[r][c0+W].left : CX_ANY;
     }
+    /* --breaks N: each column ends with at most max(N, what it holds now). */
+    w->has_out = c0 + W < PUZZLE_SIDE;
+    int orig_brk = 0, need = 0;
+    for (int j = 0; j <= W; j++) {
+        if (j == W && !w->has_out) break;
+        const int now = cx_col_breaks(c0 + j, NULL, 0);
+        w->base[j] = cx_col_breaks(c0 + j, w, c0);
+        w->cap[j] = now > g_max_breaks ? now : g_max_breaks;
+        orig_brk += now - w->base[j];
+    }
+    for (int j = 0; j < W; j++) {
+        const int m = cx_rem(w, j) + cx_rem_right(w, j);
+        if (m > need) need = m;
+    }
     w->best[0] = w->n_freed;
-    for (int j = 0; j < W; j++) w->best[1 + j] = w->h0[j];
+    w->best[1] = -orig_brk;
+    for (int j = 0; j < W; j++) w->best[2 + j] = w->h0[j];
 
     cx_reach(w);
     w->t0 = omp_get_wtime();
-    cx_dfs(w, 0);
+    cx_dfs(w, 0);                       /* phase A: no new break */
+    int best_a[2 + CX_MAX_W];
+    memcpy(best_a, w->best, sizeof best_a);
+    if (g_max_breaks > 0 && need > 0 && !w->stop) {
+        w->M = need < CX_MAX_M ? need : CX_MAX_M;
+        cx_reach_breaks(w);
+        w->allow = true;
+        cx_dfs(w, 0);                   /* phase B: breaks within budget */
+    }
     const double sec = omp_get_wtime() - w->t0;
     ct->searched++; ct->nodes += w->nodes;
     if (w->budget) ct->budget++;
@@ -3477,9 +3630,21 @@ static void cx_window(CxWin *w, int c0, const uint64_t clue_bar[4], const Line *
                 used_set(RH->placed, w->bg[r][j].piece_id); RH->n_placed++;
             }
         char why[160];
-        if (!cx_board_ok(why, sizeof why))
+        if (!cx_board_ok(why, sizeof why, g_max_breaks > 0))
             fatal("--columns invariant failed on line %u after columns %d..%d: %s",
                   L->line, c0, c0 + W - 1, why);
+        int placed_brk = 0;
+        for (int j = 0; j <= W && (j < W || w->has_out); j++) {
+            const int now = cx_col_breaks(c0 + j, NULL, 0);
+            if (now > w->cap[j])
+                fatal("--columns invariant failed on line %u: column %d holds %d breaks, at most %d",
+                      L->line, c0 + j, now, w->cap[j]);
+            placed_brk += now - w->base[j];
+        }
+        if (placed_brk != -w->best[1])
+            fatal("--columns invariant failed on line %u: %d breaks placed, the search counted %d",
+                  L->line, placed_brk, -w->best[1]);
+        if (cx_cmp(w->best, best_a, 2 + W) != 0) ct->by_break++;
         for (int j = 0; j < W; j++)
             if (cx_height(c0 + j) < w->h0[j])
                 fatal("--columns invariant failed on line %u: column %d fell from %d to %d",
@@ -3493,10 +3658,11 @@ static void cx_window(CxWin *w, int c0, const uint64_t clue_bar[4], const Line *
             nb += (size_t)snprintf(hb + nb, sizeof hb - nb, "%s%d", j ? "," : "", w->h0[j]);
             na += (size_t)snprintf(ha + na, sizeof ha - na, "%s%d", j ? "," : "", cx_height(c0 + j));
         }
-        char nn[32];
+        char nn[32], bk[32] = "";
+        if (g_max_breaks > 0) snprintf(bk, sizeof bk, " breaks=%d", w->found ? -w->best[1] : orig_brk);
         #pragma omp critical(report)
-        printf("[window] line=%u cols=%d-%d heights=%s->%s +%d moved=%d nodes=%s sec=%.3f%s\n",
-               L->line, c0, c0 + W - 1, hb, ha, gain, moved, fmt_cnt(nn, sizeof nn, w->nodes),
+        printf("[window] line=%u cols=%d-%d heights=%s->%s +%d%s moved=%d nodes=%s sec=%.3f%s\n",
+               L->line, c0, c0 + W - 1, hb, ha, gain, bk, moved, fmt_cnt(nn, sizeof nn, w->nodes),
                sec, w->budget ? " BUDGET" : w->halted ? " STOPPED" : "");
     }
 }
@@ -3504,8 +3670,8 @@ static void cx_window(CxWin *w, int c0, const uint64_t clue_bar[4], const Line *
 static struct {
     uint32_t swept, skip, improved, not_started, budget_boards, stopped_boards;
     uint32_t win_searched, win_improved, win_budget, win_complete;
-    uint64_t gain, moved, nodes;
-    int      gain_max;
+    uint64_t gain, moved, nodes, breaks, win_by_break;
+    int      gain_max, breaks_max;
     double   sec;
 } g_cx;
 
@@ -3548,7 +3714,7 @@ static void cx_line(uint32_t li, CxResult *res) {
     }
     for (int i = 0; i < o_rotate; i++) rotate_cw();
     rh->rot_applied = o_rotate;
-    if (!L->bad[0] && !why[0]) cx_board_ok(why, sizeof why);
+    if (!L->bad[0] && !why[0]) cx_board_ok(why, sizeof why, g_max_breaks > 0);
 
     /* Clue pieces: each enabled one on its own cell or off the board, and
        that cell holding nothing else. */
@@ -3579,6 +3745,7 @@ static void cx_line(uint32_t li, CxResult *res) {
     }
 
     const int p0 = rh->n_placed;
+    const int k0 = g_max_breaks > 0 ? cx_board_breaks() : 0;
     CxCount ct; memset(&ct, 0, sizeof ct);
     CxWin *w = xmalloc(sizeof *w);
     const int nwin = o_ncols ? o_ncols : PUZZLE_SIDE - o_W + 1;
@@ -3590,6 +3757,7 @@ static void cx_line(uint32_t li, CxResult *res) {
         cx_window(w, c0, clue_bar, L, &ct);
     }
     free(w);
+    const int k1 = g_max_breaks > 0 ? cx_board_breaks() : 0;
 
     Snap s; snapshot(&s);
     snap_to_user(&s, &res->out);
@@ -3601,10 +3769,15 @@ static void cx_line(uint32_t li, CxResult *res) {
     const char *st = ct.halted ? "STOPPED" : ct.budget ? "BUDGET" : "DONE";
     #pragma omp critical(report)
     {
-        printf("[board] line=%u id=%s status=%s pieces=%d->%d (+%d) windows=%d improved=%d "
+        char bk[40] = "";
+        if (g_max_breaks > 0) snprintf(bk, sizeof bk, " breaks=%d->%d", k0, k1);
+        printf("[board] line=%u id=%s status=%s pieces=%d->%d (+%d)%s windows=%d improved=%d "
                "out_of_time=%d complete=%d moved=%d sec=%.2f\n",
-               L->line, L->id, st, p0, res->out.placed, gain, ct.searched, ct.improved,
+               L->line, L->id, st, p0, res->out.placed, gain, bk, ct.searched, ct.improved,
                ct.budget, ct.complete, ct.moved, sec);
+        g_cx.breaks += (uint64_t)k1;
+        if (k1 > g_cx.breaks_max) g_cx.breaks_max = k1;
+        g_cx.win_by_break += (uint64_t)ct.by_break;
         g_cx.swept++;
         if (gain > 0) g_cx.improved++;
         if (ct.budget) g_cx.budget_boards++;
@@ -3693,6 +3866,8 @@ static void print_columns_cfg(void) {
     if (g_max_wall_sec > 0) printf("%gs", g_max_wall_sec); else printf("none");
     printf(" max_emitted=");
     if (g_max_boards) printf("%" PRIu64 "\n", g_max_boards); else printf("none\n");
+    if (g_max_breaks > 0)
+        printf("[cfg] breaks: at most %d per column, on the left or bottom side of its pieces\n", g_max_breaks);
     printf("[cfg] threads=%d (one board per thread)", g_nthreads);
     if (g_clue_mask) printf(" clues=%s%s", g_clue_mask & CLUE_CENTER ? "center" : "",
                             (g_clue_mask & CLUE_CORNERS) ? (g_clue_mask & CLUE_CENTER ? "+corners" : "corners") : "");
@@ -3711,6 +3886,10 @@ static void print_columns_summary(double wall) {
     printf("[sum] windows: %u searched, %u improved, %u out of time (--time_limit, best so far kept), "
            "%u skipped (already complete); %" PRIu64 " pieces moved below the start heights\n",
            g_cx.win_searched, g_cx.win_improved, g_cx.win_budget, g_cx.win_complete, g_cx.moved);
+    if (g_max_breaks > 0)
+        printf("[sum] breaks (at most %d per column): %" PRIu64 " on the swept boards (mean %.2f, max %d); "
+               "%" PRIu64 " windows did better with breaks than without\n", g_max_breaks, g_cx.breaks,
+               g_cx.swept ? (double)g_cx.breaks / g_cx.swept : 0.0, g_cx.breaks_max, g_cx.win_by_break);
     if (g_cx.stopped_boards) printf("[sum] %u board(s) stopped mid-sweep (written as far as they got)\n",
                                     g_cx.stopped_boards);
     printf("[sum] time: wall %s; summed over boards %s; nodes %s (%.0f M/s of wall time)\n",
@@ -3849,6 +4028,10 @@ static const char *k_usage =
 "                         With a list, only the windows starting at frame\n"
 "                         columns a, b, .. (0..16-W), in that order, repeats\n"
 "                         allowed; e.g. --columns 3,4 searches 3-5, then 4-6\n"
+"  --breaks N             with --columns: each column may hold N breaks, on\n"
+"                         the left or bottom side of its pieces (N = 1: at\n"
+"                         most 16 per board); a refill without new breaks is\n"
+"                         searched first, then one with them (same time limit)\n"
 "\n"
 "INPUT / OUTPUT\n"
 "  output.csv             replaced at startup; outputs.txt is written beside it\n"
@@ -3889,7 +4072,7 @@ static void reject_removed_flag(const char *a) {
    removed flags above, so the flag check reads only the parser's literals. */
 static bool strip_only_flag(const char *a) {
     static const char *strip[] = { "--rounds", "--passes", "--ties", "--tie_depth", "--hold_band",
-                                   "--stop_row", "--breaks", "--BL", "--BR", "--TL", "--TR", NULL };
+                                   "--stop_row", "--BL", "--BR", "--TL", "--TR", NULL };
     for (int k = 0; strip[k]; k++) if (!strcmp(a, strip[k])) return true;
     return false;
 }
@@ -3905,6 +4088,7 @@ static void print_cmd(const char *a0, const char *seed_path, const char *csv_pat
         if (g_print_cmd) printf(" --print_cmd");
         if (g_clue_mask & CLUE_CENTER) printf(" --clue_center");
         if (g_clue_mask & CLUE_CORNERS) printf(" --clue_corners");
+        if (g_max_breaks > 0) printf(" --breaks %d", g_max_breaks);
         printf(" --start_row %u --num_rows %u --max_emitted %" PRIu64
                " --time_limit %g --wall_time %g --threads %d\n", o_line_first, o_line_count,
                g_max_boards, g_config_time_sec, g_max_wall_sec, g_nthreads);
@@ -4043,6 +4227,7 @@ int main(int argc, char **argv) {
         if (!o_rotate_set) o_rotate = 0;
         if (!o_time_set) g_config_time_sec = 10.0;
         if (o_W < 1 || o_W > CX_MAX_W) fatal("--strip_width must be 1..%d with --columns", CX_MAX_W);
+        if (g_max_breaks > PUZZLE_SIDE) fatal("--breaks must be 0..%d with --columns", PUZZLE_SIDE);
         for (int k = 0; k < o_ncols; k++)
             if (o_cols[k] > PUZZLE_SIDE - o_W)
                 fatal("--columns: window %d is out of 0..%d for --strip_width %d",

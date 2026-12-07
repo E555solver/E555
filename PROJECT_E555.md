@@ -2120,7 +2120,7 @@ well short of the top. The useful output is the deepest board, for Stage C.
 | `--stop_row R` | -- | stop the final side at frame level R (not with `--hold_band` or `--passes` above 1) |
 | `--BL/--BR/--TL/--TR P` | -- | pin a corner piece by its role on the input board |
 | `--ties N`, `--tie_depth N` | 1, 2 | most different boards kept per search, and how much they differ (7.3) |
-| `--breaks B` | 0 | greedy fill with at most B mismatches |
+| `--breaks B` | 0 | greedy fill with at most B mismatches (`--columns`: each column may hold B breaks, on its pieces' left or bottom sides, 7.6) |
 | `--time_limit S` | 600 | seconds per search (`--columns`: per window, default 10) |
 | `--wall_time S`, `--max_emitted N` | 0, 0 | per run |
 | `--clue_center`, `--clue_corners` | off | 7.3 |
@@ -2185,8 +2185,39 @@ had just placed). `--verbose` adds a `[window]` line per searched window
 seated against the frame wrongly or a misplaced clue is reported `SKIP` with
 the cell and not written. For another sweep, run it again on its output, for
 example with another `--rotate`. The strip-search flags (`--rounds --passes
---ties --tie_depth --hold_band --stop_row --breaks` and the corner pins) are
-refused.
+--ties --tie_depth --hold_band --stop_row` and the corner pins) are refused.
+
+**`--breaks N` with `--columns`** lets each frame column hold N breaks (N = 1:
+at most 16 per board). A joint belongs to the column of the piece whose left
+or bottom side it is, so a column's budget is its own; the joint on a window's
+right side belongs to the column right of it. An input may then carry breaks,
+and a column already holding N or more gains none. Each window is searched
+twice within its `--time_limit`: first without new breaks (as without the
+flag), then with them, starting from that refill so it is only replaced by a
+better one. The best refill is the most pieces, then the fewest breaks, then
+the tallest columns from the left; the pieces that break a side are tried
+after those that match. The reach bound counts mismatches too. `[board]`
+lines add `breaks=a->b` and the summary the breaks per board. The ownership
+follows the frame: a board swept again at another `--rotate` may start with
+two breaks in a column, which it keeps but does not add to.
+
+Measured with `--breaks 1` on the same 671 boards (4 threads, 10 s per window):
+
+| `--rotate` | pieces added: mean (max) | breaks per board: mean (max) | score: mean (max) | windows at the limit | wall |
+|---|---|---|---|---|---|
+| 0, no breaks | +39.9 (45) | 0 | 414.3 (424) | 0 | 0 s |
+| 0 | +53.4 (58) | 13.9 (16) | 438.0 (449) | 0 | 2m30s |
+| 2, no breaks | +45.4 (50) | 0 | 424.0 (435) | 0 | 1 s |
+| 2 | +56.6 (60) | 13.8 (16) | 442.7 (451) | 86 of 9394 | 34 min |
+
+- Every board scores higher than its break-free sweep, and the output does
+  not depend on the thread count when no window hits the limit.
+- A build without the break layers of the bound wrote the same boards. An
+  independent enumeration with the ownership rule found the same best refill
+  (pieces, breaks, heights) for the first window of 114 cut boards (one- and
+  two-column windows, most of them needing breaks).
+- Breaks do not make a better start for a dive: the diver finished these
+  boards 7 to 8 points below the inputs, as without breaks.
 
 Measured on the 671 row-11 beamer boards of the real puzzle (192 pieces, the
 centre clue on), 4 threads, defaults otherwise. Every output was checked

@@ -46,3 +46,7 @@ bin/E555_roundhouse data/seed_Edge5.txt beam_out/beam_completions_random_11.csv 
   --columns --rotate 2 --clue_center --time_limit 1 --threads 8 --print_cmd > rh_cols2.out 2>&1
 bin/E555_roundhouse data/seed_Edge5.txt rh_cols2.csv rh_cols20.csv \
   --columns --rotate 0 --clue_center --time_limit 1 --threads 8 --print_cmd > rh_cols20.out 2>&1
+
+# 2026-12-07 -- roundhouse --columns with one break per column on row-11 beamer boards, growing from the top edge (671 boards: +56.6 pieces and 13.8 breaks per board, score 442.7 mean / 451 max, about 30 min on 4 threads).
+bin/E555_roundhouse data/seed_Edge5.txt beam_out/beam_completions_random_11.csv rh_cols2_b1.csv \
+  --columns --rotate 2 --breaks 1 --clue_center --threads 8 --print_cmd > rh_cols2_b1.out 2>&1

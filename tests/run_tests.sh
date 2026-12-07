@@ -2076,9 +2076,9 @@ EOF
 # board left rotated or mirrored would still score 480, so only that catches
 # a broken map back to the input.
 step_roundhouse_columns() {
-    python3 - data/synth_solution_480.csv "$OUT/rh_cols.csv" "$OUT/rh_cols_rot1.csv" <<'EOF'
+    python3 - data/synth_solution_480.csv "$OUT/rh_cols.csv" "$OUT/rh_cols_rot1.csv" "$OUT/rh_cols_brk.csv" <<'EOF'
 import sys
-src, out0, out1 = sys.argv[1:4]
+src, out0, out1, out2 = sys.argv[1:5]
 line = [l for l in open(src) if l.strip() and not l.lstrip().startswith(("#", "%"))][0]
 f = [t.strip() for t in line.split(",")]
 pos, rot = [int(x) for x in f[-512:-256]], f[-256:]
@@ -2100,6 +2100,13 @@ write(out0, [("sky", cut(sky, False)), ("full", pos), ("low", cut({2: 3, 3: 0, 8
              ("mid", cut({6: 8, 7: 8, 8: 8}, False)), ("edge", cut({0: 4, 15: 6}, False)),
              ("r11", cut({c: 12 for c in range(16)}, False))])
 write(out1, [("sky", cut(sky, True))])
+# hide: columns 4-6 cut to 8, and the piece of (12,5) floats alone on (14,13)
+# (its neighbours cut away), so column 5 stops at 12 without a break.
+hide = cut({4: 8, 5: 8, 6: 8, 12: 14, 13: 13, 14: 14}, False)
+at = {x: p for p, x in enumerate(pos)}
+hide[at[14 * 16 + 13]] = 999
+hide[at[12 * 16 + 5]] = 14 * 16 + 13
+write(out2, [("hide", hide)])
 print("ok: column fixtures written")
 EOF
     local t
@@ -2116,8 +2123,21 @@ EOF
         --columns 4 --num_rows 1 > "$OUT/roundhouse_cols_list.log"
     grep -q "id=sky status=DONE .* windows=1 " "$OUT/roundhouse_cols_list.log" || \
         { grep "^\[board\]" "$OUT/roundhouse_cols_list.log"; fail "--columns 4 did not search one window"; }
+    # --breaks 1: at most one break per column, on a piece's left or bottom side.
+    for t in 1 4; do
+        bin/E555_roundhouse data/synth_seed.txt "$OUT/rh_cols_brk.csv" "$OUT/rh_cols_brk_t$t.csv" \
+            --columns 4 --breaks 1 --threads "$t" > "$OUT/roundhouse_cols_brk_t$t.log"
+    done
+    cmp -s "$OUT/rh_cols_brk_t1.csv" "$OUT/rh_cols_brk_t4.csv" || fail "--columns --breaks output differs between 1 and 4 threads"
+    bin/E555_roundhouse data/synth_seed.txt "$OUT/rh_cols_brk.csv" "$OUT/rh_cols_brk_0.csv" \
+        --columns 4 > "$OUT/roundhouse_cols_brk_0.log"
+    grep -q "id=hide status=DONE pieces=226->246 (+20) " "$OUT/roundhouse_cols_brk_0.log" || \
+        { grep "^\[board\]" "$OUT/roundhouse_cols_brk_0.log"; fail "the break-free refill of the hide fixture changed"; }
+    grep -q "id=hide status=DONE pieces=226->247 (+21) breaks=0->2 " "$OUT/roundhouse_cols_brk_t1.log" || \
+        { grep "^\[board\]" "$OUT/roundhouse_cols_brk_t1.log"; fail "--breaks 1 did not pass the hidden piece"; }
     python3 - data/synth_seed.txt "$OUT/rh_cols.csv" "$OUT/rh_cols_t1.csv" "$OUT/rh_cols_cw.csv" \
-              "$OUT/rh_cols_rot1.csv" "$OUT/rh_cols_r1.csv" "$OUT/rh_cols_list.csv" <<'EOF' || exit 1
+              "$OUT/rh_cols_rot1.csv" "$OUT/rh_cols_r1.csv" "$OUT/rh_cols_list.csv" \
+              "$OUT/rh_cols_brk.csv" "$OUT/rh_cols_brk_t1.csv" <<'EOF' || exit 1
 import sys
 seed = [list(map(int, l.split()[-4:])) for l in open(sys.argv[1])
         if len(l.split()) >= 4 and all(t.lstrip("-").isdigit() for t in l.split()[-4:])]
@@ -2159,8 +2179,21 @@ ga, gl = cells(inp[0]), cells(lst[0])
 assert all(x in gl for x in range(256) if x % 16 in (4, 5, 6)) and breaks(gl) == 0, \
     "--columns 4 did not complete columns 4-6"
 assert same_outside(ga, gl, set(range(16)) - {4, 5, 6}), "--columns 4 changed a column outside 4-6"
+# --breaks 1: each column owns at most one break (the left and bottom sides of
+# its pieces), and nothing outside columns 4-6 moved.
+hb, ho = cells(rows(sys.argv[8])[0]), cells(rows(sys.argv[9])[0])
+assert same_outside(hb, ho, set(range(16)) - {4, 5, 6}), "--breaks: a column outside 4-6 changed"
+own = [0] * 16
+for cell, (p, s) in ho.items():
+    e = [seed[p][(d + s) % 4] for d in range(4)]          # top right bottom left
+    r, c = divmod(cell, 16)
+    if c > 0 and cell - 1 in ho:
+        q, t = ho[cell - 1]; own[c] += e[3] != seed[q][(1 + t) % 4]
+    if r > 0 and cell - 16 in ho:
+        q, t = ho[cell - 16]; own[c] += e[2] != seed[q][t % 4]
+assert max(own) <= 1 and sum(own) == 2, "--breaks 1: breaks per column %s" % own
 print("ok: --columns rebuilt 6 skylines to 480 (identical at 1 and 4 threads), --cw and --rotate 1 too;"
-      " --columns 4 completed only columns 4-6")
+      " --columns 4 completed only columns 4-6; --breaks 1 passed a hidden piece with 2 breaks")
 EOF
     # The row-11 cut is only rebuilt by moving pieces below the start heights.
     grep -q "id=r11 status=DONE pieces=192->256 (+64) .* moved=[1-9]" "$OUT/roundhouse_cols_t1.log" || \
