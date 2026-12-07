@@ -2170,8 +2170,9 @@ One board per input is written, rows in input order, ids
 pieces added (`c0` is the input unchanged). The output does not depend on the
 thread count unless a window hits `--time_limit` or `--wall_time`. Each board
 gets one `[board]` line: `pieces=a->b (+d)`, the windows searched, improved,
-out of time and skipped as complete, and `moved=`, the pieces relocated below
-the start heights. `--verbose` adds a `[window]` line per searched window
+out of time and skipped as complete, and `moved=`, the pieces placed again
+below a window's start heights (mostly ones the previous, overlapping window
+had just placed). `--verbose` adds a `[window]` line per searched window
 (heights before and after, nodes, seconds). An input with a break, a piece
 seated against the frame wrongly or a misplaced clue is reported `SKIP` with
 the cell and not written. For another sweep, run it again on its output, for
@@ -2190,6 +2191,29 @@ column lower.
 | 1 | +29.5 (43) | 2684, 90 | 4m34s |
 | 2 | +45.4 (50) | 9394, 0 | 1 s |
 | 3 | +41.2 (46) | 2684, 121 | 5m34s |
+
+Heights count from frame row 0, so the rotation decides which edge the columns
+hang from, whether the input's pieces lie below the start heights (freed and
+refilled) or above a gap (fixed), and where the holes left over end up:
+
+- **Rotation 0:** the columns hang from the bottom edge. Each window frees its
+  36 input pieces, must put rows 0..11 back, and grows up into rows 12..15.
+  Trying the original pieces first keeps the core almost as it was (0.7 input
+  pieces move per board). The holes collect at the top border, which a column
+  reaches only when it is full: rows 12 and 15 end 73% and 52% filled.
+- **Rotation 2:** the columns hang from the empty top edge. Every input piece
+  is above the gap and stays fixed, so this is a pure fill of the band. The
+  top border row goes in first and ends 95% filled. The holes collect at the
+  seam with row 11, where a cell must match all four sides: row 12 ends 42%
+  filled.
+- **Rotations 1 and 3** run along rows. Rotation 1 starts at row 10, so its
+  first windows rebuild the complete rows 10 and 11 (these are the windows at
+  the limit), and it reaches the top border row last (27% filled). Rotation 3
+  starts at the top and builds rows 13..15 as a block hanging off the left
+  edge (98% filled), so row 12 then has to match both row 11 and row 13 (3%
+  filled).
+- At every rotation the cells fill best where the sweep starts, because the
+  pieces that fit best get used up first.
 
 - `--cw` is within 0.8 of `--ccw` at every rotation.
 - At rotations 1 and 3 the complete rows 0..11 become complete frame columns,
