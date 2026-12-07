@@ -645,14 +645,16 @@ static inline void sig_bottoms_w(int W, uint32_t sig, uint8_t bot[]) {
    (left,bottom) catalog bucket) plus one terminal field of term_bits (its index
    inside the per-left edge-terminal bucket). */
 static inline uint32_t rh_pack(const RhDb *d, const uint8_t f[], int term) {
+    const int n = clamp_w(d->W) - 1;   /* bounded, so the vectorizer stays inside f[MAX_W] */
     uint32_t w = 0;
-    for (int i = 0; i < d->W - 1; i++) w |= (uint32_t)f[i] << (d->lb_bits * i);
-    return w | ((uint32_t)term << (d->lb_bits * (d->W - 1)));
+    for (int i = 0; i < n; i++) w |= (uint32_t)f[i] << (d->lb_bits * i);
+    return w | ((uint32_t)term << (d->lb_bits * n));
 }
 static inline void rh_unpack(const RhDb *d, uint32_t w, uint8_t f[], int *term) {
+    const int n = clamp_w(d->W) - 1;
     uint32_t m = (1u << d->lb_bits) - 1u, tm = (1u << d->term_bits) - 1u;
-    for (int i = 0; i < d->W - 1; i++) f[i] = (uint8_t)((w >> (d->lb_bits * i)) & m);
-    *term = (int)((w >> (d->lb_bits * (d->W - 1))) & tm);
+    for (int i = 0; i < n; i++) f[i] = (uint8_t)((w >> (d->lb_bits * i)) & m);
+    *term = (int)((w >> (d->lb_bits * n)) & tm);
 }
 
 /* Decode record j of a cell keyed by (la_color, bot[0..W-1]): the catalog
