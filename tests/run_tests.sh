@@ -111,7 +111,7 @@ ALL_STEPS=(
     "roundhouse_legal|extra|roundhouse|every emitted board is break-free and frame-legal"
     "roundhouse_cw|extra|roundhouse|--cw mirrors the seed, so the spiral runs the other way round"
     "roundhouse_hold_band|extra|roundhouse|--hold_band keeps the far half of the final side and searches the near half"
-    "roundhouse_columns|extra|roundhouse|--columns refills column windows from the bottom: skylines rebuilt to 480, rotated and mirrored"
+    "roundhouse_columns|extra|roundhouse|--columns refills column windows from the bottom: skylines rebuilt to 480, rotated and mirrored, one listed window"
     "backtracker_dives|extra|backtracker|greedy dives on the example board, plus an own-output round-trip"
     "backtracker_exhaustive|core|backtracker|exhaustive enumeration identical at 1 and 4 threads"
     "backtracker_stop_band|extra|backtracker|--stop_row/--stop_column emit exact, finalizer-shaped bands"
@@ -2112,8 +2112,12 @@ EOF
         --columns --cw --num_rows 1 > "$OUT/roundhouse_cols_cw.log"
     bin/E555_roundhouse data/synth_seed.txt "$OUT/rh_cols_rot1.csv" "$OUT/rh_cols_r1.csv" \
         --columns --rotate 1 > "$OUT/roundhouse_cols_r1.log"
+    bin/E555_roundhouse data/synth_seed.txt "$OUT/rh_cols.csv" "$OUT/rh_cols_list.csv" \
+        --columns 4 --num_rows 1 > "$OUT/roundhouse_cols_list.log"
+    grep -q "id=sky status=DONE .* windows=1 " "$OUT/roundhouse_cols_list.log" || \
+        { grep "^\[board\]" "$OUT/roundhouse_cols_list.log"; fail "--columns 4 did not search one window"; }
     python3 - data/synth_seed.txt "$OUT/rh_cols.csv" "$OUT/rh_cols_t1.csv" "$OUT/rh_cols_cw.csv" \
-              "$OUT/rh_cols_rot1.csv" "$OUT/rh_cols_r1.csv" <<'EOF' || exit 1
+              "$OUT/rh_cols_rot1.csv" "$OUT/rh_cols_r1.csv" "$OUT/rh_cols_list.csv" <<'EOF' || exit 1
 import sys
 seed = [list(map(int, l.split()[-4:])) for l in open(sys.argv[1])
         if len(l.split()) >= 4 and all(t.lstrip("-").isdigit() for t in l.split()[-4:])]
@@ -2133,7 +2137,7 @@ def breaks(g):
     return n
 def same_outside(a, b, keep):
     return all(a.get(x) == b.get(x) for x in range(256) if (x % 16) in keep)
-inp, t1, cw, inp1, r1 = (rows(p) for p in sys.argv[2:7])
+inp, t1, cw, inp1, r1, lst = (rows(p) for p in sys.argv[2:8])
 names = [r[0] for r in t1]
 assert names == ["sky_0s23", "full_1s0", "low_2s45", "mid_3s24", "edge_4s22", "r11_5s64"], names
 for a, b in zip(inp, t1):
@@ -2149,7 +2153,14 @@ assert r1[0][1] == "480", "--rotate 1 did not rebuild the turned skyline"
 untouched = {x for x in range(256) if x // 16 in (0, 1, 12, 13, 14, 15)}
 a, b = cells(inp1[0]), cells(r1[0])
 assert all(a.get(x) == b.get(x) for x in untouched), "--rotate 1: untouched rows moved (a missing un-rotate?)"
-print("ok: --columns rebuilt 6 skylines to 480 (identical at 1 and 4 threads), --cw and --rotate 1 too")
+# --columns 4: only the window 4-6 (cut to 9/12/7 between full columns) is
+# searched; it comes back complete, and column 11 stays cut.
+ga, gl = cells(inp[0]), cells(lst[0])
+assert all(x in gl for x in range(256) if x % 16 in (4, 5, 6)) and breaks(gl) == 0, \
+    "--columns 4 did not complete columns 4-6"
+assert same_outside(ga, gl, set(range(16)) - {4, 5, 6}), "--columns 4 changed a column outside 4-6"
+print("ok: --columns rebuilt 6 skylines to 480 (identical at 1 and 4 threads), --cw and --rotate 1 too;"
+      " --columns 4 completed only columns 4-6")
 EOF
     # The row-11 cut is only rebuilt by moving pieces below the start heights.
     grep -q "id=r11 status=DONE pieces=192->256 (+64) .* moved=[1-9]" "$OUT/roundhouse_cols_t1.log" || \
@@ -2160,7 +2171,13 @@ EOF
     fi
     grep -q "strip-search option" "$OUT/roundhouse_cols_bad.log" || \
         { cat "$OUT/roundhouse_cols_bad.log"; fail "--columns --passes 2: no refusal message"; }
-    echo "ok: a strip-search flag is refused with --columns"
+    if bin/E555_roundhouse data/synth_seed.txt "$OUT/rh_cols.csv" "$OUT/rh_cols_bad.csv" \
+            --columns 14 > "$OUT/roundhouse_cols_bad14.log" 2>&1; then
+        fail "--columns 14 was accepted at --strip_width 3"
+    fi
+    grep -q "out of 0..13" "$OUT/roundhouse_cols_bad14.log" || \
+        { cat "$OUT/roundhouse_cols_bad14.log"; fail "--columns 14: no range message"; }
+    echo "ok: a strip-search flag and a window past column 13 are refused with --columns"
 }
 
 # The roundhouse only ever places pieces matching on every committed side, so a

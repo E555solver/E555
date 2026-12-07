@@ -2114,7 +2114,7 @@ well short of the top. The useful output is the deepest board, for Stage C.
 | `--strip_width W` | 4 | 2..5; 0 = narrowest usable (`--columns`: the window, 1..8, default 3) |
 | `--rotate K` | 1 | -3..3 quarter-turns before the cut (`--columns`: default 0) |
 | `--ccw` / `--cw` | `--ccw` | spiral direction (of pass 1) |
-| `--columns` | off | slide a W-column window across the frame, refilling it from the bottom; no column ends lower (7.6) |
+| `--columns [a,b,..]` | off | slide a W-column window across the frame, refilling it from the bottom; no column ends lower. With a list, only the windows starting at those frame columns, in that order (7.6) |
 | `--hold_band` | off | rounds 1..3: keep the occupied cells in the half of the final side opposite the traversal and search the other half |
 | `--passes N` | 1 | passes, alternating direction, each from every tie of the last (7.3) |
 | `--stop_row R` | -- | stop the final side at frame level R (not with `--hold_band` or `--passes` above 1) |
@@ -2130,7 +2130,7 @@ well short of the top. The useful output is the deepest board, for Stage C.
 ### 7.6 `--columns` -- sliding column windows
 
 ```
-bin/E555_roundhouse seed.txt boards.csv output.csv --columns [--strip_width W] [--rotate K] [--cw]
+bin/E555_roundhouse seed.txt boards.csv output.csv --columns [a,b,..] [--strip_width W] [--rotate K] [--cw]
 ```
 
 A separate mode on the same frame. A window of W columns (default 3) slides
@@ -2147,6 +2147,14 @@ stays as it was. Each window sees the windows before it, and a window whose
 columns are all complete is skipped. A piece above a gap in its column, and a
 clue piece on its cell under `--clue_center`/`--clue_corners`, stays where it
 is and the refill must match it; an empty clue cell takes only its clue piece.
+
+A list after `--columns` searches only the windows starting at those frame
+columns (each 0..16-W), in the order given; a repeat searches a window again
+after the ones before it have changed. The numbers are frame columns, as in the
+`[window] cols=` lines: at `--rotate 0 --ccw` the input's columns, otherwise
+counted from the edge where the full sweep starts (table below). For example,
+beamer boards written with `--backtrack_min_col 3` have columns 0..3 complete:
+`--columns 3,4` searches columns 3-5, then 4-6, two chances at columns 4 and 5.
 
 The search goes row by row from the bottom. The cells below the start heights
 try their own pieces first, so the first refill found is the original plus

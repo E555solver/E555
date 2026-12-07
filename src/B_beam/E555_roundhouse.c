@@ -61,6 +61,8 @@
  *   from frame row 0 up and refilled exhaustively, columns ending at their own
  *   heights, never lower than they started, and replaces the original only
  *   with more pieces. One board per input, one board per thread.
+ *   --columns a,b,.. visits only the windows starting at those frame columns,
+ *   in that order.
  *
  * Parallelism
  *   With more searches in a pass than threads every thread runs its own (its
@@ -128,6 +130,9 @@ static bool     o_reverse      = false; /* --cw for pass 1 */
 static bool     o_hold_band    = false;
 static int      o_passes       = 1;
 static bool     o_columns      = false; /* --columns: slide a W-column window */
+#define CX_MAX_LIST 64
+static int      o_cols[CX_MAX_LIST];    /* --columns a,b,..: the window starts */
+static int      o_ncols        = 0;     /* 0: the full sweep */
 static bool     o_W_set = false, o_rotate_set = false, o_time_set = false;
 static int      g_stop_level   = -1;    /* --stop_row, -1 = the strip's last */
 static int      g_pin_corner[4] = { -1, -1, -1, -1 };   /* BL BR TL TR (input) */
@@ -3576,7 +3581,9 @@ static void cx_line(uint32_t li, CxResult *res) {
     const int p0 = rh->n_placed;
     CxCount ct; memset(&ct, 0, sizeof ct);
     CxWin *w = xmalloc(sizeof *w);
-    for (int c0 = 0; c0 + o_W <= PUZZLE_SIDE && !ct.halted; c0++) {
+    const int nwin = o_ncols ? o_ncols : PUZZLE_SIDE - o_W + 1;
+    for (int k = 0; k < nwin && !ct.halted; k++) {
+        const int c0 = o_ncols ? o_cols[k] : k;
         bool complete = true;
         for (int j = 0; j < o_W && complete; j++) complete = cx_height(c0 + j) == PUZZLE_SIDE;
         if (complete) { ct.complete++; continue; }
@@ -3648,10 +3655,37 @@ static const char *cx_side(int R0, int C0, int R1, int C1) {
     return b == 0 ? "LEFT" : "RIGHT";
 }
 
+/* --columns a,b,..: the window starts (frame columns), in search order. */
+static void parse_columns_list(const char *v) {
+    o_ncols = 0;
+    for (const char *p = v;; p++) {
+        if (*p < '0' || *p > '9') fatal("--columns: empty entry in \"%s\" (write e.g. 3,4)", v);
+        if (o_ncols == CX_MAX_LIST) fatal("--columns: more than %d windows in the list", CX_MAX_LIST);
+        char *end;
+        long x = strtol(p, &end, 10);
+        if (x > PUZZLE_SIDE) fatal("--columns: window %ld is not a column", x);
+        o_cols[o_ncols++] = (int)x;
+        p = end;
+        if (!*p) break;
+    }
+}
+
+static const char *columns_list(void) {
+    static char buf[4 * CX_MAX_LIST + 1];
+    size_t n = 0;
+    buf[0] = '\0';
+    for (int k = 0; k < o_ncols; k++)
+        n += (size_t)snprintf(buf + n, sizeof buf - n, k ? ",%d" : "%d", o_cols[k]);
+    return buf;
+}
+
 static void print_columns_cfg(void) {
-    printf("[cfg] columns: W=%d, windows at frame columns 0..%d one column apart; rotate=%d %s: "
-           "the columns grow up from the input's %s edge, the sweep starts at its %s edge\n",
-           o_W, PUZZLE_SIDE - o_W, o_rotate == 3 ? -1 : o_rotate, o_reverse ? "CW" : "CCW",
+    char wins[4 * CX_MAX_LIST + 32];
+    if (o_ncols) snprintf(wins, sizeof wins, "%s (listed, in this order)", columns_list());
+    else snprintf(wins, sizeof wins, "0..%d one column apart", PUZZLE_SIDE - o_W);
+    printf("[cfg] columns: W=%d, windows at frame columns %s; rotate=%d %s: "
+           "the columns grow up from the input's %s edge, frame column 0 is at its %s edge\n",
+           o_W, wins, o_rotate == 3 ? -1 : o_rotate, o_reverse ? "CW" : "CCW",
            cx_side(0, 0, 0, PUZZLE_SIDE-1), cx_side(0, 0, PUZZLE_SIDE-1, 0));
     printf("[cfg] time_limit=");
     if (g_config_time_sec > 0) printf("%gs per window", g_config_time_sec); else printf("none");
@@ -3802,7 +3836,7 @@ static const char *k_usage =
 "  --clue_corners         require the four published corner clues\n"
 "\n"
 "COLUMNS (instead of the strip search)\n"
-"  --columns              slide a window of --strip_width columns (default 3)\n"
+"  --columns [a,b,..]     slide a window of --strip_width columns (default 3)\n"
 "                         across the frame, one column at a time, and refill\n"
 "                         it from the bottom with the freed and unplaced\n"
 "                         pieces; no column may end lower than it started.\n"
@@ -3811,7 +3845,10 @@ static const char *k_usage =
 "                         it places more. One board per input. Defaults here:\n"
 "                         --rotate 0, --time_limit 10 per window. Refuses the\n"
 "                         strip flags (--rounds --passes --ties --tie_depth\n"
-"                         --hold_band --stop_row --breaks, corner pins)\n"
+"                         --hold_band --stop_row --breaks, corner pins).\n"
+"                         With a list, only the windows starting at frame\n"
+"                         columns a, b, .. (0..16-W), in that order, repeats\n"
+"                         allowed; e.g. --columns 3,4 searches 3-5, then 4-6\n"
 "\n"
 "INPUT / OUTPUT\n"
 "  output.csv             replaced at startup; outputs.txt is written beside it\n"
@@ -3862,7 +3899,8 @@ static void print_cmd(const char *a0, const char *seed_path, const char *csv_pat
     static const char *corner[4] = { "--BL", "--BR", "--TL", "--TR" };
     printf("[cmd] %s %s %s %s %s", a0, seed_path, csv_path, out_path, o_reverse ? "--cw" : "--ccw");
     if (o_columns) {
-        printf(" --columns --strip_width %d --rotate %d", o_W, o_rotate == 3 ? -1 : o_rotate);
+        printf(" --columns%s%s --strip_width %d --rotate %d", o_ncols ? " " : "",
+               o_ncols ? columns_list() : "", o_W, o_rotate == 3 ? -1 : o_rotate);
         if (g_verbose) printf(" --verbose");
         if (g_print_cmd) printf(" --print_cmd");
         if (g_clue_mask & CLUE_CENTER) printf(" --clue_center");
@@ -3978,7 +4016,11 @@ int main(int argc, char **argv) {
         else if (!strcmp(a, "--ccw")) o_reverse = false;
         else if (!strcmp(a, "--stop_row") && i+1 < argc) g_stop_level = cli_int(a, argv[++i]);
         else if (!strcmp(a, "--hold_band")) o_hold_band = true;
-        else if (!strcmp(a, "--columns")) o_columns = true;
+        else if (!strcmp(a, "--columns")) {
+            o_columns = true;
+            const char *v = i+1 < argc ? argv[i+1] : "";
+            if (v[0] && strspn(v, "0123456789,") == strlen(v)) { i++; parse_columns_list(v); }
+        }
         else if (!strcmp(a, "--passes") && i+1 < argc) o_passes = cli_int(a, argv[++i]);
         else if (!strcmp(a, "--breaks") && i+1 < argc) g_max_breaks = cli_int(a, argv[++i]);
         else if (!strcmp(a, "--clue_center")) g_clue_mask |= CLUE_CENTER;
@@ -4001,6 +4043,10 @@ int main(int argc, char **argv) {
         if (!o_rotate_set) o_rotate = 0;
         if (!o_time_set) g_config_time_sec = 10.0;
         if (o_W < 1 || o_W > CX_MAX_W) fatal("--strip_width must be 1..%d with --columns", CX_MAX_W);
+        for (int k = 0; k < o_ncols; k++)
+            if (o_cols[k] > PUZZLE_SIDE - o_W)
+                fatal("--columns: window %d is out of 0..%d for --strip_width %d",
+                      o_cols[k], PUZZLE_SIDE - o_W, o_W);
     }
     if (o_rounds < 1 || o_rounds > MAX_ROUNDS) fatal("--rounds must be 1..%d", MAX_ROUNDS);
     if (!o_columns && o_W && (o_W < 2 || o_W > MAX_W)) fatal("--strip_width must be 0 or 2..%d", MAX_W);
