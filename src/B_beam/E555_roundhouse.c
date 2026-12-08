@@ -133,6 +133,7 @@ static int      o_rounds       = 3;
 static int      o_rotate       = 1;
 static bool     o_reverse      = false; /* --cw for pass 1 */
 static bool     o_hold_band    = false;
+static bool     o_emit_any     = false; /* --emit_any: write results below the input too */
 static int      o_passes       = 1;
 static bool     o_columns      = false; /* --columns: slide a W-column window */
 #define CX_MAX_LIST 64
@@ -180,7 +181,8 @@ static struct {
     uint32_t rounds4, hold_passes, later_dup;  /* later passes: 4-round shape, held band, DUP */
     uint32_t db_how[4];             /* databases reused, built, filtered, family built */
     uint64_t nodes;
-    uint64_t emit_solved, emit_deepest, emit_joined, emit_filled;
+    uint64_t emit_solved, emit_deepest, emit_joined, emit_filled, emit_input;
+    uint64_t emit_twin, emit_below;     /* rows not written: repeats, below the input */
     double   db_sec, oracle_sec, search_sec;
     int      best_placed, best_score; uint32_t best_line; char best_id[256];
 } g_stats;
@@ -213,7 +215,7 @@ typedef struct {
     uint8_t rot[NUM_PIECES];
     int     placed, score, breaks;
     uint8_t pass;
-    char    tag;                        /* d deepest, s solved, j hold join, f fill */
+    char    tag;                        /* d deepest, s solved, j hold join, f fill, i input */
 } UBoard;
 
 typedef struct {
@@ -2642,6 +2644,8 @@ typedef struct {
     int      reach;                     /* deepest board reached, -1 = none */
     uint32_t written, searches;
     bool     searched;                  /* pass 1 searched it (not SKIP or DUP) */
+    int      best_score;                /* best score of its search results, -1 = none */
+    uint32_t dup_of;                    /* pass 1 DUP: the line searched instead */
 } Line;
 
 /* One search: an input board in pass 1, and in each later pass one tie of a
@@ -2689,7 +2693,34 @@ static void tie_path(const Job *j, uint32_t k, char out[PATH_LEN]) {
     if (n < 0 || n >= PATH_LEN) fatal("board path too long (lower --passes or --ties)");
 }
 
+/* Boards written so far, as hashes of their placements: a board is written
+   once, whichever search or line reaches it again. */
+static uint64_t *g_seen = NULL; static size_t g_seen_sz = 0, g_seen_n = 0;
+static bool seen_insert(uint64_t key) {
+    if (!key) key = 1;
+    if (2 * (g_seen_n + 1) > g_seen_sz) {
+        size_t nsz = g_seen_sz ? g_seen_sz * 2 : 4096;
+        uint64_t *t = calloc(nsz, sizeof *t);
+        if (!t) fatal("out of memory");
+        for (size_t i = 0; i < g_seen_sz; i++) {
+            if (!g_seen[i]) continue;
+            size_t h = (size_t)(g_seen[i] & (nsz - 1));
+            while (t[h]) h = (h + 1) & (nsz - 1);
+            t[h] = g_seen[i];
+        }
+        free(g_seen); g_seen = t; g_seen_sz = nsz;
+    }
+    size_t h = (size_t)(key & (g_seen_sz - 1));
+    while (g_seen[h]) { if (g_seen[h] == key) return false; h = (h + 1) & (g_seen_sz - 1); }
+    g_seen[h] = key; g_seen_n++;
+    return true;
+}
+
 static void write_row(Line *L, const char *path, const UBoard *u) {
+    if (u->tag != 'i' && u->tag != 'f' && u->score > L->best_score) L->best_score = u->score;
+    uint64_t key = 14695981039346656037ULL;
+    for (int i = 0; i < NUM_PIECES; i++) key = mix64(key, (uint64_t)(uint16_t)u->pos[i] << 2 | u->rot[i]);
+    if (!seen_insert(key)) { g_stats.emit_twin++; return; }
     char id[256];
     if (o_passes > 1) snprintf(id, sizeof id, "%s_%up%u%c%s", L->id, L->line, u->pass, u->tag, path);
     else              snprintf(id, sizeof id, "%s_%u%c%s", L->id, L->line, u->tag, path);
@@ -2705,6 +2736,7 @@ static void write_row(Line *L, const char *path, const UBoard *u) {
         case 's': g_stats.emit_solved++; break;
         case 'j': g_stats.emit_joined++; break;
         case 'f': g_stats.emit_filled++; break;
+        case 'i': g_stats.emit_input++; break;
         default:  g_stats.emit_deepest++; break;
     }
     if (u->placed > g_stats.best_placed ||
@@ -2744,6 +2776,7 @@ static void write_job(Job *j, bool can_fill) {
         char path[PATH_LEN];
         for (uint32_t k = 0; k < j->n_ties; k++) {
             if (g_max_boards > 0 && g_emitted >= g_max_boards) break;
+            if (!o_emit_any && j->ties[k].score < L->input.score) { g_stats.emit_below++; continue; }
             tie_path(j, k, path);
             write_row(L, path, &j->ties[k]);
         }
@@ -2844,7 +2877,7 @@ static void run_job_pass(Job *j) {
             printf("[board] line=%u id=%s%s status=DUP reason=\"same kept region as line %u%s%s, "
                    "which is searched instead\"\n", L->line, L->id, passtxt, g_lines[pj->li].line,
                    pj->path[0] ? " branch " : "", pj->path);
-            if (pass == 1) g_stats.dup++; else g_stats.later_dup++;
+            if (pass == 1) { g_stats.dup++; L->dup_of = pj->li; } else g_stats.later_dup++;
             if (pass > 1 && j->cur.placed > L->reach) L->reach = j->cur.placed;
             g_boards_done++;
         }
@@ -2931,7 +2964,7 @@ static void run_job_pass(Job *j) {
     uint32_t *picks = xmalloc((g_ties ? g_ties : 1) * sizeof *picks);
     uint32_t apart = select_ties(sh->best, pool_n, g_ties, picks);
     uint32_t nc = apart < g_ties ? apart : g_ties;
-    if (nc && got >= start_placed) {
+    if (nc && (got >= start_placed || o_emit_any)) {
         j->ties = xmalloc(nc * sizeof(UBoard)); j->n_ties = nc;
         for (uint32_t k = 0; k < nc; k++) {
             const Snap *s = &sh->best[picks[k]];
@@ -3128,6 +3161,21 @@ static void finish_run(void) {
         write_job(j, false);
     }
     RH = NULL;
+    /* A searched board (or one whose search another board made) whose results
+       all score below it is written as it came, unless --emit_any. */
+    for (uint32_t i = 0; i < g_nlines && !o_emit_any; i++) {
+        Line *L = &g_lines[i];
+        if (!L->searched && L->dup_of == UINT32_MAX) continue;
+        int best = L->best_score;
+        if (L->dup_of != UINT32_MAX && g_lines[L->dup_of].best_score > best)
+            best = g_lines[L->dup_of].best_score;
+        if (best >= L->input.score) continue;
+        if (g_max_boards > 0 && g_emitted >= g_max_boards) break;
+        UBoard u = L->input;
+        u.tag = 'i'; u.pass = 1;
+        write_row(L, "", &u);
+    }
+    fflush(g_out_fp);
     for (uint32_t i = 0; i < g_nlines; i++) {
         Line *L = &g_lines[i];
         if (!L->searched) continue;
@@ -3174,7 +3222,7 @@ static uint32_t read_jobs(const char *path, uint32_t *data_rows) {
         if (g_nlines == lcap) { lcap = lcap ? lcap * 2 : 256; g_lines = xrealloc(g_lines, lcap * sizeof(Line)); }
         Line *L = &g_lines[g_nlines++];
         memset(L, 0, sizeof *L);
-        L->line = li; L->best = L->reach = -1;
+        L->line = li; L->best = L->reach = L->best_score = -1; L->dup_of = UINT32_MAX;
         snprintf(L->id, sizeof L->id, "%s", id[0] ? id : "p");
         for (int p = 0; p < NUM_PIECES && !L->bad[0]; p++) {
             if (pos[p] == 999) continue;
@@ -4018,9 +4066,15 @@ static void print_summary(double wall) {
            wall > 0 ? (double)g_stats.nodes / wall / 1e6 : 0.0);
     printf("[sum] written: %" PRIu64 " board(s)", g_emitted);
     if (g_emitted)
-        printf(" (%" PRIu64 " deepest, %" PRIu64 " complete, %" PRIu64 " hold-join, %" PRIu64 " break-fill)",
-               g_stats.emit_deepest, g_stats.emit_solved, g_stats.emit_joined, g_stats.emit_filled);
+        printf(" (%" PRIu64 " deepest, %" PRIu64 " complete, %" PRIu64 " hold-join, %" PRIu64 " break-fill, "
+               "%" PRIu64 " input kept)", g_stats.emit_deepest, g_stats.emit_solved, g_stats.emit_joined,
+               g_stats.emit_filled, g_stats.emit_input);
     printf(" to %s\n", g_out_path);
+    if (g_stats.emit_below || g_stats.emit_twin)
+        printf("[sum] not written: %" PRIu64 " result(s) scoring below their input%s, %" PRIu64
+               " repeat(s) of a board already written\n", g_stats.emit_below,
+               g_stats.emit_below ? " (its input is written instead when nothing else reaches it)" : "",
+               g_stats.emit_twin);
     if (g_emitted)
         printf("[sum] best: %d pieces, score %d (%s)\n", g_stats.best_placed, g_stats.best_score, g_stats.best_id);
     print_time_stamp("ended", wall);
@@ -4060,6 +4114,10 @@ static const char *k_usage =
 "  --time_limit S         seconds per search (default 600; 0=none)\n"
 "  --wall_time S          seconds for the whole run (default 0=none)\n"
 "  --max_emitted N        stop after N written boards (default 0=none)\n"
+"  --emit_any             write each search's results even when they score\n"
+"                         below its input (default: such results are dropped,\n"
+"                         and a searched board none of whose results reaches\n"
+"                         its score is written unchanged, tag i)\n"
 "  --breaks B             also write the best board greedily completed with\n"
 "                         at most B breaks\n"
 "  --clue_center          require the published center clue\n"
@@ -4075,7 +4133,7 @@ static const char *k_usage =
 "                         it places more. One board per input. Defaults here:\n"
 "                         --rotate 0, --time_limit 10 per window. Refuses the\n"
 "                         strip flags (--rounds --passes --ties --tie_depth\n"
-"                         --hold_band --stop_row --breaks, corner pins).\n"
+"                         --hold_band --stop_row --emit_any, corner pins).\n"
 "                         With a list, only the windows starting at frame\n"
 "                         columns a, b, .. (0..16-W), in that order, repeats\n"
 "                         allowed; e.g. --columns 3,4 searches 3-5, then 4-6\n"
@@ -4123,7 +4181,7 @@ static void reject_removed_flag(const char *a) {
    removed flags above, so the flag check reads only the parser's literals. */
 static bool strip_only_flag(const char *a) {
     static const char *strip[] = { "--rounds", "--passes", "--ties", "--tie_depth", "--hold_band",
-                                   "--stop_row", "--BL", "--BR", "--TL", "--TR", NULL };
+                                   "--stop_row", "--BL", "--BR", "--TL", "--TR", "--emit_any", NULL };
     for (int k = 0; strip[k]; k++) if (!strcmp(a, strip[k])) return true;
     return false;
 }
@@ -4146,6 +4204,7 @@ static void print_cmd(const char *a0, const char *seed_path, const char *csv_pat
         return;
     }
     if (o_hold_band) printf(" --hold_band");
+    if (o_emit_any) printf(" --emit_any");
     if (g_verbose) printf(" --verbose");
     if (g_print_cmd) printf(" --print_cmd");
     if (g_clue_mask & CLUE_CENTER) printf(" --clue_center");
@@ -4251,6 +4310,7 @@ int main(int argc, char **argv) {
         else if (!strcmp(a, "--ccw")) o_reverse = false;
         else if (!strcmp(a, "--stop_row") && i+1 < argc) g_stop_level = cli_int(a, argv[++i]);
         else if (!strcmp(a, "--hold_band")) o_hold_band = true;
+        else if (!strcmp(a, "--emit_any")) o_emit_any = true;
         else if (!strcmp(a, "--columns")) {
             o_columns = true;
             const char *v = i+1 < argc ? argv[i+1] : "";

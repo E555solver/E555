@@ -2088,8 +2088,18 @@ Everything goes to the output CSV (replaced at startup), canonical rows with
 ids `<input-id>_<line><tag><n>`, or
 `<input-id>_<line>p<pass><tag><n1>-<n2>...` with `--passes` (the tie picked in
 each pass): tag `s` solved, `d` deepest, `j` hold-join (a held half met with a
-mismatched seam), `f` break-filled. A break-free partial's score is `480 -`
-the junctions its holes leave open. `outputs.txt` is written beside it.
+mismatched seam), `f` break-filled, `i` the input unchanged. A break-free
+partial's score is `480 -` the junctions its holes leave open. `outputs.txt` is
+written beside it.
+
+Every searched board leaves at least one row, so roundhouse calls chain
+without losing boards. A result scoring below its input is not written; a
+board none of whose results reaches its input's score is written as it came
+(`i`). A `DUP` board counts its twin's results, so it is written back only
+when they score below it. A board identical to one already written is not
+written again; `[sum] not written:` counts both kinds. `--emit_any` writes
+every result instead, even below the input, and no input. `SKIP` boards (not
+searched) are not written.
 
 Threads: with at least as many searches in a pass as threads, each thread runs
 its own (its own database and oracles; with as many families as threads, a
@@ -2134,6 +2144,7 @@ well short of the top. The useful output is the deepest board, for Stage C.
 | `--breaks B` | 0 | greedy fill with at most B mismatches (`--columns`: each column may hold B breaks, on its pieces' left or bottom sides, 7.6) |
 | `--time_limit S` | 600 | seconds per search (`--columns`: per window, default 10) |
 | `--wall_time S`, `--max_emitted N` | 0, 0 | per run |
+| `--emit_any` | off | write each search's results even when they score below its input (default: such results are dropped and the input is written back, tag `i`, 7.3) |
 | `--clue_center`, `--clue_corners` | off | 7.3 |
 | `--start_row N`, `--num_rows N` | 0, 0 = all | input window |
 | `--threads N`, `--verbose`, `--print_cmd` | all, off, off | 7.3 |

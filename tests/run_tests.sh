@@ -110,7 +110,7 @@ ALL_STEPS=(
     "roundhouse_cache|extra|roundhouse|the oracle cache keeps every solution; --passes reverses and takes 4 rounds"
     "roundhouse_legal|extra|roundhouse|every emitted board is break-free and frame-legal"
     "roundhouse_cw|extra|roundhouse|--cw mirrors the seed, so the spiral runs the other way round"
-    "roundhouse_hold_band|extra|roundhouse|--hold_band keeps the far half of the final side and searches the near half; with 4 rounds, the clean levels before its end"
+    "roundhouse_hold_band|extra|roundhouse|--hold_band keeps the far half of the final side and searches the near half; with 4 rounds, the clean levels before its end; a search falling short writes its input (--emit_any: its result)"
     "roundhouse_columns|extra|roundhouse|--columns refills column windows from the bottom: skylines rebuilt to 480, rotated and mirrored, one listed window"
     "backtracker_dives|extra|backtracker|greedy dives on the example board, plus an own-output round-trip"
     "backtracker_exhaustive|core|backtracker|exhaustive enumeration identical at 1 and 4 threads"
@@ -1959,12 +1959,14 @@ EOF
     # reached -- so the impossible pin yields 253-piece boards with the pinned
     # corner cell empty, not an empty file. The assertion is therefore on the
     # boards: the good pin rebuilds the known solution, the bad pin never
-    # produces a complete board and never seats piece 31 at (0,0).
+    # produces a complete board and never seats piece 31 at (0,0). --emit_any
+    # writes those results; by default the input (the solution) would be
+    # written back in their place.
     for spec in "95:1" "31:0"; do
         pid="${spec%%:*}"; want="${spec##*:}"
         got="$OUT/rh_cw_pin$pid.csv"
         bin/E555_roundhouse data/synth_seed.txt data/synth_solution_480.csv "$got" --cw \
-            --rounds 1 --strip_width 3 --rotate 3 --ties 50 --BL "$pid" \
+            --rounds 1 --strip_width 3 --rotate 3 --ties 50 --BL "$pid" --emit_any \
             > "$OUT/roundhouse_cw_pin$pid.log"
         python3 - "$got" data/synth_solution_480.csv "$pid" "$want" <<'EOF' || exit 1
 import sys
@@ -2104,6 +2106,31 @@ assert all(hp[p] == ip[p] and hr[p] == ir[p] for p in col5), "--hold_band moved 
 n = lambda a: sum(x != 999 for x in a)
 assert n(hp) >= n(fp), "holding column 5 placed fewer pieces (%d < %d)" % (n(hp), n(fp))
 print("ok: 4 rounds keep column 5 with --hold_band (%d pieces, %d without)" % (n(hp), n(fp)))
+EOF
+    # The same board with --cw --rotate 0 --rounds 3 puts the gap on round 2,
+    # which cannot complete: the search falls short. By default its input is
+    # written back (tag i); --emit_any writes the shorter result instead.
+    for m in input any; do
+        bin/E555_roundhouse "$OUT/rh_hold4_seed.txt" "$OUT/rh_hold4.csv" "$OUT/rh_short_$m.csv" \
+            --rounds 3 --rotate 0 --cw $([ $m = any ] && echo --emit_any) \
+            > "$OUT/roundhouse_short_$m.log" 2>&1
+    done
+    python3 - "$OUT/rh_hold4.csv" "$OUT/rh_short_input.csv" "$OUT/rh_short_any.csv" <<'EOF' || exit 1
+import sys
+def rows(p):
+    out = []
+    for l in open(p):
+        if not l.strip() or l.lstrip().startswith(("#", "%")): continue
+        f = [t.strip() for t in l.split(",")]
+        out.append((f[0], f[-512:]))
+    return out
+(_, inp), = rows(sys.argv[1])
+(iid, ib), = rows(sys.argv[2])
+(aid, ab), = rows(sys.argv[3])
+n = lambda b: sum(x != "999" for x in b[:256])
+assert iid == "left6_0i" and ib == inp, "a search that fell short did not write its input back: %s" % iid
+assert aid.startswith("left6_0d") and n(ab) < n(inp), "--emit_any did not write the shorter result"
+print("ok: a search that falls short writes its input (%d pieces); --emit_any its result (%d)" % (n(ib), n(ab)))
 EOF
     echo "ok: held levels met, a damaged band falls back and still runs, --stop_row refused"
 }
