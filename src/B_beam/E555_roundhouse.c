@@ -68,6 +68,10 @@
  *   in that order. --breaks N lets each column hold N breaks on the left or
  *   bottom sides of its pieces: each window is searched without new breaks,
  *   then with them.
+ *   --reflow frees the same windows but writes every exact re-tiling of their
+ *   cells (same cells, same score) with the freed and off-board pieces, each
+ *   distinct board once; --ties N caps them per input, --tie_depth D keeps
+ *   those changing a cell D or more rows below its column's top.
  *
  * Parallelism
  *   With more searches in a pass than threads every thread runs its own (its
@@ -136,13 +140,15 @@ static bool     o_hold_band    = false;
 static bool     o_emit_any     = false; /* --emit_any: write results below the input too */
 static int      o_passes       = 1;
 static bool     o_columns      = false; /* --columns: slide a W-column window */
+static bool     o_reflow       = false; /* --reflow: every re-tiling of each window */
 #define CX_MAX_LIST 64
 static int      o_cols[CX_MAX_LIST];    /* --columns a,b,..: the window starts */
 static int      o_ncols        = 0;     /* 0: the full sweep */
-static bool     o_W_set = false, o_rotate_set = false, o_time_set = false;
+static bool     o_W_set = false, o_rotate_set = false, o_time_set = false, o_tie_depth_set = false,
+                o_ties_set = false;
 static int      g_stop_level   = -1;    /* --stop_row, -1 = the strip's last */
 static int      g_pin_corner[4] = { -1, -1, -1, -1 };   /* BL BR TL TR (input) */
-static uint32_t g_ties         = 1;     /* boards to emit at the deepest reach */
+static uint32_t g_ties         = 1;     /* boards to emit at the deepest reach (--reflow: per input, 0 = all) */
 static uint32_t g_tie_depth    = 2;     /* changed chain levels behind the frontier */
 static uint32_t g_tie_pool     = 1024;  /* ties sampled per search for the selection */
 static int      g_max_breaks   = 0;     /* --breaks: greedy fill budget */
@@ -181,7 +187,7 @@ static struct {
     uint32_t rounds4, hold_passes, later_dup;  /* later passes: 4-round shape, held band, DUP */
     uint32_t db_how[4];             /* databases reused, built, filtered, family built */
     uint64_t nodes;
-    uint64_t emit_solved, emit_deepest, emit_joined, emit_filled, emit_input;
+    uint64_t emit_solved, emit_deepest, emit_joined, emit_filled, emit_input, emit_reflow;
     uint64_t emit_twin, emit_below;     /* rows not written: repeats, below the input */
     double   db_sec, oracle_sec, search_sec;
     int      best_placed, best_score; uint32_t best_line; char best_id[256];
@@ -2737,6 +2743,7 @@ static void write_row(Line *L, const char *path, const UBoard *u) {
         case 'j': g_stats.emit_joined++; break;
         case 'f': g_stats.emit_filled++; break;
         case 'i': g_stats.emit_input++; break;
+        case 'r': g_stats.emit_reflow++; break;
         default:  g_stats.emit_deepest++; break;
     }
     if (u->placed > g_stats.best_placed ||
@@ -3633,9 +3640,9 @@ typedef struct {
     uint64_t nodes;
 } CxCount;
 
-/* One window at frame column c0: search, then apply the best refill if it
-   places more pieces than were freed. */
-static void cx_window(CxWin *w, int c0, const uint64_t clue_bar[4], const Line *L, CxCount *ct) {
+/* The window at frame column c0, freed: its start heights, the cells that stay
+   (above a gap, or a clue piece on its cell), the freed pieces, the walls. */
+static void cx_setup(CxWin *w, int c0, const uint64_t clue_bar[4]) {
     const int W = o_W;
     memset(w, 0, sizeof *w);
     w->W = W; w->ncell = PUZZLE_SIDE * W; w->clue_bar = clue_bar;
@@ -3669,6 +3676,13 @@ static void cx_window(CxWin *w, int c0, const uint64_t clue_bar[4], const Line *
         w->wall_r[r] = c0 + W == PUZZLE_SIDE ? 0
                      : RH->has[r][c0+W] ? RH->grid[r][c0+W].left : CX_ANY;
     }
+}
+
+/* One window at frame column c0: search, then apply the best refill if it
+   places more pieces than were freed. */
+static void cx_window(CxWin *w, int c0, const uint64_t clue_bar[4], const Line *L, CxCount *ct) {
+    const int W = o_W;
+    cx_setup(w, c0, clue_bar);
     /* --breaks N: each column ends with at most max(N, what it holds now). */
     w->has_out = c0 + W < PUZZLE_SIDE;
     int orig_brk = 0, need = 0;
@@ -3775,17 +3789,16 @@ static struct {
 
 typedef struct { UBoard out; bool have; } CxResult;
 
-/* One input board: load it into the frame, validate it, sweep the windows. */
-static void cx_line(uint32_t li, CxResult *res) {
+/* Load an input board into the frame and validate it, with its clue pieces
+   in clue_bar. False (reported SKIP, or not started) when it cannot be swept. */
+static bool cx_load(Line *L, uint64_t clue_bar[4]) {
     Rh *rh = RH;
-    Line *L = &g_lines[li];
     char why[512] = "";
     if (run_stopped()) {
         #pragma omp atomic
         g_cx.not_started++;
-        return;
+        return false;
     }
-    const double t0 = omp_get_wtime();
     int pos[NUM_PIECES], rot[NUM_PIECES];
     ub_arrays(&L->input, pos, rot);
     if (!L->bad[0]) {
@@ -3816,7 +3829,7 @@ static void cx_line(uint32_t li, CxResult *res) {
 
     /* Clue pieces: each enabled one on its own cell or off the board, and
        that cell holding nothing else. */
-    uint64_t clue_bar[4] = { 0, 0, 0, 0 };
+    memset(clue_bar, 0, 4 * sizeof *clue_bar);
     for (int k = 0; k < CLUE_N && g_clue_mask && !L->bad[0] && !why[0]; k++) {
         if (!clue_on(k)) continue;
         const ClueCell *cc = &g_rh_clue[rh->clue_orient][k];
@@ -3839,9 +3852,18 @@ static void cx_line(uint32_t li, CxResult *res) {
                    L->line, L->id, L->bad[0] ? L->bad : why);
             g_cx.skip++;
         }
-        return;
+        return false;
     }
+    return true;
+}
 
+/* One input board: load it, sweep the windows. */
+static void cx_line(uint32_t li, CxResult *res) {
+    Rh *rh = RH;
+    Line *L = &g_lines[li];
+    const double t0 = omp_get_wtime();
+    uint64_t clue_bar[4];
+    if (!cx_load(L, clue_bar)) return;
     const int p0 = rh->n_placed;
     const int k0 = g_max_breaks > 0 ? cx_board_breaks() : 0;
     CxCount ct; memset(&ct, 0, sizeof ct);
@@ -3917,6 +3939,287 @@ static void run_columns(void) {
     free(res);
 }
 
+/* -- --reflow: every re-tiling of a column window ------------------------------
+ * The windows of --columns, freed the same way, are re-tiled exactly: every
+ * freed cell (below its column's start height) takes a piece, break-free,
+ * from the freed pieces and those off the board, so each variant covers the
+ * same cells with the same score. Every variant is written once: one whose
+ * changed cells lie in frame columns m..M belongs to the first window of the
+ * sweep covering m..M (any covering window finds it, with the same pieces),
+ * and the others skip it. --tie_depth D keeps the variants with a changed cell
+ * at least D rows below the top of its column; --ties N keeps N per input,
+ * taken from the windows in turn. Records go to a file per thread and are
+ * written in input order at the end, so the rows do not depend on the thread
+ * count (unless a window runs out of time). */
+
+typedef struct { UBoard u; int16_t c0; uint32_t n; } RfRec;
+typedef struct { off_t off; uint32_t n; } RfSpan;
+typedef struct { int thread; off_t in_off; RfSpan *win; int nwin; bool have; } RfResult;
+
+typedef struct {
+    FILE     *fp;
+    const Line *L;
+    int       c0, k;                    /* window start, its place in the sweep */
+    uint32_t  kept;                     /* variants recorded for this window */
+    uint64_t  tilings, shallow, owned;  /* variants found; dropped by depth, by owner */
+    /* Pruning the variants an earlier window owns: for each earlier window
+       overlapping this one, need[] holds this window's columns outside it, of
+       which one must change. last[j]: column j's last freed row (-1: none);
+       chg[j]: its cells changed so far. */
+    uint32_t  need[CX_MAX_LIST];
+    int       nneed, last[CX_MAX_W], chg[CX_MAX_W];
+} RfSink;
+
+static struct { uint64_t tilings, kept, shallow, owned; uint32_t kept_max; } g_rf;
+
+static inline int win_start(int k) { return o_ncols ? o_cols[k] : k; }
+
+/* A complete re-tiling: keep it if it changed something deep enough that no
+   earlier window covers, as a board in the user's orientation. */
+static void rf_leaf(CxWin *w, RfSink *s) {
+    const int W = w->W;
+    int m = -1, M = -1, deep = -1;
+    for (int j = 0; j < W; j++)
+        for (int r = 0; r < w->h0[j]; r++) {
+            if (w->fixed[r][j]) continue;
+            if (w->g[r][j].piece_id == w->orig[r][j].piece_id &&
+                w->g[r][j].rotation == w->orig[r][j].rotation) continue;
+            if (m < 0) m = j;
+            M = j;
+            if (w->h0[j] - 1 - r > deep) deep = w->h0[j] - 1 - r;
+        }
+    if (m < 0) return;                  /* the input itself */
+    s->tilings++;
+    if (deep < (int)g_tie_depth) { s->shallow++; return; }
+    const int lo = s->c0 + m, hi = s->c0 + M;
+    for (int k = 0; k < s->k; k++) {
+        const int c = win_start(k);
+        if (c <= lo && hi <= c + W - 1) { s->owned++; return; }
+    }
+    for (int j = 0; j < W; j++)
+        for (int r = 0; r < w->h0[j]; r++)
+            if (!w->fixed[r][j]) RH->grid[r][s->c0 + j] = w->g[r][j];
+    Snap snap; snapshot(&snap);
+    RfRec rec; memset(&rec, 0, sizeof rec);
+    snap_to_user(&snap, &rec.u);
+    if (rec.u.placed != s->L->input.placed || rec.u.score != s->L->input.score || rec.u.breaks)
+        fatal("--reflow invariant failed on line %u: a re-tiling of columns %d..%d has %d pieces, "
+              "score %d, %d breaks (the input: %d, %d)", s->L->line, s->c0, s->c0 + W - 1,
+              rec.u.placed, rec.u.score, rec.u.breaks, s->L->input.placed, s->L->input.score);
+    rec.u.tag = 'r'; rec.u.pass = 1;
+    rec.c0 = (int16_t)s->c0; rec.n = s->kept;
+    if (fwrite(&rec, sizeof rec, 1, s->fp) != 1) fatal("--reflow: cannot write a temporary record");
+    if (++s->kept == g_ties) w->stop = true;     /* --ties N: this window has its N */
+}
+
+/* Every column of some need[] mask closed (all its freed cells placed, up to
+   cell (r, j) in search order) and unchanged: an earlier window owns the
+   rest of this branch. */
+static bool rf_owned(const RfSink *s, int r, int j) {
+    for (int x = 0; x < s->nneed; x++) {
+        bool open = false;
+        for (uint32_t m = s->need[x]; m && !open; m &= m - 1) {
+            const int b = __builtin_ctz(m);
+            open = s->chg[b] || s->last[b] > r || (s->last[b] == r && b > j);
+        }
+        if (!open) return true;
+    }
+    return false;
+}
+
+/* Every exact re-tiling of the freed cells, row by row from the bottom. */
+static void rf_dfs(CxWin *w, RfSink *s, int idx) {
+    if (w->stop) return;
+    if ((++w->nodes & (CHECK_EVERY - 1)) == 0) { cx_clock(w); if (w->stop) return; }
+    const int W = w->W;
+    while (idx < w->ncell) {
+        const int r = idx / W, j = idx % W;
+        if (r >= w->h0[j] || w->fixed[r][j]) { idx++; continue; }
+        break;
+    }
+    if (idx == w->ncell) { rf_leaf(w, s); return; }
+    const int r = idx / W, j = idx % W;
+    /* Bound: every column must still reach its start height. */
+    for (int k = 0; k < W; k++) {
+        const int nr = k < j ? r + 1 : r;
+        if (nr < w->h0[k] && cx_H(w, k, nr, nr ? w->g[nr-1][k].top : 0, 0) < w->h0[k]) return;
+    }
+    const int b  = r ? w->g[r-1][j].top : 0;
+    const int l  = j ? (w->has[r][j-1] ? w->g[r][j-1].right : CX_ANY) : w->wall_l[r];
+    const int rt = j < W-1 ? (w->has[r][j+1] ? w->g[r][j+1].left : CX_ANY) : w->wall_r[r];
+    const int tp = r < PUZZLE_SIDE-1 && w->has[r+1][j] ? w->g[r+1][j].bottom : CX_ANY;
+    const int k  = w->cls[r][j];
+    /* A clue cell below the start height holds its clue piece (cx_load), so
+       it is fixed: a freed cell never owes a clue. */
+    const Oriented *e = g_cx_ent + g_cx_off[k][b][l];
+    for (uint32_t i = 0, n = g_cx_cnt[k][b][l]; i < n && !w->stop; i++) {
+        const Oriented *o = &e[i];
+        if (rt != CX_ANY && o->right != rt) continue;
+        if (tp != CX_ANY && o->top != tp) continue;
+        if (used_test(w->used, o->piece_id) || used_test(w->clue_bar, o->piece_id)) continue;
+        const int d = o->piece_id != w->orig[r][j].piece_id || o->rotation != w->orig[r][j].rotation;
+        s->chg[j] += d;
+        if (r != s->last[j] || !rf_owned(s, r, j)) {
+            w->g[r][j] = *o; w->has[r][j] = true; used_set(w->used, o->piece_id);
+            rf_dfs(w, s, idx + 1);
+            used_clear(w->used, o->piece_id); w->has[r][j] = false;
+        }
+        s->chg[j] -= d;
+    }
+}
+
+/* One input board: its own record, then every window's variants. */
+static void rf_line(uint32_t li, RfResult *res, FILE *fp) {
+    Line *L = &g_lines[li];
+    const double t0 = omp_get_wtime();
+    uint64_t clue_bar[4];
+    if (!cx_load(L, clue_bar)) return;
+    const int W = o_W;
+    const int nwin = o_ncols ? o_ncols : PUZZLE_SIDE - W + 1;
+    RfRec in; memset(&in, 0, sizeof in);
+    in.u = L->input; in.u.tag = 'i'; in.u.pass = 1;
+    res->in_off = ftello(fp);
+    if (fwrite(&in, sizeof in, 1, fp) != 1) fatal("--reflow: cannot write a temporary record");
+    res->win = calloc((size_t)nwin, sizeof *res->win);
+    if (!res->win) fatal("out of memory");
+    res->nwin = nwin; res->thread = omp_get_thread_num(); res->have = true;
+    CxWin *w = xmalloc(sizeof *w);
+    RfSink s; memset(&s, 0, sizeof s);
+    s.fp = fp; s.L = L;
+    int searched = 0, budget = 0;
+    bool halted = false;
+    uint64_t nodes = 0, kept = 0;
+    for (int k = 0; k < nwin && !halted; k++) {
+        const int c0 = win_start(k);
+        const uint64_t t_before = s.tilings, sh_before = s.shallow, ow_before = s.owned;
+        cx_setup(w, c0, clue_bar);
+        cx_reach(w);
+        s.c0 = c0; s.k = k; s.kept = 0; s.nneed = 0;
+        for (int x = 0; x < k; x++) {
+            const int c = win_start(x);
+            uint32_t m = 0;
+            for (int j = 0; j < W; j++) if (c0 + j < c || c0 + j > c + W - 1) m |= 1u << j;
+            if (m != (1u << W) - 1u) s.need[s.nneed++] = m;   /* overlapping */
+        }
+        for (int j = 0; j < W; j++) {
+            s.chg[j] = 0; s.last[j] = -1;
+            for (int r = 0; r < w->h0[j]; r++) if (!w->fixed[r][j]) s.last[j] = r;
+        }
+        res->win[k].off = ftello(fp);
+        w->t0 = omp_get_wtime();
+        if (!rf_owned(&s, -1, W)) rf_dfs(w, &s, 0);
+        for (int j = 0; j < W; j++)             /* the input again */
+            for (int r = 0; r < w->h0[j]; r++)
+                if (!w->fixed[r][j]) RH->grid[r][c0 + j] = w->orig[r][j];
+        res->win[k].n = s.kept;
+        kept += s.kept; nodes += w->nodes; searched++;
+        if (w->budget) budget++;
+        if (w->halted) halted = true;
+        if (g_verbose) {
+            char hb[64] = "", nn[32];
+            size_t nb = 0;
+            for (int j = 0; j < W; j++)
+                nb += (size_t)snprintf(hb + nb, sizeof hb - nb, "%s%d", j ? "," : "", w->h0[j]);
+            #pragma omp critical(report)
+            printf("[window] line=%u cols=%d-%d heights=%s variants=%" PRIu64 " kept=%u "
+                   "too_shallow=%" PRIu64 " earlier_window=%" PRIu64 " nodes=%s sec=%.3f%s\n",
+                   L->line, c0, c0 + W - 1, hb, s.tilings - t_before, s.kept, s.shallow - sh_before,
+                   s.owned - ow_before, fmt_cnt(nn, sizeof nn, w->nodes), omp_get_wtime() - w->t0,
+                   w->budget ? " BUDGET" : w->halted ? " STOPPED" : "");
+        }
+    }
+    free(w);
+    const double sec = omp_get_wtime() - t0;
+    const char *st = halted ? "STOPPED" : budget ? "BUDGET" : "DONE";
+    #pragma omp critical(report)
+    {
+        printf("[board] line=%u id=%s status=%s pieces=%d score=%d windows=%d out_of_time=%d "
+               "variants=%" PRIu64 " kept=%" PRIu64 " sec=%.2f\n", L->line, L->id, st, L->input.placed,
+               L->input.score, searched, budget, s.tilings, kept, sec);
+        g_cx.swept++;
+        if (budget) g_cx.budget_boards++;
+        if (halted) g_cx.stopped_boards++;
+        g_cx.win_searched += (uint32_t)searched;
+        g_cx.win_budget += (uint32_t)budget;
+        g_cx.nodes += nodes;
+        g_cx.sec += sec;
+        g_rf.tilings += s.tilings; g_rf.shallow += s.shallow; g_rf.owned += s.owned; g_rf.kept += kept;
+        fflush(stdout);
+    }
+}
+
+static void rf_read(FILE *fp, off_t off, RfRec *rec) {
+    if (fseeko(fp, off, SEEK_SET) != 0 || fread(rec, sizeof *rec, 1, fp) != 1)
+        fatal("--reflow: cannot read a temporary record back");
+}
+
+static void rf_write(uint32_t li, const RfRec *rec, uint32_t *n) {
+    char path[32] = "";
+    if (rec->u.tag == 'r') snprintf(path, sizeof path, "%d_%u", rec->c0, rec->n);
+    const uint64_t before = g_emitted;
+    write_row(&g_lines[li], path, &rec->u);
+    if (rec->u.tag == 'r' && g_emitted > before) (*n)++;
+}
+
+/* Boards run one per thread, each thread's records in a file of its own
+   (beside the output, removed at once). Then each input in order: its own
+   row, and its variants -- all of them, or with --ties N the windows in turn
+   (each one's first, then each one's second, ..) until N are written. */
+static void run_reflow(void) {
+    set_direction(o_reverse);
+    cx_build_index();
+    FILE **tf = xmalloc((size_t)g_nthreads * sizeof *tf);
+    for (int t = 0; t < g_nthreads; t++) {
+        char tmpl[PATH_MAX];
+        int n = snprintf(tmpl, sizeof tmpl, "%s/.E555_reflow_XXXXXX", g_out_dir);
+        if (n < 0 || (size_t)n >= sizeof tmpl) fatal("--reflow: output directory path is too long");
+        int fd = mkstemp(tmpl);
+        if (fd < 0) fatal("--reflow: cannot create a temporary file in %s: %s", g_out_dir, strerror(errno));
+        unlink(tmpl);
+        tf[t] = fdopen(fd, "w+b");
+        if (!tf[t]) fatal("--reflow: cannot open a temporary file: %s", strerror(errno));
+    }
+    RfResult *res = calloc(g_nlines ? g_nlines : 1, sizeof *res);
+    if (!res) fatal("out of memory");
+    #pragma omp parallel for schedule(dynamic, 1)
+    for (uint32_t i = 0; i < g_nlines; i++) {
+        RH = g_ctx[omp_get_thread_num()];
+        rf_line(i, &res[i], tf[omp_get_thread_num()]);
+    }
+    for (int t = 0; t < g_nthreads; t++) fflush(tf[t]);
+    RfRec rec;
+    for (uint32_t i = 0; i < g_nlines; i++) {
+        RfResult *R = &res[i];
+        if (!R->have) continue;
+        FILE *fp = tf[R->thread];
+        uint32_t n = 0;
+        if (!(g_max_boards > 0 && g_emitted >= g_max_boards)) { rf_read(fp, R->in_off, &rec); rf_write(i, &rec, &n); }
+        if (!g_ties) {
+            for (int k = 0; k < R->nwin; k++)
+                for (uint32_t x = 0; x < R->win[k].n && !(g_max_boards > 0 && g_emitted >= g_max_boards); x++) {
+                    rf_read(fp, R->win[k].off + (off_t)x * (off_t)sizeof rec, &rec);
+                    rf_write(i, &rec, &n);
+                }
+        } else {
+            bool more = true;
+            for (uint32_t x = 0; more && n < g_ties; x++) {
+                more = false;
+                for (int k = 0; k < R->nwin && n < g_ties; k++) {
+                    if (x >= R->win[k].n || (g_max_boards > 0 && g_emitted >= g_max_boards)) continue;
+                    more = true;
+                    rf_read(fp, R->win[k].off + (off_t)x * (off_t)sizeof rec, &rec);
+                    rf_write(i, &rec, &n);
+                }
+            }
+        }
+        if (n > g_rf.kept_max) g_rf.kept_max = n;
+        free(R->win);
+    }
+    fflush(g_out_fp);
+    for (int t = 0; t < g_nthreads; t++) fclose(tf[t]);
+    free(tf); free(res);
+}
+
 /* The input side a frame line of cells lies on, e.g. frame row 0. */
 static const char *cx_side(int R0, int C0, int R1, int C1) {
     int a, b, c, d;
@@ -3970,6 +4273,55 @@ static void print_columns_cfg(void) {
     if (g_clue_mask) printf(" clues=%s%s", g_clue_mask & CLUE_CENTER ? "center" : "",
                             (g_clue_mask & CLUE_CORNERS) ? (g_clue_mask & CLUE_CENTER ? "+corners" : "corners") : "");
     printf("\n\n");
+}
+
+static void print_reflow_cfg(void) {
+    char wins[4 * CX_MAX_LIST + 32];
+    if (o_ncols) snprintf(wins, sizeof wins, "%s (listed, in this order)", columns_list());
+    else snprintf(wins, sizeof wins, "0..%d one column apart", PUZZLE_SIDE - o_W);
+    printf("[cfg] reflow: W=%d, windows at frame columns %s; rotate=%d %s: the columns grow up from "
+           "the input's %s edge, frame column 0 is at its %s edge\n",
+           o_W, wins, o_rotate == 3 ? -1 : o_rotate, o_reverse ? "CW" : "CCW",
+           cx_side(0, 0, 0, PUZZLE_SIDE-1), cx_side(0, 0, PUZZLE_SIDE-1, 0));
+    printf("[cfg] every break-free re-tiling of a window's cells (same cells, same score), each "
+           "board once; ties=");
+    if (g_ties) printf("%u per input (the windows in turn)", g_ties); else printf("all");
+    printf(" tie_depth=%u (a changed cell at least that many rows below its column's top)\n", g_tie_depth);
+    printf("[cfg] time_limit=");
+    if (g_config_time_sec > 0) printf("%gs per window", g_config_time_sec); else printf("none");
+    printf(" wall_time=");
+    if (g_max_wall_sec > 0) printf("%gs", g_max_wall_sec); else printf("none");
+    printf(" max_emitted=");
+    if (g_max_boards) printf("%" PRIu64 "\n", g_max_boards); else printf("none\n");
+    printf("[cfg] threads=%d (one board per thread)", g_nthreads);
+    if (g_clue_mask) printf(" clues=%s%s", g_clue_mask & CLUE_CENTER ? "center" : "",
+                            (g_clue_mask & CLUE_CORNERS) ? (g_clue_mask & CLUE_CENTER ? "+corners" : "corners") : "");
+    printf("\n\n");
+}
+
+static void print_reflow_summary(double wall) {
+    char b1[32], b2[32], b3[32];
+    printf("\n================= run summary =================\n");
+    printf("[sum] boards: %u read, %u swept, %u skipped", g_nlines, g_cx.swept, g_cx.skip);
+    if (g_cx.not_started) printf(", %u not started (stopped)", g_cx.not_started);
+    printf("\n");
+    printf("[sum] variants: %" PRIu64 " found, %" PRIu64 " too shallow (--tie_depth %u), %" PRIu64
+           " left to an earlier window, %" PRIu64 " kept\n", g_rf.tilings, g_rf.shallow, g_tie_depth,
+           g_rf.owned, g_rf.kept);
+    printf("[sum] windows: %u searched, %u out of time (--time_limit, the variants found kept)\n",
+           g_cx.win_searched, g_cx.win_budget);
+    if (g_cx.stopped_boards) printf("[sum] %u board(s) stopped mid-sweep (written as far as they got)\n",
+                                    g_cx.stopped_boards);
+    printf("[sum] time: wall %s; summed over boards %s; nodes %s\n", fmt_dur(b1, sizeof b1, wall),
+           fmt_dur(b2, sizeof b2, g_cx.sec), fmt_cnt(b3, sizeof b3, g_cx.nodes));
+    printf("[sum] written: %" PRIu64 " board(s) (%" PRIu64 " inputs, %" PRIu64 " variants, at most %u "
+           "for one input) to %s\n", g_emitted, g_stats.emit_input, g_stats.emit_reflow,
+           g_rf.kept_max, g_out_path);
+    if (g_stats.emit_twin)
+        printf("[sum] not written: %" PRIu64 " repeat(s) of a board already written (from another input)\n",
+               g_stats.emit_twin);
+    print_time_stamp("ended", wall);
+    fflush(stdout);
 }
 
 static void print_columns_summary(double wall) {
@@ -4142,6 +4494,17 @@ static const char *k_usage =
 "                         most 16 per board); a refill without new breaks is\n"
 "                         searched first, then one with them (same time limit)\n"
 "\n"
+"REFLOW (instead of the strip search)\n"
+"  --reflow [a,b,..]      free the windows of --columns (same defaults and\n"
+"                         list) and write every break-free re-tiling of their\n"
+"                         cells with the freed and unplaced pieces: same cells,\n"
+"                         same score. The input is written first (tag i), then\n"
+"                         its variants (tag r), each distinct board once.\n"
+"                         --ties N: at most N variants per input, the windows\n"
+"                         in turn (default: all); --tie_depth D: only variants\n"
+"                         changing a cell D or more rows below its column's top\n"
+"                         (default 0). --time_limit per window (default none)\n"
+"\n"
 "INPUT / OUTPUT\n"
 "  output.csv             replaced at startup; outputs.txt is written beside it\n"
 "  --start_row N          first data row (default 0)\n"
@@ -4190,9 +4553,10 @@ static void print_cmd(const char *a0, const char *seed_path, const char *csv_pat
                       const char *out_path) {
     static const char *corner[4] = { "--BL", "--BR", "--TL", "--TR" };
     printf("[cmd] %s %s %s %s %s", a0, seed_path, csv_path, out_path, o_reverse ? "--cw" : "--ccw");
-    if (o_columns) {
-        printf(" --columns%s%s --strip_width %d --rotate %d", o_ncols ? " " : "",
-               o_ncols ? columns_list() : "", o_W, o_rotate == 3 ? -1 : o_rotate);
+    if (o_columns || o_reflow) {
+        printf(" %s%s%s --strip_width %d --rotate %d", o_reflow ? "--reflow" : "--columns",
+               o_ncols ? " " : "", o_ncols ? columns_list() : "", o_W, o_rotate == 3 ? -1 : o_rotate);
+        if (o_reflow) printf(" --ties %u --tie_depth %u", g_ties, g_tie_depth);
         if (g_verbose) printf(" --verbose");
         if (g_print_cmd) printf(" --print_cmd");
         if (g_clue_mask & CLUE_CENTER) printf(" --clue_center");
@@ -4293,12 +4657,15 @@ int main(int argc, char **argv) {
     if (!g_out_path[0] || g_out_path[0] == '-')
         fatal("the third positional argument must be output.csv");
     int nthreads = 0;
-    const char *strip_only = NULL;   /* a strip-search flag, refused with --columns */
+    const char *strip_only = NULL;   /* a strip-search flag, refused with --columns/--reflow */
+    const char *tie_flag = NULL;     /* --ties/--tie_depth: refused with --columns only */
 
     for (int i = 4; i < argc; i++) {
         const char *a = argv[i];
         reject_removed_flag(a);
-        if (strip_only_flag(a)) strip_only = a;
+        if (strip_only_flag(a)) {
+            if (!strcmp(a, "--ties") || !strcmp(a, "--tie_depth")) tie_flag = a; else strip_only = a;
+        }
         int ci = corner_index(a);
         if (ci >= 0 && i+1 < argc) g_pin_corner[ci] = cli_int(a, argv[++i]);
         else if (!strcmp(a, "--start_row") && i+1 < argc) o_line_first = cli_u32(a, argv[++i]);
@@ -4316,12 +4683,17 @@ int main(int argc, char **argv) {
             const char *v = i+1 < argc ? argv[i+1] : "";
             if (v[0] && strspn(v, "0123456789,") == strlen(v)) { i++; parse_columns_list(v); }
         }
+        else if (!strcmp(a, "--reflow")) {
+            o_reflow = true;
+            const char *v = i+1 < argc ? argv[i+1] : "";
+            if (v[0] && strspn(v, "0123456789,") == strlen(v)) { i++; parse_columns_list(v); }
+        }
         else if (!strcmp(a, "--passes") && i+1 < argc) o_passes = cli_int(a, argv[++i]);
         else if (!strcmp(a, "--breaks") && i+1 < argc) g_max_breaks = cli_int(a, argv[++i]);
         else if (!strcmp(a, "--clue_center")) g_clue_mask |= CLUE_CENTER;
         else if (!strcmp(a, "--clue_corners")) g_clue_mask |= CLUE_CORNERS;
-        else if (!strcmp(a, "--ties") && i+1 < argc) g_ties = cli_u32(a, argv[++i]);
-        else if (!strcmp(a, "--tie_depth") && i+1 < argc) g_tie_depth = cli_u32(a, argv[++i]);
+        else if (!strcmp(a, "--ties") && i+1 < argc) { g_ties = cli_u32(a, argv[++i]); o_ties_set = true; }
+        else if (!strcmp(a, "--tie_depth") && i+1 < argc) { g_tie_depth = cli_u32(a, argv[++i]); o_tie_depth_set = true; }
         else if (!strcmp(a, "--time_limit") && i+1 < argc) { g_config_time_sec = cli_double(a, argv[++i]); o_time_set = true; }
         else if (!strcmp(a, "--wall_time") && i+1 < argc) g_max_wall_sec = cli_double(a, argv[++i]);
         else if (!strcmp(a, "--max_emitted") && i+1 < argc) g_max_boards = cli_u64(a, argv[++i]);
@@ -4332,20 +4704,24 @@ int main(int argc, char **argv) {
         else fatal("unknown or incomplete option %s (try --help)", a);
     }
 
-    if (o_columns) {
-        if (strip_only) fatal("%s is a strip-search option; --columns does not take it", strip_only);
+    if (o_columns && o_reflow) fatal("--columns and --reflow are separate modes; give one");
+    if (o_columns || o_reflow) {
+        const char *mode = o_reflow ? "--reflow" : "--columns";
+        if (strip_only || (o_columns && tie_flag))
+            fatal("%s is a strip-search option; %s does not take it", strip_only ? strip_only : tie_flag, mode);
+        if (o_reflow && g_max_breaks) fatal("--reflow re-tiles break-free; it does not take --breaks");
         if (!o_W_set) o_W = 3;
         if (!o_rotate_set) o_rotate = 0;
-        if (!o_time_set) g_config_time_sec = 10.0;
-        if (o_W < 1 || o_W > CX_MAX_W) fatal("--strip_width must be 1..%d with --columns", CX_MAX_W);
+        if (!o_time_set) g_config_time_sec = o_reflow ? 0.0 : 10.0;
+        if (o_W < 1 || o_W > CX_MAX_W) fatal("--strip_width must be 1..%d with %s", CX_MAX_W, mode);
         if (g_max_breaks > PUZZLE_SIDE) fatal("--breaks must be 0..%d with --columns", PUZZLE_SIDE);
         for (int k = 0; k < o_ncols; k++)
             if (o_cols[k] > PUZZLE_SIDE - o_W)
-                fatal("--columns: window %d is out of 0..%d for --strip_width %d",
-                      o_cols[k], PUZZLE_SIDE - o_W, o_W);
+                fatal("%s: window %d is out of 0..%d for --strip_width %d",
+                      mode, o_cols[k], PUZZLE_SIDE - o_W, o_W);
     }
     if (o_rounds < 1 || o_rounds > MAX_ROUNDS) fatal("--rounds must be 1..%d", MAX_ROUNDS);
-    if (!o_columns && o_W && (o_W < 2 || o_W > MAX_W)) fatal("--strip_width must be 0 or 2..%d", MAX_W);
+    if (!o_columns && !o_reflow && o_W && (o_W < 2 || o_W > MAX_W)) fatal("--strip_width must be 0 or 2..%d", MAX_W);
     if (o_rotate < -3 || o_rotate > 3) fatal("--rotate must be -3..3");
     o_rotate = (o_rotate + 4) & 3;
     if (o_passes < 1 || o_passes > MAX_PASSES) fatal("--passes must be 1..%d", MAX_PASSES);
@@ -4360,6 +4736,10 @@ int main(int argc, char **argv) {
     if (g_config_time_sec < 0.0 || g_max_wall_sec < 0.0) fatal("time limits must be non-negative");
     if (nthreads < 0) fatal("--threads must be >= 0");
     g_tie_pool = g_ties > 256 ? 4 * g_ties : 1024;
+    if (o_reflow) {
+        if (!o_ties_set) g_ties = 0;                    /* every variant */
+        if (!o_tie_depth_set) g_tie_depth = 0;          /* any change counts */
+    }
 
     omp_set_dynamic(0);
     omp_set_max_active_levels(1);
@@ -4398,6 +4778,7 @@ int main(int argc, char **argv) {
         printf("[cfg] boards=%s: %u data rows, none selected by --start_row %u\n", csv_path,
                data_rows, o_line_first);
     if (o_columns) print_columns_cfg();
+    else if (o_reflow) print_reflow_cfg();
     else {
         printf("[cfg] pass 1: %s; rounds=%d rotate=%d W=%s hold=%s stop_row=", sp, o_rounds,
                o_rotate == 3 ? -1 : o_rotate, wtxt, o_hold_band ? "on" : "off");
@@ -4456,6 +4837,7 @@ int main(int argc, char **argv) {
     manifest_add(g_out_path);
 
     if (o_columns) run_columns();
+    else if (o_reflow) run_reflow();
     else {
         for (int pass = 1; pass <= o_passes; pass++) run_pass(pass);
         finish_run();
@@ -4467,6 +4849,7 @@ int main(int argc, char **argv) {
     if (fclose(g_out_fp) != 0) fatal("cannot close output file %s: %s", g_out_path, strerror(errno));
     g_out_fp = NULL;
     if (o_columns) print_columns_summary(omp_get_wtime() - g_t_start);
+    else if (o_reflow) print_reflow_summary(omp_get_wtime() - g_t_start);
     else print_summary(omp_get_wtime() - g_t_start);
     manifest_write(g_out_dir);
     return 0;

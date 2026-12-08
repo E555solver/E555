@@ -111,7 +111,7 @@ ALL_STEPS=(
     "roundhouse_legal|extra|roundhouse|every emitted board is break-free and frame-legal"
     "roundhouse_cw|extra|roundhouse|--cw mirrors the seed, so the spiral runs the other way round"
     "roundhouse_hold_band|extra|roundhouse|--hold_band keeps the far half of the final side and searches the near half; with 4 rounds, the clean levels before its end; a search falling short writes its input (--emit_any: its result)"
-    "roundhouse_columns|extra|roundhouse|--columns refills column windows from the bottom: skylines rebuilt to 480, rotated and mirrored, one listed window"
+    "roundhouse_columns|extra|roundhouse|--columns refills column windows from the bottom: skylines rebuilt to 480, rotated and mirrored, one listed window; --reflow writes every same-score re-tiling once"
     "backtracker_dives|extra|backtracker|greedy dives on the example board, plus an own-output round-trip"
     "backtracker_exhaustive|core|backtracker|exhaustive enumeration identical at 1 and 4 threads"
     "backtracker_stop_band|extra|backtracker|--stop_row/--stop_column emit exact, finalizer-shaped bands"
@@ -2277,6 +2277,81 @@ EOF
     grep -q "out of 0..13" "$OUT/roundhouse_cols_bad14.log" || \
         { cat "$OUT/roundhouse_cols_bad14.log"; fail "--columns 14: no range message"; }
     echo "ok: a strip-search flag and a window past column 13 are refused with --columns"
+    # --reflow: every break-free re-tiling of each window's cells, each board
+    # once. The counts for r12 and r8 (18 and 455 variants) match a brute-force
+    # enumeration of every 3-column window; a 2-column window's variants are
+    # all among them.
+    python3 - data/synth_solution_480.csv "$OUT/rh_reflow.csv" <<'EOF'
+import sys
+line = [l for l in open(sys.argv[1]) if l.strip() and not l.lstrip().startswith(("#", "%"))][0]
+f = [t.strip() for t in line.split(",")]
+pos, rot = [int(x) for x in f[-512:-256]], f[-256:]
+cut = lambda h: [x if x // 16 < h.get(x % 16, 16) else 999 for x in pos]
+with open(sys.argv[2], "w") as fh:
+    for name, h in (("r12", {c: 12 for c in range(16)}), ("sky", {4: 9, 5: 12, 6: 7, 11: 13}),
+                    ("r8", {c: 8 for c in range(16)})):
+        fh.write(name + ", 0, " + ", ".join(map(str, cut(h))) + ", " + ", ".join(rot) + "\n")
+EOF
+    for t in 1 4; do
+        bin/E555_roundhouse data/synth_seed.txt "$OUT/rh_reflow.csv" "$OUT/rh_reflow_t$t.csv" \
+            --reflow --threads "$t" > "$OUT/roundhouse_reflow_t$t.log"
+    done
+    cmp -s "$OUT/rh_reflow_t1.csv" "$OUT/rh_reflow_t4.csv" || fail "--reflow output differs between 1 and 4 threads"
+    bin/E555_roundhouse data/synth_seed.txt "$OUT/rh_reflow.csv" "$OUT/rh_reflow_w2.csv" \
+        --reflow --strip_width 2 > "$OUT/roundhouse_reflow_w2.log"
+    bin/E555_roundhouse data/synth_seed.txt "$OUT/rh_reflow.csv" "$OUT/rh_reflow_ties.csv" \
+        --reflow --ties 2 > "$OUT/roundhouse_reflow_ties.log"
+    bin/E555_roundhouse data/synth_seed.txt "$OUT/rh_reflow.csv" "$OUT/rh_reflow_deep.csv" \
+        --reflow --tie_depth 3 > "$OUT/roundhouse_reflow_deep.log"
+    python3 - data/synth_seed.txt "$OUT/rh_reflow.csv" "$OUT/rh_reflow_t1.csv" "$OUT/rh_reflow_w2.csv" \
+              "$OUT/rh_reflow_ties.csv" "$OUT/rh_reflow_deep.csv" <<'EOF' || exit 1
+import sys
+seed = [list(map(int, l.split()[-4:])) for l in open(sys.argv[1])
+        if len(l.split()) >= 4 and all(t.lstrip("-").isdigit() for t in l.split()[-4:])]
+def rows(p): return [[x.strip() for x in l.split(",")] for l in open(p) if l.strip() and not l.startswith("#")]
+def cells(r):
+    pos, rot = [int(x) for x in r[-512:-256]], [int(x) for x in r[-256:]]
+    return {pos[p]: (p, rot[p]) for p in range(256) if pos[p] != 999}
+def score(g):
+    sc = br = 0
+    for cell, (p, s) in g.items():
+        e = [seed[p][(d + s) % 4] for d in range(4)]          # top right bottom left
+        r, c = divmod(cell, 16)
+        for n, mine, theirs in ((cell + 1, 1, 3), (cell + 16, 0, 2)):
+            if (n == cell + 1 and c == 15) or (n == cell + 16 and r == 15) or n not in g: continue
+            q, t = g[n]
+            if e[mine] == seed[q][(theirs + t) % 4]: sc += 1
+            else: br += 1
+    return sc, br
+inp = {r[0]: cells(r) for r in rows(sys.argv[2])}
+def check(path, cap=None, depth=0):
+    seen, per = set(), {}
+    for r in rows(path):
+        name, tag = r[0].split("_")[0], r[0].split("_")[1]
+        g, gi = cells(r), inp[name]
+        key = tuple(r[-512:])
+        assert key not in seen, "%s: %s written twice" % (path, r[0])
+        seen.add(key)
+        assert set(g) == set(gi) and len({p for p, _ in g.values()}) == len(g), "%s: %s moved cells" % (path, r[0])
+        assert score(g) == (score(gi)[0], 0) and int(r[1]) == score(gi)[0], "%s: %s changed the score" % (path, r[0])
+        per.setdefault(name, []).append(tag)
+        if depth and not tag.endswith("i"):
+            h = {c: max([x // 16 for x in g if x % 16 == c], default=-1) + 1 for c in range(16)}
+            assert any(g[x] != gi[x] and h[x % 16] - 1 - x // 16 >= depth for x in g), \
+                "%s: %s changes nothing %d rows deep" % (path, r[0], depth)
+    for name, tags in per.items():
+        assert tags[0].endswith("i"), "%s: %s does not start with its input" % (path, name)
+        assert cap is None or len(tags) <= cap + 1, "%s: %s has %d rows" % (path, name, len(tags))
+    return seen, {n: len(t) - 1 for n, t in per.items()}
+w3, n3 = check(sys.argv[3])
+assert n3["r12"] == 18 and n3["r8"] == 455, "variants per board changed: %s" % n3
+w2, _ = check(sys.argv[4])
+assert w2 <= w3, "a 2-column variant is missing from the 3-column sweep"
+check(sys.argv[5], cap=2)
+_, nd = check(sys.argv[6], depth=3)
+print("ok: --reflow wrote %s variants (same cells and score, each once, 1 = 4 threads); W=2 within W=3;"
+      " --ties 2 and --tie_depth 3 hold (%s)" % (n3, nd))
+EOF
 }
 
 # The roundhouse only ever places pieces matching on every committed side, so a

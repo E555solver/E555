@@ -2136,13 +2136,14 @@ well short of the top. The useful output is the deepest board, for Stage C.
 | `--rotate K` | 1 | -3..3 quarter-turns before the cut (`--columns`: default 0) |
 | `--ccw` / `--cw` | `--ccw` | spiral direction (of pass 1) |
 | `--columns [a,b,..]` | off | slide a W-column window across the frame, refilling it from the bottom; no column ends lower. With a list, only the windows starting at those frame columns, in that order (7.6) |
+| `--reflow [a,b,..]` | off | free the `--columns` windows and write every break-free re-tiling of their cells (same cells, same score), each board once (7.7) |
 | `--hold_band` | off | rounds 1..3: keep the occupied cells in the half of the final side opposite the traversal and search the other half; 4 rounds: keep the complete levels before the final side's fixed end (7.2) |
 | `--passes N` | 1 | passes, alternating direction, each from every tie of the last (7.3) |
 | `--stop_row R` | -- | stop the final side at frame level R (not with `--hold_band` or `--passes` above 1) |
 | `--BL/--BR/--TL/--TR P` | -- | pin a corner piece by its role on the input board |
-| `--ties N`, `--tie_depth N` | 1, 2 | most different boards kept per search, and how much they differ (7.3) |
+| `--ties N`, `--tie_depth N` | 1, 2 | most different boards kept per search, and how much they differ (7.3; `--reflow`: variants per input, default all, and the rows below a column's top a change must reach, default 0, 7.7) |
 | `--breaks B` | 0 | greedy fill with at most B mismatches (`--columns`: each column may hold B breaks, on its pieces' left or bottom sides, 7.6) |
-| `--time_limit S` | 600 | seconds per search (`--columns`: per window, default 10) |
+| `--time_limit S` | 600 | seconds per search (`--columns`: per window, default 10; `--reflow`: per window, default none) |
 | `--wall_time S`, `--max_emitted N` | 0, 0 | per run |
 | `--emit_any` | off | write each search's results even when they score below its input (default: such results are dropped and the input is written back, tag `i`, 7.3) |
 | `--clue_center`, `--clue_corners` | off | 7.3 |
@@ -2297,6 +2298,48 @@ refilled) or above a gap (fixed), and where the holes left over end up:
   that fit worst.
 
 ---
+
+### 7.7 `--reflow` -- every re-tiling of a column window
+
+```
+bin/E555_roundhouse seed.txt boards.csv output.csv --reflow [a,b,..] [--strip_width W] [--rotate K] [--cw] [--ties N] [--tie_depth D]
+```
+
+A third mode on the `--columns` frame, for multiplying boards rather than
+growing them: the same windows (W = 3, `--rotate 0`, the same list syntax and
+direction table) are freed the same way, and every **exact** re-tiling of the
+freed cells is written. Every cell below a column's start height takes a piece,
+break-free, from the window's own pieces and every piece off the board; the
+cells above stay as they are. A variant therefore covers the same cells with
+the same score, and brings pieces from off the board into the grown region (or
+reshuffles its own). An input with a break is `SKIP`ped.
+
+- **Each board once.** A variant's changed cells span frame columns m..M; it
+  belongs to the first window of the sweep (or list) that covers m..M, the
+  only one that writes it. Any covering window finds the same board, so this
+  loses nothing, and the search cuts a branch as soon as the columns that
+  would set it apart from an earlier window are all placed unchanged. A
+  board reached from two inputs is written for the first.
+- **Output.** Rows in input order: the input itself (`<id>_<line>i`), then
+  its variants `<id>_<line>r<c0>_<n>` (window start c0, n-th kept by that
+  window).
+- **`--ties N`** writes at most N variants per input, the windows in turn
+  (each one's first, then each one's second, ..); each window stops after N.
+  Without it, every variant is written.
+- **`--tie_depth D`** (default 0 here) keeps only the variants that change a
+  cell at least D rows below the top of its column: 0 counts a swap in the
+  stop row alone.
+- **Limits.** `--time_limit` is per window and off by default: a window along
+  an open side (an empty column beside full ones, as `--rotate 1` gives on a
+  stop-row board) has astronomically many re-tilings, so bound those runs with
+  `--time_limit`, `--ties` or `--max_emitted`. A window out of time keeps what
+  it found (`BUDGET`). The variants wait in a temporary file per thread beside
+  the output (removed at once, about 0.8 KB each), so memory stays flat.
+- **Reporting.** `[board]` gives the windows searched, those out of time,
+  the variants found and kept; `--verbose` adds a `[window]` line per window.
+  The output does not depend on the thread count unless a window runs out of
+  time. `--breaks`, `--emit_any` and the strip flags other than `--ties` and
+  `--tie_depth` are refused.
 
 ## 8. The whirlpool -- re-growing from every side
 
