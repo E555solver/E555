@@ -2720,7 +2720,7 @@ static void write_row(Line *L, const char *path, const UBoard *u) {
     if (u->tag != 'i' && u->tag != 'f' && u->score > L->best_score) L->best_score = u->score;
     uint64_t key = 14695981039346656037ULL;
     for (int i = 0; i < NUM_PIECES; i++) key = mix64(key, (uint64_t)(uint16_t)u->pos[i] << 2 | u->rot[i]);
-    if (!seen_insert(key)) { g_stats.emit_twin++; return; }
+    if (!o_columns && !seen_insert(key)) { g_stats.emit_twin++; return; }   /* --columns: one row per input */
     char id[256];
     if (o_passes > 1) snprintf(id, sizeof id, "%s_%up%u%c%s", L->id, L->line, u->pass, u->tag, path);
     else              snprintf(id, sizeof id, "%s_%u%c%s", L->id, L->line, u->tag, path);
