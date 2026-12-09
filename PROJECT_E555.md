@@ -672,7 +672,8 @@ configuration (bound the run with `--max_emitted`, checked after each root).
 Nothing past row N is scored or selected, so the output of the search does not
 depend on the thread count.
 
-**Top-row near duplicates** (on by default; `--no_top_dedup` turns it off).
+**Top-row near duplicates** (on by default; `--no_top_dedup` turns it off;
+off under `--sideburns`, 5.10).
 Consecutive stop-row boards of the search usually share all their lower rows
 and differ in a piece or two of the top row. A board whose top row repeats the
 previous board's columns 1..K (`K` = `--backtrack_min_col`, 0 without it) and
@@ -1326,6 +1327,92 @@ none of 98,679 boards completed it from `--backtrack_row 8`, and 60 of 8.5 M
 from row 7; from stop row 10 (76 pieces left) 13% did, and the longest
 extensions reached 60 cells, two whole layers.
 
+**Sideburns (`--sideburns K[,F]`).** An alternative to the column-major
+extension. Every stop-row board gets its first and last K columns completed
+up to row 15, and the open centre of the top rows (rows S+1..15 x columns
+K..15-K) is left for the dives. S = 11, `--backtrack_row 6`, K = 4, F = 6:
+
+```
+row 15   u  u  u  u  .  .  .  .  .  .  .  .  u  u  u  u     u  upper windows, rows S+1..15: filled
+row 12   u  u  u  u  .  .  .  .  .  .  .  .  u  u  u  u     .  open centre: left for the dives
+row 11   m  m  m  m  c  c  c  c  c  c  c  c  m  m  m  m     m  band rows F+1..S: kept as the
+row  7   m  m  m  m  c  c  c  c  c  c  c  c  m  m  m  m        backtracker built them
+row  6   l  l  l  l  c  c  c  c  c  c  c  c  l  l  l  l     l  lower windows, rows 0..F: re-tiled,
+row  0   l  l  l  l  c  c  c  c  c  c  c  c  l  l  l  l        corners and frame edges included
+                                                             c  core: never moves
+```
+
+- **K** (2..7) is the band width, counted from the frame: the left band is
+  columns 0..K-1, the right band 16-K..15. K = 4 gives 0..3 and 12..15.
+- **F** (-1..N, default N, the backtrack row) is the top of the lower
+  windows: band rows 0..F are re-tiled. -1 re-tiles nothing.
+- **The pool** is one for both bands: every piece off the stop-row board and
+  every piece on a window cell. A piece freed from one band may end up in the
+  other. Any edge may take any frame cell of the bands and any corner any
+  corner cell, in rotations mode too; under `--end_dive` the dives then treat
+  the frame as free. Clue cells keep their clue (the band is built around
+  them), and corners pinned with `--BL..--TR` take only their piece.
+- **Lower windows** are re-tiled exactly: the frame, the core beside them and
+  the kept band row F+1 above them are fixed. A re-tiling mostly swaps a
+  piece, an edge or a corner above all (5 frame colours against 17 inner
+  ones), for an unplaced one with the same colours, which frees it for the
+  top. The band rows F+1..S are not touched: each of their re-tilings is a
+  stop-row board of its own, searched on its own, so the top-row
+  near-duplicate filter (5.9) is off under the flag.
+- **Upper windows** are filled row by row, each row from the centre outward.
+  A memo cuts a row whose tops could not close row 15 even if pieces could
+  repeat; the same test, on the whole pool, drops a board before anything
+  else ("dropped at once" in the log). The upper search takes only the lower
+  pieces some re-tiling gives up.
+- **Pairing.** The four windows are searched on their own. A band solution is
+  a lower re-tiling plus an upper filling with no piece in common, a ticket a
+  left plus a right solution with no piece in common, so no piece is used
+  twice. A board whose two bands cannot both be completed writes nothing.
+- **Tickets.** A ticket leaves a centre problem: the open cells, the colours
+  the stop row and the bands show them, and the pieces left over. Each
+  distinct one is written once per configuration (its hash is the board's
+  dedup key), with no cap; a memory ceiling of 65,536 tickets per stop-row
+  board is reported if it is ever hit. Rows keep the beamer's ids.
+- **Budget and determinism.** `--extend_nodes` bounds the candidates one board
+  tries (default 10,000,000 under the flag). Order is fixed, so any thread
+  count writes the same file.
+- Refused with `--backtrack_min_col`, `--cap_top`, `--free_top_clue`,
+  `--backtrack_unlock_right`, `--incomplete_top` and `--lambda_corners`.
+- `[sum] sideburns K,F:` gives the stop-row boards, those dropped at once
+  (by band), the bands completed (left, right, both), the lower re-tilings
+  and pieces released per board, tickets found and written, and the time; a
+  second line gives, per band, how many boards' upper windows reached each
+  row. `--verbose` adds `sb_both=` and `sb_tickets=` to `[dfs]`.
+
+Measured on one `--random_edges` configuration (width 10,000,
+`--backtrack_row 6`, stop row 11, 37,467 stop-row boards, 4 threads, 48 s of
+backtrack). The search costs well under a millisecond per board:
+
+| K, F | dropped at once | both bands | tickets | sideburns time (threads) |
+|---|---|---|---|---|
+| 2, -1 | 21,965 | 10,012 | 10,671 | 1.2 s |
+| 2, 6 | 605 | 10,552 | 10,929 | 2.2 s |
+| 3, -1 | 36,851 | 47 | 4 | 0.6 s |
+| 3, 6 | 2,176 | 76 | 4 | 3.3 s |
+| 4, 6 | 2,720 | 0 | 0 | 17 s |
+
+- The lower rows matter most for the quick test: with F = -1 the top usually
+  lacks a corner and edges whose frame colours can close it, even with pieces
+  repeating. But exact re-tilings of the lower windows rarely release more
+  than a piece or two, so the tickets grow little (+2.4% at K = 2).
+- At K = 3 most boards with both bands complete use the same top corner or
+  edge on both sides: 76 boards, 4 tickets. At K = 4 no board completed both
+  bands (left 42, right 49). On the same configuration `--backtrack_min_col 1`
+  (columns 0..1 of the left side only) wrote 18,958 of 34,010 boards.
+- A prototype that re-tiled each band as one strip from row 0 to row 15
+  (backtracked rows included) completed each band alone on nearly every
+  board at K = 4 but still gave no ticket, at 0.3 s a board.
+- With `--clue_center --clue_corners` (rotations file, stop row 10, 147
+  boards) K = 2 wrote 58 tickets and K = 3 none: the row-13 clues sit in the
+  bands. An independent brute force over the raw stop-row boards found
+  exactly the same centre problems in every tested case (K = 2..3, F = 1..7,
+  with and without clues).
+
 ### 5.11 Finishing boards: end dives and polish (`--end_dive`, `--end_polish`)
 
 With `--end_dive M` every stop-row board is completed to 256 pieces, allowing
@@ -1618,8 +1705,8 @@ beam. The beam can also rarely differ between identical runs at several threads
 (observed: 1 run in 6 at 4 threads took a different row-7 beam). The
 finalizer's `--no_fanout_sort` gives that up: the in-cell order then follows the
 database build's thread scheduling, so its runs do not repeat. The
-backtracker, the extension and the dives are exact: given the same stop-row
-boards or roots they write the same file at any thread count.
+backtracker, the extension, `--sideburns` and the dives are exact: given the
+same stop-row boards or roots they write the same file at any thread count.
 
 ### 5.16 Options
 
@@ -1646,6 +1733,7 @@ boards or roots they write the same file at any thread count.
 | `--cap_top [N]` | 1 | the extension places the top-left border: every row-14 cell it fills is closed above; 0 = off (5.10) |
 | `--backtrack_min_col K` | 0 | write only boards whose extension fills K columns; cuts partial rows whose column 1 cannot reach row 14 (5.10). Under `--backtrack_unlock_right H,R`: band columns left open, 0..H, default H (5.9) |
 | `--no_top_dedup` | -- | keep top-row near duplicates (5.9) |
+| `--sideburns K[,F]` | off | instead of the extension: complete columns 0..K-1 and 16-K..15 (K = 2..7) of every stop-row board up to row 15, re-tiling their rows 0..F (default the backtrack row; -1 = none) for pieces; one board per distinct open centre; `--extend_nodes` is its budget per board (default 10000000); turns the near-duplicate filter off (5.10) |
 | `--backtrack_unlock_right H[,R]` | 0 | the board is the block rows 0..R-1 whole and rows R..S x columns 0..15-H (H = 2..13; R default N+1, so no beam piece is given back; 0 also gives back the beam rows and the bottom row's band part; above S: off); rows N+1..S are searched over the block's columns and the layered extension grows the band (5.9, 5.10). With `--exhaust_inner_color`: 3x the left columns are drawn, and the marked edges the band keeps count against `S:k`; `--blackwood`'s ramp holds on the beam rows only (stop row 3), and it leaves min_col and the dives alone |
 | `--beam_expand E`, `--beam_expand_row R` | 1, 7 | late width multiplier (1 = none) and its row |
 | `--lambda_J F` | 1.0 | closure weight |

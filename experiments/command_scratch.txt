@@ -54,3 +54,8 @@ bin/E555_roundhouse data/seed_Edge5.txt beam_out/beam_completions_random_11.csv 
 # 2026-12-08: multiply stop-row beamer boards at the same score (--reflow: every re-tiling of 3-column windows; cap with --ties or --time_limit)
 bin/E555_roundhouse data/seed_Edge5.txt beam_out/beam_completions_random_11.csv rh_reflow.csv \
   --reflow --ties 200 --time_limit 30 --clue_center --threads 8 --print_cmd > rh_reflow.out 2>&1
+
+# 2026-12-09: beamer --sideburns -- complete columns 0..1 and 14..15 of every row-11 stop-row board to row 15 (K = 2 gave ~10,900 distinct tickets from one 37k-board configuration; K = 3 gives few, K = 4 none at stop row 11)
+bin/E555_beamer data/seed_Edge5.txt --random_edges --samples 4 --top_columns 4 --beam_width 10000 \
+  --backtrack_row 6 --stop_row 11 --sideburns 2 --clue_center --threads 8 --print_cmd \
+  --out_dir beam_sb2 > beam_sb2.out 2>&1

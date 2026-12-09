@@ -51,7 +51,8 @@
  *   block alive) at every row. Every completing board is emitted, exact
  *   duplicates aside and without the EMIT_MAX cap -- first extended column by
  *   column above the stop row, from its deepest zero-break prefix
- *   (--extend_nodes, --backtrack_min_col). See
+ *   (--extend_nodes, --backtrack_min_col), or, under --sideburns K[,F],
+ *   with its first and last K columns completed to row 15 (sb_board). See
  *   backtrack_emit and extend_board. A stop-row board whose top row nearly
  *   repeats the previous one's is dropped first (--no_top_dedup keeps it); under
  *   --backtrack_min_col K a partial row whose column 1 can no longer be
@@ -157,6 +158,12 @@ static inline long long ext_nodes_arg(void) {      /* as --extend_nodes takes it
 }
 static bool     g_cap_top         = true;    /* --cap_top: close the top-left border exactly */
 static uint32_t g_bt_min_col      = 0;
+/* --sideburns K[,F]: instead of the extension, every stop-row board gets its
+   first and last K columns completed up to row 15, re-tiling their rows 0..F
+   (default F = the backtrack row) for pieces. 0 = off. See sb_board. */
+static int      g_sb_K            = 0;
+static int      g_sb_F            = -2;      /* -2: not given, the backtrack row */
+#define SB_DEFAULT_NODES 10000000u           /* --extend_nodes default under --sideburns */
 /* --free_top_clue (with --clue_corners): the extension treats the two row-13
    clue cells as ordinary ones and may place the top-LEFT clue (13,2) on any
    cell above the stop row. The top-RIGHT clue (13,13) stays held through the
@@ -3856,10 +3863,10 @@ static void top_add(TopList *t, int v, uint64_t row) {
 /* --end_dive: dv_flush writes the rows; it reports each one's score here. */
 static void dive_row_written(int score) { top_add(&g_top_score, score, g_file_rows++); }
 
-static int prepare_board(const RowChoice rows[EDGE_LEN], int row, int orient,
-                         const Ext *ext, char *slot, uint16_t *score) {
-    uint32_t pos[NUM_PIECES], rot[NUM_PIECES];
-    board_arrays(rows, row, ROWMASK_FULL, orient, ext, pos, rot);
+/* A whole board as per-piece position/rotation vectors, into an emission
+   slot: the text tail, or under --end_dive the dive engine's cell form. */
+static int prepare_slot(const uint32_t pos[NUM_PIECES], const uint32_t rot[NUM_PIECES],
+                        char *slot, uint16_t *score) {
     *score = 0;
     if (!g_end_dive) {
         *score = (uint16_t)board_score(pos, rot);
@@ -3876,6 +3883,13 @@ static int prepare_board(const RowChoice rows[EDGE_LEN], int row, int orient,
         if (pos[p] < NUM_PIECES) { pid[pos[p]] = (uint16_t)p; cr[pos[p]] = (uint8_t)rot[p]; }
     memcpy(slot, pid, sizeof pid);
     return (int)DIVE_SLOT_BYTES;
+}
+
+static int prepare_board(const RowChoice rows[EDGE_LEN], int row, int orient,
+                         const Ext *ext, char *slot, uint16_t *score) {
+    uint32_t pos[NUM_PIECES], rot[NUM_PIECES];
+    board_arrays(rows, row, ROWMASK_FULL, orient, ext, pos, rot);
+    return prepare_slot(pos, rot, slot, score);
 }
 
 /* Write one board, or queue it for the dives; returns the data row it was
@@ -4935,6 +4949,16 @@ static bool col_reach(ColCheck *s, int row, int c0, int b) {
 
 /* One search job's output: formatted boards and, between them, the outputs of
    the subtrees the job handed to the queue (kid[i] goes before board kid_at[i]). */
+/* --sideburns: what one thread's searches did (sb_board), summed into
+   g_sb_run after every configuration. */
+typedef struct {
+    uint64_t boards, dropped, dead[2], left, right, both, tickets, ceiling, cut;
+    uint64_t refills, refills_max, released, nodes;
+    uint64_t reach[2][PUZZLE_SIDE + 1];   /* boards whose upper window filled rows S+1..r, by band */
+    double   t;
+} SbStats;
+struct SbCtx;
+
 typedef struct BtNode {
     char     *buf; size_t len, cap;       /* board slots, back to back */
     size_t   *off;                        /* start of board i in buf */
@@ -5000,6 +5024,9 @@ typedef struct {
     uint64_t  exin_ck[PUZZLE_SIDE + 1], exin_cut[EXIN_CUTS][PUZZLE_SIDE + 1], exin_resn[PUZZLE_SIDE + 1];
     uint64_t  exin_hl[PUZZLE_SIDE + 1][EXIN_HB], exin_hr[PUZZLE_SIDE + 1][EXIN_HB];   /* --verbose */
     double    exin_res[PUZZLE_SIDE + 1];
+    /* --sideburns: the search's scratch (made on first use) and its counts. */
+    struct SbCtx *sb;
+    SbStats   sbs;
 } BtCtx;
 
 static struct {
@@ -5025,6 +5052,8 @@ static struct {
     uint64_t fill[EDGE_LEN + 1];
     double   t;
 } g_bt_run;
+static SbStats  g_sb_run;                 /* --sideburns, the run's sums */
+static uint64_t g_sb_written = 0;         /* --sideburns tickets written (or dived) */
 
 static BtCtx **g_bt_ctx = NULL;
 static int     g_bt_nctx = 0;
@@ -5539,7 +5568,8 @@ static void bt_spawn(BtCtx *x, int row) {
     bt_job_push(&j);
 }
 
-static void bt_out_push(BtNode *o, BtCtx *x, int stop, bool brk) {
+/* Room for one more board slot in o. */
+static void bt_out_grow(BtNode *o) {
     if (o->len + EMIT_LINE_MAX > o->cap) {
         o->cap = o->cap ? o->cap * 2 : (size_t)64 * EMIT_LINE_MAX;
         while (o->len + EMIT_LINE_MAX > o->cap) o->cap *= 2;
@@ -5560,6 +5590,543 @@ static void bt_out_push(BtNode *o, BtCtx *x, int stop, bool brk) {
         if (bt_breaks())
             o->pkey = xrealloc(o->pkey, (size_t)o->ncap * (EDGE_LEN + 1) * sizeof *o->pkey);
     }
+}
+
+/* -- Sideburns (--sideburns K[,F]) ------------------------------------------- *
+
+   An alternative to the extension for the stop-row boards of the backtracker.
+   The left band is columns 0..K-1, the right band columns 16-K..15; the open
+   centre (rows S+1..15 x columns K..15-K) is left for the dives. Each band has
+   three parts:
+
+     lower window  rows 0..F: re-tiled exactly, against the frame, the core
+                   beside it and the kept band row F+1 above it;
+     middle        rows F+1..S: kept as the backtracker built them (a re-tiling
+                   of them is another stop-row board, searched on its own);
+     upper window  rows S+1..15: filled, row 15 closing on the frame.
+
+   One pool serves both bands: every piece on a window cell and every piece off
+   the board. Any edge may take any frame cell of the bands and any corner any
+   corner cell. A clue cell keeps its piece, and a corner pinned with --BL..--TR
+   takes only its piece.
+
+   The four windows are searched on their own and then paired: a band solution
+   is a lower re-tiling plus an upper filling with no piece in common, a ticket
+   a left plus a right solution with no piece in common, so no piece is used
+   twice. A ticket leaves a centre problem (the open cells, the colours around
+   them, the pieces left over); every distinct one is written once (its hash is
+   the board's fingerprint for the dedup at commit). A board whose two bands
+   cannot both be completed writes nothing.
+
+   The upper search takes only the lower pieces some re-tiling gives up (one
+   every re-tiling keeps could never be paired), and a memo of the rows above:
+   can these tops still close on row 15 if pieces could repeat? Order is fixed
+   and a cell tries the piece the board held there first, so the result is a
+   function of the board: any thread count writes the same file. --extend_nodes
+   bounds the candidates one board tries. */
+
+#define SB_KEPT  0                        /* placed and kept, or the open centre */
+#define SB_LOW   1                        /* lower window: re-tiled */
+#define SB_UP    2                        /* upper window: filled */
+#define SB_NONE  0xFFFFu                  /* an empty cell */
+#define SB_MAXC  CATALOG_SIZE             /* candidates of one cell, at most */
+#define SB_TICKETS_MAX 65536u             /* tickets one board may hold (memory only) */
+
+static int     g_sb_col[2][PUZZLE_SIDE];  /* a band's columns, from the centre outward */
+static int8_t  g_sb_band_of[PUZZLE_SIDE]; /* column -> band (0 left, 1 right), -1 core */
+static int16_t g_sb_pin_cell[NUM_PIECES]; /* --BL..--TR: the one cell a piece may take, -1 any */
+static bool    g_sb_full_pool = false;    /* E555_SIDEBURNS_FULLPOOL (gate only) */
+
+typedef struct { uint16_t pid; uint8_t rot; uint8_t f[4]; } SbCand;
+typedef struct { uint16_t pid; uint8_t rot, cell; } SbPlace;
+typedef struct {
+    uint64_t used[4];
+    uint32_t at;                          /* its first placement in the list's store */
+    uint16_t n;
+    uint8_t  face[PUZZLE_SIDE];           /* upper: the colour shown to the centre, by row */
+} SbFill;
+typedef struct {
+    SbFill  *f;  uint32_t n, cap;
+    SbPlace *p;  uint32_t np, pcap;
+} SbList;
+typedef struct { uint64_t used[4]; uint32_t lo, up; } SbSol;
+/* An open-addressing table of 64-bit keys, emptied in O(1) by a generation. */
+typedef struct { uint64_t *key; uint32_t *gen; uint8_t *val; uint32_t cap, n, cur; } SbHash;
+
+typedef struct SbCtx {
+    /* The board. */
+    uint32_t pos[NUM_PIECES], rot[NUM_PIECES];   /* the stop-row board as it is written */
+    uint16_t at[NUM_PIECES];                     /* cell -> its piece, SB_NONE if empty */
+    uint8_t  at_rot[NUM_PIECES];
+    uint8_t  cls[NUM_PIECES];                    /* SB_KEPT, SB_LOW or SB_UP */
+    int16_t  only[NUM_PIECES];                   /* a pinned corner cell's piece, -1 any */
+    uint8_t  face[NUM_PIECES][4];                /* colours shown, LX_EMPTY if empty */
+    uint64_t kept[4], pool_all[4], orig[2][4];   /* kept pieces, usable ones, each lower window's */
+    int      S;
+    uint64_t base;                               /* the board's part of every centre key */
+    /* The search in progress. */
+    int      band;
+    const uint64_t *pool;                        /* the pieces it may place */
+    uint64_t used[4];
+    uint8_t  cell[NUM_PIECES]; int ncell;        /* the window, in search order */
+    uint16_t ppid[NUM_PIECES]; uint8_t prot[NUM_PIECES];
+    uint64_t nodes, cap;
+    bool     cut;
+    int      deep;                               /* the upper window's highest whole row */
+    SbCand  *arena; int top;                     /* candidate lists, one per open call */
+    SbHash   memo, set;
+    SbList   low[2], up[2];
+    SbSol   *sol[2]; uint32_t nsol[2], solcap[2];
+} SbCtx;
+
+static void sb_init(void) {
+    for (int c = 0; c < PUZZLE_SIDE; c++)
+        g_sb_band_of[c] = (int8_t)(c < g_sb_K ? 0 : c >= PUZZLE_SIDE - g_sb_K ? 1 : -1);
+    for (int k = 0; k < g_sb_K; k++) {
+        g_sb_col[0][k] = g_sb_K - 1 - k;
+        g_sb_col[1][k] = PUZZLE_SIDE - g_sb_K + k;
+    }
+    static const int corner_cell[4] = { 0, PUZZLE_SIDE - 1, NUM_PIECES - PUZZLE_SIDE, NUM_PIECES - 1 };
+    for (int p = 0; p < NUM_PIECES; p++) g_sb_pin_cell[p] = -1;
+    for (int j = 0; j < 4; j++)
+        if (g_fixed_corner_pid[j] >= 0 && g_fixed_corner_pid[j] < NUM_PIECES)
+            g_sb_pin_cell[g_fixed_corner_pid[j]] = (int16_t)corner_cell[j];
+    const char *fp = getenv("E555_SIDEBURNS_FULLPOOL");
+    g_sb_full_pool = fp && *fp && strcmp(fp, "0") != 0;
+}
+
+static SbCtx *sb_new(void) {
+    SbCtx *e = xmalloc(sizeof *e);
+    memset(e, 0, sizeof *e);
+    e->arena = xmalloc((size_t)NUM_PIECES * SB_MAXC * sizeof *e->arena);
+    return e;
+}
+
+static void sbh_reset(SbHash *h) {
+    h->n = 0;
+    if (++h->cur == 0) {
+        if (h->gen) memset(h->gen, 0, (size_t)h->cap * sizeof *h->gen);
+        h->cur = 1;
+    }
+}
+
+static bool sbh_get(const SbHash *h, uint64_t k, uint8_t *val) {
+    if (!h->cap) return false;
+    for (uint32_t i = (uint32_t)splitmix64(k) & (h->cap - 1); h->gen[i] == h->cur;
+         i = (i + 1) & (h->cap - 1))
+        if (h->key[i] == k) { *val = h->val[i]; return true; }
+    return false;
+}
+
+/* Insert k with val; returns false (and leaves the value) when k is there. */
+static bool sbh_put(SbHash *h, uint64_t k, uint8_t val) {
+    if (2 * (h->n + 1) > h->cap) {           /* grow, keeping this generation's keys */
+        const uint32_t oc = h->cap, nc = oc ? 2 * oc : 4096;
+        uint64_t *ok = h->key; uint32_t *og = h->gen; uint8_t *ov = h->val;
+        h->key = xmalloc((size_t)nc * sizeof *h->key);
+        h->gen = calloc(nc, sizeof *h->gen);
+        h->val = xmalloc(nc);
+        if (!h->gen) fatal("out of memory");
+        h->cap = nc; h->n = 0;
+        for (uint32_t i = 0; i < oc; i++)
+            if (og[i] == h->cur) (void)sbh_put(h, ok[i], ov[i]);
+        free(ok); free(og); free(ov);
+    }
+    uint32_t i = (uint32_t)splitmix64(k) & (h->cap - 1);
+    for (; h->gen[i] == h->cur; i = (i + 1) & (h->cap - 1))
+        if (h->key[i] == k) return false;
+    h->gen[i] = h->cur; h->key[i] = k; h->val[i] = val; h->n++;
+    return true;
+}
+
+/* The colours cell x must show: its placed neighbours', the frame's (0). */
+static inline void sb_need(const SbCtx *e, int x, uint8_t need[4]) {
+    const int r = x / PUZZLE_SIDE, c = x % PUZZLE_SIDE;
+    need[0] = r == PUZZLE_SIDE - 1 ? 0 : e->face[x + PUZZLE_SIDE][2];
+    need[1] = c == PUZZLE_SIDE - 1 ? 0 : e->face[x + 1][3];
+    need[2] = r == 0 ? 0 : e->face[x - PUZZLE_SIDE][0];
+    need[3] = c == 0 ? 0 : e->face[x - 1][1];
+}
+
+/* The pieces cell x may take, in a fixed order: every orientation of the
+   cell's kind (corner, edge, inner) showing each colour `need` asks for, in
+   the pool, unused by the path when use_test, and fitting the corner pins. */
+static int sb_cands(const SbCtx *e, int x, const uint8_t need[4], SbCand *out, bool use_test) {
+    int n = 0;
+#define SB_TRY(PID, ROT, F) do {                                                   \
+        const uint16_t pid_ = (uint16_t)(PID);                                     \
+        const uint8_t *f_ = (F);                                                   \
+        bool ok_ = used_test(e->pool, pid_) && !(use_test && used_test(e->used, pid_)); \
+        for (int s_ = 0; s_ < 4 && ok_; s_++) ok_ = need[s_] == LX_EMPTY || need[s_] == f_[s_]; \
+        if (ok_ && e->only[x] >= 0) ok_ = pid_ == (uint16_t)e->only[x];          \
+        if (ok_ && g_sb_pin_cell[pid_] >= 0) ok_ = g_sb_pin_cell[pid_] == x;      \
+        if (ok_) { out[n].pid = pid_; out[n].rot = (uint8_t)(ROT); memcpy(out[n].f, f_, 4); n++; } \
+    } while (0)
+#define SB_TRY_CAT(CI) do {                                                        \
+        const Oriented *o_ = &g_cat[(CI)];                                         \
+        const uint8_t g_[4] = { o_->top, o_->right, o_->bottom, o_->left };        \
+        SB_TRY(o_->piece_id, o_->rotation, g_);                                    \
+    } while (0)
+    const int kind = g_lx_kind[x];
+    if (kind >= LX_CORNER) {
+        const int j = kind - LX_CORNER;
+        for (int k = 0; k < g_lx_corner_n[j]; k++)
+            SB_TRY(g_lx_corner[j][k].pid, g_lx_corner[j][k].rot, g_lx_corner[j][k].f);
+    } else if (kind >= LX_EDGE) {
+        const int s = kind - LX_EDGE;
+        for (int k = 0; k < g_lx_edge_n[s]; k++)
+            SB_TRY(g_lx_edge[s][k].pid, g_lx_edge[s][k].rot, g_lx_edge[s][k].f);
+    } else if (need[3] != LX_EMPTY && need[2] != LX_EMPTY) {
+        for (int k = 0; k < g_lb_count[need[3]][need[2]]; k++) SB_TRY_CAT(g_lb_bucket[need[3]][need[2]][k]);
+    } else if (need[1] != LX_EMPTY && need[2] != LX_EMPTY) {
+        for (int k = 0; k < g_rb_count[need[1]][need[2]]; k++) SB_TRY_CAT(g_rb_bucket[need[1]][need[2]][k]);
+    } else if (need[2] != LX_EMPTY) {
+        for (int L = COLOR_MIN; L <= COLOR_MAX; L++)
+            for (int k = 0; k < g_lb_count[L][need[2]]; k++) SB_TRY_CAT(g_lb_bucket[L][need[2]][k]);
+    } else {
+        for (int i = 0; i < g_cat_count; i++) SB_TRY_CAT(i);
+    }
+#undef SB_TRY_CAT
+#undef SB_TRY
+    return n;
+}
+
+/* The piece the board held on cell x goes first, the others keep their order. */
+static void sb_orig_first(const SbCtx *e, int x, SbCand *c, int n) {
+    if (e->at[x] == SB_NONE) return;
+    for (int i = 1; i < n; i++)
+        if (c[i].pid == e->at[x] && c[i].rot == e->at_rot[x]) {
+            const SbCand t = c[i];
+            memmove(c + 1, c, (size_t)i * sizeof *c);
+            c[0] = t;
+            return;
+        }
+}
+
+static bool sb_live(SbCtx *e, int r);
+
+/* Fill band cell k (and on) of row r with pool pieces, which may repeat, and
+   ask whether the rows above can still close. Pinned cells keep their piece. */
+static bool sb_live_row(SbCtx *e, int r, int k) {
+    if (k == g_sb_K) return sb_live(e, r);
+    const int x = r * PUZZLE_SIDE + g_sb_col[e->band][k];
+    if (e->face[x][0] != LX_EMPTY) return sb_live_row(e, r, k + 1);
+    uint8_t need[4];
+    sb_need(e, x, need);
+    const int base = e->top;
+    e->top += SB_MAXC;
+    const int n = sb_cands(e, x, need, e->arena + base, false);
+    bool ok = false;
+    for (int i = 0; i < n && !ok; i++) {
+        if (++e->nodes > e->cap) { e->cut = true; break; }
+        memcpy(e->face[x], e->arena[base + i].f, 4);
+        ok = sb_live_row(e, r, k + 1);
+        memset(e->face[x], LX_EMPTY, 4);
+    }
+    e->top = base;
+    return ok || e->cut;
+}
+
+/* Can the band, whose row r shows the tops now in face[], still close on row
+   15 with pool pieces that may repeat? A necessary condition, memoised per
+   board and pool. Out of budget it answers yes (and the search stops). */
+static bool sb_live(SbCtx *e, int r) {
+    if (r >= PUZZLE_SIDE - 1) return true;
+    uint64_t key = (uint64_t)e->band << 44 | (uint64_t)r << 40;
+    for (int k = 0; k < g_sb_K; k++)
+        key |= (uint64_t)(e->face[r * PUZZLE_SIDE + g_sb_col[e->band][k]][0] & 31u) << (5 * k);
+    uint8_t v;
+    if (sbh_get(&e->memo, key, &v)) return v != 0;
+    const bool live = sb_live_row(e, r + 1, 0);
+    if (e->cut) return true;
+    (void)sbh_put(&e->memo, key, live);
+    return live;
+}
+
+/* A complete window: keep it unless one with the same pieces (and, above the
+   stop row, the same colours toward the centre) is kept already. */
+static void sb_record(SbCtx *e, bool upper) {
+    SbList *L = upper ? &e->up[e->band] : &e->low[e->band];
+    uint8_t face[PUZZLE_SIDE] = { 0 };
+    uint64_t h = 0x51DEB0A2D5ULL;
+    for (int k = 0; k < 4; k++) h = splitmix64(h ^ e->used[k]);
+    if (upper) {
+        const int c = g_sb_col[e->band][0], side = e->band ? 3 : 1;
+        for (int r = e->S + 1; r < PUZZLE_SIDE; r++) {
+            face[r] = e->face[r * PUZZLE_SIDE + c][side];
+            h = splitmix64(h ^ ((uint64_t)r << 8 | face[r]));
+        }
+    }
+    if (!sbh_put(&e->set, h, 1)) return;
+    if (L->n == L->cap) {
+        L->cap = L->cap ? 2 * L->cap : 64;
+        L->f = xrealloc(L->f, (size_t)L->cap * sizeof *L->f);
+    }
+    if (L->np + (uint32_t)e->ncell > L->pcap) {
+        while (L->np + (uint32_t)e->ncell > L->pcap) L->pcap = L->pcap ? 2 * L->pcap : 1024;
+        L->p = xrealloc(L->p, (size_t)L->pcap * sizeof *L->p);
+    }
+    SbFill *f = &L->f[L->n++];
+    memcpy(f->used, e->used, sizeof f->used);
+    memcpy(f->face, face, sizeof f->face);
+    f->at = L->np; f->n = (uint16_t)e->ncell;
+    for (int d = 0; d < e->ncell; d++)
+        L->p[L->np++] = (SbPlace){ e->ppid[d], e->prot[d], e->cell[d] };
+}
+
+/* Fill the window's cells d.. in order. Above the stop row, a completed row
+   must still be able to close (sb_live). */
+static void sb_dfs(SbCtx *e, int d, bool upper) {
+    if (e->cut) return;
+    if (upper && d > 0) {
+        const int r = e->cell[d - 1] / PUZZLE_SIDE;
+        if (d == e->ncell || e->cell[d] / PUZZLE_SIDE != r) {
+            if (r > e->deep) e->deep = r;
+            if (!sb_live(e, r)) return;
+        }
+    }
+    if (d == e->ncell) { sb_record(e, upper); return; }
+    const int x = e->cell[d];
+    uint8_t need[4];
+    sb_need(e, x, need);
+    const int base = e->top;
+    e->top += SB_MAXC;
+    const int n = sb_cands(e, x, need, e->arena + base, true);
+    sb_orig_first(e, x, e->arena + base, n);
+    for (int i = 0; i < n; i++) {
+        if (++e->nodes > e->cap) { e->cut = true; break; }
+        const SbCand *c = &e->arena[base + i];
+        used_set(e->used, c->pid);
+        memcpy(e->face[x], c->f, 4);
+        e->ppid[d] = c->pid; e->prot[d] = c->rot;
+        sb_dfs(e, d + 1, upper);
+        memset(e->face[x], LX_EMPTY, 4);
+        used_clear(e->used, c->pid);
+        if (e->cut) break;
+    }
+    e->top = base;
+}
+
+/* Every filling of band b's lower (rows 0..F) or upper (rows S+1..15) window,
+   rows bottom-up, each row from the centre outward. */
+static void sb_window(SbCtx *e, int b, bool upper) {
+    e->band = b;
+    e->ncell = 0;
+    const int r0 = upper ? e->S + 1 : 0, r1 = upper ? PUZZLE_SIDE - 1 : g_sb_F;
+    for (int r = r0; r <= r1; r++)
+        for (int k = 0; k < g_sb_K; k++) {
+            const int x = r * PUZZLE_SIDE + g_sb_col[b][k];
+            if (e->cls[x] == (upper ? SB_UP : SB_LOW)) e->cell[e->ncell++] = (uint8_t)x;
+        }
+    SbList *L = upper ? &e->up[b] : &e->low[b];
+    L->n = 0; L->np = 0;
+    sbh_reset(&e->set);
+    memset(e->used, 0, sizeof e->used);
+    sb_dfs(e, 0, upper);
+}
+
+/* Lay the stop-row board out: what each cell holds, which cells are freed,
+   the colours the kept cells show, the pool. */
+static void sb_setup(SbCtx *e, const RowChoice rows[EDGE_LEN], int stop, int orient) {
+    board_arrays(rows, stop, ROWMASK_FULL, orient, NULL, e->pos, e->rot);
+    e->S = stop;
+    for (int x = 0; x < NUM_PIECES; x++) {
+        e->at[x] = SB_NONE; e->at_rot[x] = 0; e->only[x] = -1;
+        const int r = x / PUZZLE_SIDE, b = g_sb_band_of[x % PUZZLE_SIDE];
+        e->cls[x] = (uint8_t)(b < 0 ? SB_KEPT : r <= g_sb_F ? SB_LOW : r <= stop ? SB_KEPT : SB_UP);
+    }
+    for (int p = 0; p < NUM_PIECES; p++)
+        if (e->pos[p] < NUM_PIECES) { e->at[e->pos[p]] = (uint16_t)p; e->at_rot[e->pos[p]] = (uint8_t)e->rot[p]; }
+    /* A clue cell keeps its clue. */
+    if (orient >= 0)
+        for (int k = 0; k < CLUE_N; k++) {
+            if (!clue_on(k)) continue;
+            const ClueCell *cc = &g_clue[orient][k];
+            const int x = cc->row * PUZZLE_SIDE + cc->col;
+            if (e->cls[x] == SB_KEPT) continue;
+            e->cls[x] = SB_KEPT;
+            if (e->at[x] == SB_NONE && e->pos[cc->piece] >= NUM_PIECES) {
+                e->at[x] = cc->piece; e->at_rot[x] = cc->spin;
+                e->pos[cc->piece] = (uint32_t)x; e->rot[cc->piece] = cc->spin;
+            }
+        }
+    /* A pinned corner on its cell stays; an open pinned cell takes only its piece. */
+    for (int p = 0; p < NUM_PIECES; p++) {
+        const int x = g_sb_pin_cell[p];
+        if (x < 0 || e->cls[x] == SB_KEPT) continue;
+        if (e->at[x] == p) e->cls[x] = SB_KEPT; else e->only[x] = (int16_t)p;
+    }
+    memset(e->kept, 0, sizeof e->kept);
+    memset(e->orig, 0, sizeof e->orig);
+    for (int x = 0; x < NUM_PIECES; x++) {
+        const bool fixed = e->cls[x] == SB_KEPT && e->at[x] != SB_NONE;
+        for (int d = 0; d < 4; d++)
+            e->face[x][d] = fixed ? (uint8_t)seed_side(e->at[x], e->at_rot[x], d) : LX_EMPTY;
+        if (fixed) used_set(e->kept, e->at[x]);
+        if (e->cls[x] == SB_LOW && e->at[x] != SB_NONE)
+            used_set(e->orig[g_sb_band_of[x % PUZZLE_SIDE]], e->at[x]);
+    }
+    /* Usable: every piece not kept; never a clue piece, which belongs on its cell. */
+    for (int k = 0; k < 4; k++) e->pool_all[k] = ~e->kept[k];
+    for (int k = 0; k < CLUE_N; k++)
+        if (clue_on(k))
+            for (int o = 0; o < 4; o++) used_clear(e->pool_all, g_clue[o][k].piece);
+    uint64_t h = splitmix64(0xB0A2D51DEULL ^ (uint64_t)g_sb_K << 8 ^ (uint64_t)stop << 16
+                            ^ (uint64_t)(orient + 1) << 24);
+    for (int c = g_sb_K; c < PUZZLE_SIDE - g_sb_K; c++)
+        h = splitmix64(h ^ e->face[stop * PUZZLE_SIDE + c][0]);
+    e->base = h;
+}
+
+static inline bool sb_disjoint(const uint64_t a[4], const uint64_t b[4]) {
+    return !((a[0] & b[0]) | (a[1] & b[1]) | (a[2] & b[2]) | (a[3] & b[3]));
+}
+
+/* Band b's solutions: a lower re-tiling and an upper filling, no piece shared. */
+static void sb_pair_band(SbCtx *e, int b) {
+    e->nsol[b] = 0;
+    const SbList *lo = &e->low[b], *up = &e->up[b];
+    for (uint32_t i = 0; i < lo->n; i++)
+        for (uint32_t j = 0; j < up->n; j++) {
+            if (!sb_disjoint(lo->f[i].used, up->f[j].used)) continue;
+            if (e->nsol[b] == e->solcap[b]) {
+                e->solcap[b] = e->solcap[b] ? 2 * e->solcap[b] : 64;
+                e->sol[b] = xrealloc(e->sol[b], (size_t)e->solcap[b] * sizeof *e->sol[b]);
+            }
+            SbSol *s = &e->sol[b][e->nsol[b]++];
+            for (int k = 0; k < 4; k++) s->used[k] = lo->f[i].used[k] | up->f[j].used[k];
+            s->lo = i; s->up = j;
+        }
+}
+
+/* The centre problem a ticket leaves: the stop row under it, the colours the
+   two bands show it, and which pieces are left (those not on the board). */
+static uint64_t sb_centre_key(const SbCtx *e, const SbSol *a, const SbSol *b) {
+    uint64_t h = e->base;
+    for (int k = 0; k < 4; k++) h = splitmix64(h ^ (e->kept[k] | a->used[k] | b->used[k]));
+    const SbFill *fa = &e->up[0].f[a->up], *fb = &e->up[1].f[b->up];
+    for (int r = e->S + 1; r < PUZZLE_SIDE; r++)
+        h = splitmix64(h ^ ((uint64_t)r << 16 | (uint64_t)fa->face[r] << 8 | fb->face[r]));
+    return h ? h : 1;
+}
+
+/* Write one ticket into the job's output: the stop-row board with both bands
+   as the ticket fills them. */
+static void sb_emit(BtNode *o, BtCtx *x, const SbCtx *e, const SbSol *s[2], uint64_t key) {
+    uint32_t pos[NUM_PIECES], rot[NUM_PIECES];
+    memcpy(pos, e->pos, sizeof pos);
+    memcpy(rot, e->rot, sizeof rot);
+    for (int c = 0; c < NUM_PIECES; c++)
+        if (e->cls[c] != SB_KEPT && e->at[c] != SB_NONE) pos[e->at[c]] = 999;
+    for (int b = 0; b < 2; b++) {
+        const SbList *L[2] = { &e->low[b], &e->up[b] };
+        const uint32_t idx[2] = { s[b]->lo, s[b]->up };
+        for (int w = 0; w < 2; w++) {
+            const SbFill *f = &L[w]->f[idx[w]];
+            for (uint32_t i = 0; i < f->n; i++) {
+                const SbPlace *p = &L[w]->p[f->at + i];
+                pos[p->pid] = p->cell; rot[p->pid] = p->rot;
+            }
+        }
+    }
+    uint8_t rs = 0;
+    if (g_top_n) {
+        uint64_t u[4] = { 0, 0, 0, 0 };
+        for (int p = 0; p < NUM_PIECES; p++) if (pos[p] < NUM_PIECES) used_set(u, (uint16_t)p);
+        rs = (uint8_t)top_free(u);
+    }
+    bt_out_grow(o);
+    o->off[o->n] = o->len;
+    o->fp[o->n]  = key;
+    o->cc[o->n]  = 0;
+    o->rs[o->n]  = rs;
+    o->ex[o->n]  = 0;
+    o->cp[o->n]  = 0;
+    o->ly[o->n]  = 0;
+    o->pk[o->n]  = 0;
+    o->eb[o->n]  = 0;
+    o->len += (size_t)prepare_slot(pos, rot, o->buf + o->len, &o->sc[o->n]);
+    o->n++;
+    x->kept++;
+}
+
+/* --sideburns for one stop-row board: search, pair, write its tickets. */
+static void sb_board(BtNode *o, BtCtx *x, int stop) {
+    const double t0 = omp_get_wtime();
+    if (!x->sb) x->sb = sb_new();
+    SbCtx *e = x->sb;
+    SbStats *st = &x->sbs;
+    const BeamEntry *t = &x->lvl[stop];
+    sb_setup(e, x->rows, stop, ENTRY_HAS_ORIENT(t) ? (int)ENTRY_ORIENT(t) : -1);
+    e->nodes = 0; e->cap = ext_cap(); e->cut = false; e->top = 0;
+    st->boards++;
+    /* Can each band's top close at all, every usable piece repeating? */
+    sbh_reset(&e->memo);
+    e->pool = e->pool_all;
+    bool alive = true;
+    for (int b = 0; b < 2; b++) {
+        e->band = b;
+        if (!sb_live(e, stop)) { st->dead[b]++; alive = false; }
+    }
+    if (!alive) { st->dropped++; goto done; }
+    /* Every re-tiling of each lower window, from the whole pool. */
+    for (int b = 0; b < 2; b++) sb_window(e, b, false);
+    /* The upper windows take only the lower pieces some re-tiling gives up. */
+    uint64_t pool_up[4];
+    memcpy(pool_up, e->pool_all, sizeof pool_up);
+    uint32_t released = 0;
+    for (int b = 0; b < 2; b++) {
+        uint64_t keep[4] = { ~0ULL, ~0ULL, ~0ULL, ~0ULL };
+        for (uint32_t i = 0; i < e->low[b].n; i++)
+            for (int k = 0; k < 4; k++) keep[k] &= e->low[b].f[i].used[k];
+        for (int k = 0; k < 4; k++) {
+            released += (uint32_t)__builtin_popcountll(e->orig[b][k] & ~keep[k]);
+            if (!g_sb_full_pool) pool_up[k] &= ~(e->orig[b][k] & keep[k]);
+        }
+    }
+    st->refills += e->low[0].n + e->low[1].n;
+    for (int b = 0; b < 2; b++) if (e->low[b].n > st->refills_max) st->refills_max = e->low[b].n;
+    st->released += released;
+    /* Every filling of each upper window. */
+    sbh_reset(&e->memo);
+    e->pool = pool_up;
+    for (int b = 0; b < 2; b++) {
+        e->band = b;
+        e->deep = stop;
+        if (sb_live(e, stop)) sb_window(e, b, true);
+        else e->up[b].n = 0;
+        st->reach[b][e->deep]++;
+    }
+    for (int b = 0; b < 2; b++) sb_pair_band(e, b);
+    if (e->nsol[0]) st->left++;
+    if (e->nsol[1]) st->right++;
+    if (!e->nsol[0] || !e->nsol[1]) goto done;
+    st->both++;
+    /* The tickets: a left and a right solution sharing no piece, each centre
+       problem once. */
+    sbh_reset(&e->set);
+    uint32_t written = 0;
+    for (uint32_t i = 0; i < e->nsol[0]; i++)
+        for (uint32_t j = 0; j < e->nsol[1]; j++) {
+            const SbSol *s[2] = { &e->sol[0][i], &e->sol[1][j] };
+            if (!sb_disjoint(s[0]->used, s[1]->used)) continue;
+            const uint64_t key = sb_centre_key(e, s[0], s[1]);
+            if (!sbh_put(&e->set, key, 1)) continue;
+            if (written == SB_TICKETS_MAX) { st->ceiling++; goto tickets_done; }
+            sb_emit(o, x, e, s, key);
+            written++;
+        }
+tickets_done:
+    st->tickets += written;
+done:
+    st->nodes += e->nodes;
+    if (e->cut) st->cut++;
+    st->t += omp_get_wtime() - t0;
+}
+
+static void bt_out_push(BtNode *o, BtCtx *x, int stop, bool brk) {
+    if (g_sb_K) { sb_board(o, x, stop); return; }
+    bt_out_grow(o);
     const BeamEntry *t = &x->lvl[stop];
     const int orient = ENTRY_HAS_ORIENT(t) ? (int)ENTRY_ORIENT(t) : -1;
     Ext ext;
@@ -6047,7 +6614,8 @@ static void bt_emit_node(const BtNode *o, uint64_t *boards) {
         g_stats.emitted_total++; g_bt.emitted++;
         if (o->eb[i]) g_bt_run.ext_brk_full++;
         if (!g_end_dive) { g_score_hist[o->sc[i]]++; top_add(&g_top_score, o->sc[i], at); }
-        if (g_extend_nodes) {
+        if (g_sb_K) g_sb_written++;
+        else if (g_extend_nodes) {
             /* --backtrack_unlock_right: whole layers rather than whole columns */
             const int n = o->ex[i], cols = g_unlock_right ? o->ly[i]
                                          : g_cap_top ? cap_cols(o->cp[i]) : ext_cols_n(n, (int)g_stop_row);
@@ -6230,6 +6798,7 @@ static void backtrack_emit(BeamCtx *ctx, const BeamEntry *beam, uint32_t kept,
         x->ext_nodes_cap = x->cut_mincol = x->cut_score = 0;
         x->cut_col = x->strip_unknown = x->near_dup = 0;
         x->fill_brk = x->brk_mincol = x->ext_brk = 0;
+        memset(&x->sbs, 0, sizeof x->sbs);
         memset(x->fill, 0, sizeof x->fill);
         x->abort = false;
         x->split_max = split_max;
@@ -6295,9 +6864,18 @@ static void backtrack_emit(BeamCtx *ctx, const BeamEntry *beam, uint32_t kept,
     uint64_t fill[EDGE_LEN + 1] = {0}, nodes = 0, cut_p = 0, cut_c = 0, ecap = 0, cut_m = 0;
     uint64_t cut_col = 0, unknown = 0, near_dup = 0, cut_s = 0, brk = 0, brk_m = 0, ext_b = 0;
     uint64_t exh_cut = 0;
+    SbStats sb = { 0 };
     bool aborted = g_bt.abort;
     for (int t = 0; t < nt; t++) {
         BtCtx *x = g_bt_ctx[t];
+        const SbStats *s = &x->sbs;
+        sb.boards += s->boards; sb.dropped += s->dropped; sb.left += s->left; sb.right += s->right;
+        sb.dead[0] += s->dead[0]; sb.dead[1] += s->dead[1];
+        sb.both += s->both; sb.tickets += s->tickets; sb.ceiling += s->ceiling; sb.cut += s->cut;
+        sb.refills += s->refills; sb.released += s->released; sb.nodes += s->nodes; sb.t += s->t;
+        if (s->refills_max > sb.refills_max) sb.refills_max = s->refills_max;
+        for (int b = 0; b < 2; b++)
+            for (int r = 0; r <= PUZZLE_SIDE; r++) sb.reach[b][r] += s->reach[b][r];
         nodes += x->nodes; cut_p += x->cut_parity; cut_c += x->cut_corner;
         ecap += x->ext_nodes_cap; cut_m += x->cut_mincol;
         cut_col += x->cut_col; unknown += x->strip_unknown; near_dup += x->near_dup;
@@ -6333,6 +6911,14 @@ static void backtrack_emit(BeamCtx *ctx, const BeamEntry *beam, uint32_t kept,
     g_bt_run.cut_score += cut_s; g_bt_run.cfg_cut_score = cut_s;
     g_bt_run.brk += brk; g_bt_run.cfg_brk = brk; g_bt_run.brk_mincol += brk_m;
     for (int r = 0; r <= EDGE_LEN; r++) g_bt_run.fill[r] += fill[r];
+    g_sb_run.boards += sb.boards; g_sb_run.dropped += sb.dropped; g_sb_run.left += sb.left;
+    g_sb_run.dead[0] += sb.dead[0]; g_sb_run.dead[1] += sb.dead[1];
+    g_sb_run.right += sb.right; g_sb_run.both += sb.both; g_sb_run.tickets += sb.tickets;
+    g_sb_run.ceiling += sb.ceiling; g_sb_run.cut += sb.cut; g_sb_run.refills += sb.refills;
+    g_sb_run.released += sb.released; g_sb_run.nodes += sb.nodes; g_sb_run.t += sb.t;
+    if (sb.refills_max > g_sb_run.refills_max) g_sb_run.refills_max = sb.refills_max;
+    for (int b = 0; b < 2; b++)
+        for (int r = 0; r <= PUZZLE_SIDE; r++) g_sb_run.reach[b][r] += sb.reach[b][r];
 
     if (fill[g_stop_row]) {
         res->row = g_stop_row; res->width = (uint32_t)emitted;
@@ -6353,7 +6939,8 @@ static void backtrack_emit(BeamCtx *ctx, const BeamEntry *beam, uint32_t kept,
         printf("[dfs] %s roots=%" PRIu64 " emitting=%" PRIu64 " nodes=%" PRIu64
                " cut_parity=%" PRIu64, g_config_id_str, roots, roots_emitting, nodes, cut_p);
         if (g_corners_on) printf(" cut_corner=%" PRIu64, cut_c);
-        if (g_extend_nodes) printf(" ext_max=%d", g_bt_run.cfg_ext_max);
+        if (g_sb_K) printf(" sb_both=%" PRIu64 " sb_tickets=%" PRIu64, sb.both, sb.tickets);
+        else if (g_extend_nodes) printf(" ext_max=%d", g_bt_run.cfg_ext_max);
         if (mincol_cuts())  printf(" cut_mincol=%" PRIu64, cut_m);
         if (g_unlock_right) printf(" root_repeats=%" PRIu64, g_bt_run.cfg_root_rep);
         if (score_cuts())   printf(" cut_score=%" PRIu64, cut_s);
@@ -6837,6 +7424,26 @@ static void print_summary(double wall_total, double init_s, double sweep_s) {
                        g_emit_score);
             printf("\n");
         }
+        if (g_sb_K) {
+            const SbStats *s = &g_sb_run;
+            const double nb = s->boards ? (double)s->boards : 1.0;
+            printf("[sum] sideburns %d,%d: %" PRIu64 " stop-row boards", g_sb_K, g_sb_F, s->boards);
+            printf(", %" PRIu64 " dropped at once (a top that cannot close even with pieces "
+                   "repeating: left %" PRIu64 ", right %" PRIu64 ")", s->dropped, s->dead[0], s->dead[1]);
+            printf("; of the rest, bands completed: left %" PRIu64 ", right %" PRIu64 ", both %" PRIu64,
+                   s->left, s->right, s->both);
+            if (g_sb_F >= 0)
+                printf("; lower re-tilings %.2f per board (max %" PRIu64 " a band), %.2f pieces released",
+                       (double)s->refills / nb, s->refills_max, (double)s->released / nb);
+            printf("; tickets %" PRIu64 " found, %" PRIu64 " written; %.1f s", s->tickets, g_sb_written, s->t);
+            if (s->cut) printf("; node cap hit %" PRIu64, s->cut);
+            if (s->ceiling) printf("; ticket ceiling (%u) hit %" PRIu64, SB_TICKETS_MAX, s->ceiling);
+            printf("\n");
+            printf("[sum] sideburns: boards whose upper window filled up to row r, left/right:");
+            for (int r = (int)g_stop_row; r < PUZZLE_SIDE; r++)
+                printf("  r%d:%" PRIu64 "/%" PRIu64, r, s->reach[0][r], s->reach[1][r]);
+            printf("\n");
+        }
         if (g_col_check) {
             printf("[sum] min_col %u: ", g_bt_min_col);
             printf("column check cut %s partial rows", fmt_cnt(b1, sizeof b1, g_bt_run.cut_col));
@@ -6996,7 +7603,7 @@ static void print_summary(double wall_total, double init_s, double sweep_s) {
     if (sn) printf(", mean %.1f", ssum / (double)sn);
     printf(")\n");
     print_top_list("best boards", &g_top_score, false);
-    if (g_backtrack_row && g_extend_nodes) {
+    if (g_backtrack_row && g_extend_nodes && !g_sb_K) {
         const uint64_t b = g_bt_run.emitted;
         printf("[sum] extension: mean %.2f %s, max %d", b ? (double)g_bt_run.ext_cols / (double)b : 0.0,
                g_unlock_right ? "layers" : "cols", g_bt_run.ext_cols_max);
@@ -7051,7 +7658,7 @@ static void dive_deadline(void) {
 }
 
 static void dive_config(void) {
-    dv_frame(!g_free_edges && !g_random_edges && !g_unlock_right);
+    dv_frame(!g_free_edges && !g_random_edges && !g_unlock_right && !g_sb_K);
     dive_deadline();
     dv_run(g_board_id_str);
     g_dive_cfg_undived = dv_last_undived();
@@ -7279,6 +7886,11 @@ static void usage(const char *a0) {
 "  --backtrack_min_col K  write only boards whose extension fills columns 1..K whole;\n"
 "                         the search prunes what cannot (default 0)\n"
 "  --no_top_dedup         keep stop-row boards that nearly repeat the previous one\n"
+"  --sideburns K[,F]      instead of the extension: complete columns 0..K-1 and\n"
+"                         16-K..15 (K = 2..7) of every stop-row board up to row 15,\n"
+"                         re-tiling their rows 0..F (default the backtrack row; -1 =\n"
+"                         none) for pieces; one board per distinct open centre;\n"
+"                         --extend_nodes is its budget per board (default 10000000)\n"
 "  --emit_hinges N        count the rows the search accepts above each of its rows\n"
 "                         and write the best of every N configurations per row to\n"
 "                         beam_hinges_<stop_row>.csv, the run's best to\n"
@@ -7471,7 +8083,8 @@ static void print_cmd(const char *a0, const char *seed_path, const char *csv_pat
                                 g_backtrack_row, g_bt_factor, ext_nodes_arg());
     if (g_unlock_right)  printf(" --backtrack_unlock_right %u,%u", g_unlock_right, g_unlock_row);
     if (g_bt_min_col || g_unlock_right) printf(" --backtrack_min_col %u", g_bt_min_col);
-    if (g_backtrack_row && !g_top_dedup) printf(" --no_top_dedup");
+    if (g_sb_K)          printf(" --sideburns %d,%d", g_sb_K, g_sb_F);
+    if (g_backtrack_row && !g_top_dedup && !g_sb_K) printf(" --no_top_dedup");
     if (g_hinges) printf(" --emit_hinges %u", g_hinges);
     if (g_end_dive) printf(" --end_dive %u", g_end_dive);
     if (g_end_dive && g_end_polish >= 0) printf(" --end_polish %d", g_end_polish);
@@ -7808,6 +8421,18 @@ int main(int argc, char *argv[]) {
         }
         else if (!strcmp(argv[i], "--free_top_clue"))             g_free_top_clue = true;
         else if (!strcmp(argv[i], "--no_top_dedup"))              g_top_dedup = false;
+        else if (!strcmp(argv[i], "--sideburns") && i+1 < argc) {
+            char *end; long k = strtol(argv[++i], &end, 10), f = -2;
+            if (end != argv[i] && *end == ',') {
+                char *e2; f = strtol(end + 1, &e2, 10);
+                if (e2 == end + 1 || f < -1) f = -3;
+                end = e2;
+            }
+            if (end == argv[i] || *end || k < 2 || k > 7 || f == -3)
+                fatal("--sideburns expects K[,F]: K in 2..7 band columns per side, F >= -1 the "
+                      "last lower row re-tiled (default the backtrack row), got '%s'", argv[i]);
+            g_sb_K = (int)k; g_sb_F = (int)f;
+        }
         else if (!strcmp(argv[i], "--emit_hinges") && i+1 < argc) {
             char *end; long v = strtol(argv[++i], &end, 10);
             if (end == argv[i] || *end || v < 1 || v > 1000000000L)
@@ -7969,7 +8594,7 @@ int main(int argc, char *argv[]) {
         if (!g_stop_row_set) g_stop_row = 10;
         if (!g_parent_cap_set) g_parent_cap = 16;   /* the few boards that pass the checks may fill more of the beam */
         if (!g_unlock_right) {           /* unlock: its own min_col default; the halo fill dives */
-            if (!g_min_col_set && g_backtrack_row_set) { g_bt_min_col = 3; g_min_col_set = true; }
+            if (!g_min_col_set && g_backtrack_row_set && !g_sb_K) { g_bt_min_col = 3; g_min_col_set = true; }
             if (!g_end_dive_set) g_end_dive = 5000;
             if (!g_end_polish_set) g_end_polish = 6000;
         }
@@ -8015,6 +8640,35 @@ int main(int argc, char *argv[]) {
     if (g_beam_expand_row < 2) fatal("--beam_expand_row must be >= 2");
     if (g_stop_row == 0 || g_stop_row > (uint32_t)MAX_DRILL_DEPTH)
         fatal("--stop_row must be in 1..%d (rows 14-15 belong to Stage C)", MAX_DRILL_DEPTH);
+    if (g_sb_K) {
+        if (!g_backtrack_row_set)
+            fatal("--sideburns completes the backtracker's stop-row boards: add --backtrack_row N");
+        if (g_min_col_set)
+            fatal("--sideburns %d sets its own columns (0..%d and %d..15): drop --backtrack_min_col",
+                  g_sb_K, g_sb_K - 1, PUZZLE_SIDE - g_sb_K);
+        if (g_cap_top_set && g_cap_top)
+            fatal("--cap_top closes the top over the column-major extension, which --sideburns "
+                  "replaces: drop it");
+        if (g_free_top_clue)
+            fatal("--free_top_clue acts in the column-major extension, which --sideburns "
+                  "replaces: drop one of the two");
+        if (g_unlock_right)
+            fatal("--backtrack_unlock_right and --sideburns are two different extensions: "
+                  "drop one of the two");
+        if (g_incomplete_top)
+            fatal("--sideburns completes break-free stop rows: drop --incomplete_top");
+        if (g_lambda_corners > 0.0)
+            fatal("--lambda_corners protects top-corner blocks built on the configuration's "
+                  "frame, which --sideburns re-deals: drop one of the two");
+        if (g_sb_F == -2) g_sb_F = (int)g_backtrack_row;
+        if (g_sb_F > (int)g_backtrack_row)
+            fatal("--sideburns %d,%d: F must be in -1..%u (--backtrack_row): the band rows "
+                  "above it are the backtracker's", g_sb_K, g_sb_F, g_backtrack_row);
+        if (!g_extend_set) g_extend_nodes = SB_DEFAULT_NODES;
+        if (!g_extend_nodes)
+            fatal("--sideburns needs a node budget per board: --extend_nodes 0 turns it off");
+        g_top_dedup = false;             /* a near twin is another problem here */
+    }
     if (g_unlock_right && !g_backtrack_row_set)
         fatal("--backtrack_unlock_right gives back columns of the rows the backtracker "
               "searches%s: add --backtrack_row N", g_incomplete_top ? " (and so does its "
@@ -8433,7 +9087,8 @@ int main(int argc, char *argv[]) {
                "explicit flags win)\n", g_stop_row, g_bt_min_col, g_end_dive, g_end_polish, g_parent_cap);
     }
     ext_fix_init();
-    if (g_unlock_right) lx_init();
+    if (g_unlock_right || g_sb_K) lx_init();
+    if (g_sb_K) sb_init();
     if (g_random_edges) g_edge_left_n = edge_left_pool(&g_edge_left);
     {   /* --cap_top: the frame-up edges, by the inner colour they show down */
         const int n = edge_up_pool(&g_edge_up);
