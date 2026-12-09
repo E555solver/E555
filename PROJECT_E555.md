@@ -1401,9 +1401,11 @@ backtrack). The search costs well under a millisecond per board:
   repeating. But exact re-tilings of the lower windows rarely release more
   than a piece or two, so the tickets grow little (+2.4% at K = 2).
 - At K = 3 most boards with both bands complete use the same top corner or
-  edge on both sides: 76 boards, 4 tickets. At K = 4 no board completed both
-  bands (left 42, right 49). On the same configuration `--backtrack_min_col 1`
-  (columns 0..1 of the left side only) wrote 18,958 of 34,010 boards.
+  edge on both sides: 76 boards, 4 tickets. At K = 4 each band completes on
+  about 1 board in 800 here (left 42, right 49) and this one configuration
+  gave no board with both: K = 4 tickets need long runs over many
+  configurations. On the same configuration `--backtrack_min_col 1` (columns
+  0..1 of the left side only) wrote 18,958 of 34,010 boards.
 - A prototype that re-tiled each band as one strip from row 0 to row 15
   (backtracked rows included) completed each band alone on nearly every
   board at K = 4 but still gave no ticket, at 0.3 s a board.
