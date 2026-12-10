@@ -1403,8 +1403,17 @@ backtrack). The search costs well under a millisecond per board:
 - At K = 3 most boards with both bands complete use the same top corner or
   edge on both sides: 76 boards, 4 tickets. At K = 4 each band completes on
   about 1 board in 800 here (left 42, right 49) and this one configuration
-  gave no board with both: K = 4 tickets need long runs over many
-  configurations. On the same configuration `--backtrack_min_col 1` (columns
+  gave no board with both. An 11 h, 20-thread run over 1,862 configurations
+  (K,F = 4,5, `--backtrack_row 5`, `--clue_center`) found 19.7 M stop-row
+  boards: left 29,467, right 28,787, both 137, tickets 0. A band rarely has
+  more than one to three solutions, and the two bands draw on the same 20
+  off-board edges and 2 corners: at K = 3 only 2 of 59 boards with both bands
+  had a left and a right solution sharing no piece (a piece every solution
+  of both bands needs: an edge on 42 of them, an inner piece on 37, a corner
+  on 22). Row 15 is the hard
+  row: all its cells are frame pieces matching an inner colour below and a
+  frame colour beside, while the frame colours alone always close; and no
+  row-12 board was found over 37,467 row-11 boards. On the same configuration `--backtrack_min_col 1` (columns
   0..1 of the left side only) wrote 18,958 of 34,010 boards.
 - A prototype that re-tiled each band as one strip from row 0 to row 15
   (backtracked rows included) completed each band alone on nearly every

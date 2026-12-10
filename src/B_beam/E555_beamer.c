@@ -8920,6 +8920,11 @@ int main(int argc, char *argv[]) {
         if (score_cuts())
             printf("[cfg] emit_score=%d (a board whose extended board matches fewer edges is not "
                    "written)\n", g_emit_score);
+    } else if (g_sb_K) {
+        printf("[cfg] sideburns=%d,%d (no extension: each row-%u board gets columns 0..%d and %d..15 "
+               "filled to row 15, their rows 0..%d re-tiled for pieces; boards whose two bands "
+               "cannot both close are dropped; up to %lld nodes a board (-1: no limit))\n",
+               g_sb_K, g_sb_F, g_stop_row, g_sb_K - 1, PUZZLE_SIDE - g_sb_K, g_sb_F, ext_nodes_arg());
     } else {
         if (g_backtrack_row && g_extend_nodes)
             printf("[cfg] extend_nodes=%lld (each row-%u board continues column by column, rows %u..14, "
@@ -8970,9 +8975,9 @@ int main(int argc, char *argv[]) {
         printf("[cfg] exhaust_border_color=1 (each random border uses up one frame colour, drawn "
                "per bottom, within the bottom row and column 0 rows 1..%u; a bottom that "
                "cannot is a plain random one)\n", g_stop_row);
-    if (g_random_edges && g_backtrack_row && g_extend_nodes)
+    if (g_random_edges && g_backtrack_row && g_extend_nodes && !g_sb_K)
         printf("[cfg] random edges: the extension chooses column 0 above row %u\n", g_stop_row);
-    if (g_backtrack_row && g_extend_nodes && !g_unlock_right)
+    if (g_backtrack_row && g_extend_nodes && !g_unlock_right && !g_sb_K)
         printf("[cfg] cap_top=%d%s\n", g_cap_top ? 1 : 0,
                g_cap_top ? " (the extension places the top-left border itself: every row-14 cell "
                            "it fills is closed above by a matching top edge, or not filled)" : "");
