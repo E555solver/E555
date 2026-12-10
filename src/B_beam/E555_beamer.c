@@ -159,10 +159,13 @@ static inline long long ext_nodes_arg(void) {      /* as --extend_nodes takes it
 static bool     g_cap_top         = true;    /* --cap_top: close the top-left border exactly */
 static uint32_t g_bt_min_col      = 0;
 /* --sideburns K[,F]: instead of the extension, every stop-row board gets its
-   first and last K columns completed up to row 15, re-tiling their rows 0..F
-   (default F = the backtrack row) for pieces. 0 = off. See sb_board. */
+   first and last K columns completed up to row T (--sideburns_top, default 15),
+   re-tiling their rows 0..F (default F = the backtrack row) for pieces. 0 = off.
+   See sb_board. */
 static int      g_sb_K            = 0;
 static int      g_sb_F            = -2;      /* -2: not given, the backtrack row */
+static int      g_sb_T            = PUZZLE_SIDE - 1;  /* --sideburns_top: the bands' last filled row */
+static bool     g_sb_T_set        = false;
 #define SB_DEFAULT_NODES 10000000u           /* --extend_nodes default under --sideburns */
 /* --free_top_clue (with --clue_corners): the extension treats the two row-13
    clue cells as ordinary ones and may place the top-LEFT clue (13,2) on any
@@ -5603,7 +5606,9 @@ static void bt_out_grow(BtNode *o) {
                    beside it and the kept band row F+1 above it;
      middle        rows F+1..S: kept as the backtracker built them (a re-tiling
                    of them is another stop-row board, searched on its own);
-     upper window  rows S+1..15: filled, row 15 closing on the frame.
+     upper window  rows S+1..T: filled (T = 15, --sideburns_top, closes on the
+                   top frame; a lower T leaves the band's rows above it open,
+                   their pieces in the pool, for the dives).
 
    One pool serves both bands: every piece on a window cell and every piece off
    the board. Any edge may take any frame cell of the bands and any corner any
@@ -5628,6 +5633,7 @@ static void bt_out_grow(BtNode *o) {
 #define SB_KEPT  0                        /* placed and kept, or the open centre */
 #define SB_LOW   1                        /* lower window: re-tiled */
 #define SB_UP    2                        /* upper window: filled */
+#define SB_OPEN  3                        /* band cells above --sideburns_top: emptied, left open */
 #define SB_NONE  0xFFFFu                  /* an empty cell */
 #define SB_MAXC  CATALOG_SIZE             /* candidates of one cell, at most */
 #define SB_TICKETS_MAX 65536u             /* tickets one board may hold (memory only) */
@@ -5644,6 +5650,7 @@ typedef struct {
     uint32_t at;                          /* its first placement in the list's store */
     uint16_t n;
     uint8_t  face[PUZZLE_SIDE];           /* upper: the colour shown to the centre, by row */
+    uint8_t  top[PUZZLE_SIDE];            /* upper, T < 15: the colours row T shows up, by band column */
 } SbFill;
 typedef struct {
     SbFill  *f;  uint32_t n, cap;
@@ -5827,11 +5834,11 @@ static bool sb_live_row(SbCtx *e, int r, int k) {
     return ok || e->cut;
 }
 
-/* Can the band, whose row r shows the tops now in face[], still close on row
-   15 with pool pieces that may repeat? A necessary condition, memoised per
+/* Can the band, whose row r shows the tops now in face[], still be filled up
+   to row T (closing on the frame when T = 15) with pool pieces that may repeat? A necessary condition, memoised per
    board and pool. Out of budget it answers yes (and the search stops). */
 static bool sb_live(SbCtx *e, int r) {
-    if (r >= PUZZLE_SIDE - 1) return true;
+    if (r >= g_sb_T) return true;
     uint64_t key = (uint64_t)e->band << 44 | (uint64_t)r << 40;
     for (int k = 0; k < g_sb_K; k++)
         key |= (uint64_t)(e->face[r * PUZZLE_SIDE + g_sb_col[e->band][k]][0] & 31u) << (5 * k);
@@ -5847,15 +5854,20 @@ static bool sb_live(SbCtx *e, int r) {
    stop row, the same colours toward the centre) is kept already. */
 static void sb_record(SbCtx *e, bool upper) {
     SbList *L = upper ? &e->up[e->band] : &e->low[e->band];
-    uint8_t face[PUZZLE_SIDE] = { 0 };
+    uint8_t face[PUZZLE_SIDE] = { 0 }, top[PUZZLE_SIDE] = { 0 };
     uint64_t h = 0x51DEB0A2D5ULL;
     for (int k = 0; k < 4; k++) h = splitmix64(h ^ e->used[k]);
     if (upper) {
         const int c = g_sb_col[e->band][0], side = e->band ? 3 : 1;
-        for (int r = e->S + 1; r < PUZZLE_SIDE; r++) {
+        for (int r = e->S + 1; r <= g_sb_T; r++) {
             face[r] = e->face[r * PUZZLE_SIDE + c][side];
             h = splitmix64(h ^ ((uint64_t)r << 8 | face[r]));
         }
+        if (g_sb_T < PUZZLE_SIDE - 1)
+            for (int k = 0; k < g_sb_K; k++) {
+                top[k] = e->face[g_sb_T * PUZZLE_SIDE + g_sb_col[e->band][k]][0];
+                h = splitmix64(h ^ ((uint64_t)(k + 1) << 16 | top[k]));
+            }
     }
     if (!sbh_put(&e->set, h, 1)) return;
     if (L->n == L->cap) {
@@ -5869,6 +5881,7 @@ static void sb_record(SbCtx *e, bool upper) {
     SbFill *f = &L->f[L->n++];
     memcpy(f->used, e->used, sizeof f->used);
     memcpy(f->face, face, sizeof f->face);
+    memcpy(f->top, top, sizeof f->top);
     f->at = L->np; f->n = (uint16_t)e->ncell;
     for (int d = 0; d < e->ncell; d++)
         L->p[L->np++] = (SbPlace){ e->ppid[d], e->prot[d], e->cell[d] };
@@ -5907,12 +5920,12 @@ static void sb_dfs(SbCtx *e, int d, bool upper) {
     e->top = base;
 }
 
-/* Every filling of band b's lower (rows 0..F) or upper (rows S+1..15) window,
+/* Every filling of band b's lower (rows 0..F) or upper (rows S+1..T) window,
    rows bottom-up, each row from the centre outward. */
 static void sb_window(SbCtx *e, int b, bool upper) {
     e->band = b;
     e->ncell = 0;
-    const int r0 = upper ? e->S + 1 : 0, r1 = upper ? PUZZLE_SIDE - 1 : g_sb_F;
+    const int r0 = upper ? e->S + 1 : 0, r1 = upper ? g_sb_T : g_sb_F;
     for (int r = r0; r <= r1; r++)
         for (int k = 0; k < g_sb_K; k++) {
             const int x = r * PUZZLE_SIDE + g_sb_col[b][k];
@@ -5933,7 +5946,8 @@ static void sb_setup(SbCtx *e, const RowChoice rows[EDGE_LEN], int stop, int ori
     for (int x = 0; x < NUM_PIECES; x++) {
         e->at[x] = SB_NONE; e->at_rot[x] = 0; e->only[x] = -1;
         const int r = x / PUZZLE_SIDE, b = g_sb_band_of[x % PUZZLE_SIDE];
-        e->cls[x] = (uint8_t)(b < 0 ? SB_KEPT : r <= g_sb_F ? SB_LOW : r <= stop ? SB_KEPT : SB_UP);
+        e->cls[x] = (uint8_t)(b < 0 ? SB_KEPT : r <= g_sb_F ? SB_LOW : r <= stop ? SB_KEPT
+                              : r <= g_sb_T ? SB_UP : SB_OPEN);
     }
     for (int p = 0; p < NUM_PIECES; p++)
         if (e->pos[p] < NUM_PIECES) { e->at[e->pos[p]] = (uint16_t)p; e->at_rot[e->pos[p]] = (uint8_t)e->rot[p]; }
@@ -6000,13 +6014,17 @@ static void sb_pair_band(SbCtx *e, int b) {
 }
 
 /* The centre problem a ticket leaves: the stop row under it, the colours the
-   two bands show it, and which pieces are left (those not on the board). */
+   two bands show it (and, under --sideburns_top, show the open rows above
+   them), and which pieces are left (those not on the board). */
 static uint64_t sb_centre_key(const SbCtx *e, const SbSol *a, const SbSol *b) {
     uint64_t h = e->base;
     for (int k = 0; k < 4; k++) h = splitmix64(h ^ (e->kept[k] | a->used[k] | b->used[k]));
     const SbFill *fa = &e->up[0].f[a->up], *fb = &e->up[1].f[b->up];
     for (int r = e->S + 1; r < PUZZLE_SIDE; r++)
         h = splitmix64(h ^ ((uint64_t)r << 16 | (uint64_t)fa->face[r] << 8 | fb->face[r]));
+    if (g_sb_T < PUZZLE_SIDE - 1)                /* the open band rows rest on row T */
+        for (int k = 0; k < g_sb_K; k++)
+            h = splitmix64(h ^ ((uint64_t)(k + 1) << 24 | (uint64_t)fa->top[k] << 8 | fb->top[k]));
     return h ? h : 1;
 }
 
@@ -7427,8 +7445,10 @@ static void print_summary(double wall_total, double init_s, double sweep_s) {
         if (g_sb_K) {
             const SbStats *s = &g_sb_run;
             const double nb = s->boards ? (double)s->boards : 1.0;
-            printf("[sum] sideburns %d,%d: %" PRIu64 " stop-row boards", g_sb_K, g_sb_F, s->boards);
-            printf(", %" PRIu64 " dropped at once (a top that cannot close even with pieces "
+            printf("[sum] sideburns %d,%d", g_sb_K, g_sb_F);
+            if (g_sb_T < PUZZLE_SIDE - 1) printf(" to row %d", g_sb_T);
+            printf(": %" PRIu64 " stop-row boards", s->boards);
+            printf(", %" PRIu64 " dropped at once (a band that cannot be filled even with pieces "
                    "repeating: left %" PRIu64 ", right %" PRIu64 ")", s->dropped, s->dead[0], s->dead[1]);
             printf("; of the rest, bands completed: left %" PRIu64 ", right %" PRIu64 ", both %" PRIu64,
                    s->left, s->right, s->both);
@@ -7440,7 +7460,7 @@ static void print_summary(double wall_total, double init_s, double sweep_s) {
             if (s->ceiling) printf("; ticket ceiling (%u) hit %" PRIu64, SB_TICKETS_MAX, s->ceiling);
             printf("\n");
             printf("[sum] sideburns: boards whose upper window filled up to row r, left/right:");
-            for (int r = (int)g_stop_row; r < PUZZLE_SIDE; r++)
+            for (int r = (int)g_stop_row; r <= g_sb_T; r++)
                 printf("  r%d:%" PRIu64 "/%" PRIu64, r, s->reach[0][r], s->reach[1][r]);
             printf("\n");
         }
@@ -7891,6 +7911,9 @@ static void usage(const char *a0) {
 "                         re-tiling their rows 0..F (default the backtrack row; -1 =\n"
 "                         none) for pieces; one board per distinct open centre;\n"
 "                         --extend_nodes is its budget per board (default 10000000)\n"
+"  --sideburns_top T      fill the --sideburns bands only up to row T (above\n"
+"                         --stop_row; default 15): 14 leaves row 15 and its corners\n"
+"                         open, their pieces free, for the dives\n"
 "  --emit_hinges N        count the rows the search accepts above each of its rows\n"
 "                         and write the best of every N configurations per row to\n"
 "                         beam_hinges_<stop_row>.csv, the run's best to\n"
@@ -8084,6 +8107,7 @@ static void print_cmd(const char *a0, const char *seed_path, const char *csv_pat
     if (g_unlock_right)  printf(" --backtrack_unlock_right %u,%u", g_unlock_right, g_unlock_row);
     if (g_bt_min_col || g_unlock_right) printf(" --backtrack_min_col %u", g_bt_min_col);
     if (g_sb_K)          printf(" --sideburns %d,%d", g_sb_K, g_sb_F);
+    if (g_sb_K && g_sb_T < PUZZLE_SIDE - 1) printf(" --sideburns_top %d", g_sb_T);
     if (g_backtrack_row && !g_top_dedup && !g_sb_K) printf(" --no_top_dedup");
     if (g_hinges) printf(" --emit_hinges %u", g_hinges);
     if (g_end_dive) printf(" --end_dive %u", g_end_dive);
@@ -8433,6 +8457,13 @@ int main(int argc, char *argv[]) {
                       "last lower row re-tiled (default the backtrack row), got '%s'", argv[i]);
             g_sb_K = (int)k; g_sb_F = (int)f;
         }
+        else if (!strcmp(argv[i], "--sideburns_top") && i+1 < argc) {
+            char *end; long v = strtol(argv[++i], &end, 10);
+            if (end == argv[i] || *end || v < 1 || v > PUZZLE_SIDE - 1)
+                fatal("--sideburns_top expects T, the bands' last filled row (above --stop_row, "
+                      "at most 15), got '%s'", argv[i]);
+            g_sb_T = (int)v; g_sb_T_set = true;
+        }
         else if (!strcmp(argv[i], "--emit_hinges") && i+1 < argc) {
             char *end; long v = strtol(argv[++i], &end, 10);
             if (end == argv[i] || *end || v < 1 || v > 1000000000L)
@@ -8640,6 +8671,8 @@ int main(int argc, char *argv[]) {
     if (g_beam_expand_row < 2) fatal("--beam_expand_row must be >= 2");
     if (g_stop_row == 0 || g_stop_row > (uint32_t)MAX_DRILL_DEPTH)
         fatal("--stop_row must be in 1..%d (rows 14-15 belong to Stage C)", MAX_DRILL_DEPTH);
+    if (g_sb_T_set && !g_sb_K)
+        fatal("--sideburns_top sets the top row of the --sideburns bands: add --sideburns K");
     if (g_sb_K) {
         if (!g_backtrack_row_set)
             fatal("--sideburns completes the backtracker's stop-row boards: add --backtrack_row N");
@@ -8660,6 +8693,9 @@ int main(int argc, char *argv[]) {
         if (g_lambda_corners > 0.0)
             fatal("--lambda_corners protects top-corner blocks built on the configuration's "
                   "frame, which --sideburns re-deals: drop one of the two");
+        if (g_sb_T <= (int)g_stop_row)
+            fatal("--sideburns_top %d: the bands' last filled row must be above --stop_row %u",
+                  g_sb_T, g_stop_row);
         if (g_sb_F == -2) g_sb_F = (int)g_backtrack_row;
         if (g_sb_F > (int)g_backtrack_row)
             fatal("--sideburns %d,%d: F must be in -1..%u (--backtrack_row): the band rows "
@@ -8922,9 +8958,11 @@ int main(int argc, char *argv[]) {
                    "written)\n", g_emit_score);
     } else if (g_sb_K) {
         printf("[cfg] sideburns=%d,%d (no extension: each row-%u board gets columns 0..%d and %d..15 "
-               "filled to row 15, their rows 0..%d re-tiled for pieces; boards whose two bands "
-               "cannot both close are dropped; up to %lld nodes a board (-1: no limit))\n",
-               g_sb_K, g_sb_F, g_stop_row, g_sb_K - 1, PUZZLE_SIDE - g_sb_K, g_sb_F, ext_nodes_arg());
+               "filled to row %d%s, their rows 0..%d re-tiled for pieces; boards whose two bands "
+               "cannot both be filled are dropped; up to %lld nodes a board (-1: no limit))\n",
+               g_sb_K, g_sb_F, g_stop_row, g_sb_K - 1, PUZZLE_SIDE - g_sb_K, g_sb_T,
+               g_sb_T < PUZZLE_SIDE - 1 ? " (--sideburns_top: the band rows above it left open)" : "",
+               g_sb_F, ext_nodes_arg());
     } else {
         if (g_backtrack_row && g_extend_nodes)
             printf("[cfg] extend_nodes=%lld (each row-%u board continues column by column, rows %u..14, "

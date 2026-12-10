@@ -64,3 +64,8 @@ bin/E555_beamer data/seed_Edge5.txt --random_edges --samples 4 --top_columns 4 -
 bin/E555_beamer data/seed_Edge5.txt --random_edges --samples 0 --top_columns 4 --beam_width 10000 \
   --backtrack_row 6 --stop_row 11 --sideburns 4 --clue_center --wall_time 86400 --threads 64 --print_cmd \
   --out_dir beam_sb4 > beam_sb4.out 2>&1
+
+# 2026-12-10: --sideburns 4 with row 15 left open (--sideburns_top 14): K = 4 tickets at about 1 per 214 stop-row boards in a 4-core test.
+bin/E555_beamer data/seed_Edge5.txt --random_edges --samples 0 --top_columns 4 --beam_width 10000 \
+  --backtrack_row 6 --stop_row 11 --sideburns 4 --sideburns_top 14 --clue_center --wall_time 86400 --threads 64 --print_cmd \
+  --out_dir beam_sb4t14 > beam_sb4t14.out 2>&1
