@@ -5677,8 +5677,8 @@ typedef struct SbCtx {
     uint64_t used[4];
     uint8_t  cell[NUM_PIECES]; int ncell;        /* the window, in search order */
     uint16_t ppid[NUM_PIECES]; uint8_t prot[NUM_PIECES];
-    uint64_t nodes, cap;
-    bool     cut;
+    uint64_t nodes, cap;                         /* cap: the current window's last node */
+    bool     cut, cut_any;                       /* the current window, any of the board's */
     int      deep;                               /* the upper window's highest whole row */
     SbCand  *arena; int top;                     /* candidate lists, one per open call */
     SbHash   memo, set;
@@ -5938,6 +5938,18 @@ static void sb_window(SbCtx *e, int b, bool upper) {
     sb_dfs(e, 0, upper);
 }
 
+/* Open the next of the board's window searches, `left` of them still to run:
+   it may use an even share of the --extend_nodes the board has left, so that a
+   window too big to enumerate does not starve the ones after it. */
+static void sb_budget(SbCtx *e, int left) {
+    e->cut_any |= e->cut;
+    e->cut = false;
+    const uint64_t cap = ext_cap();
+    if (cap == UINT64_MAX) { e->cap = cap; return; }
+    const uint64_t rest = e->nodes < cap ? cap - e->nodes : 0;
+    e->cap = e->nodes + rest / (uint64_t)left;
+}
+
 /* Lay the stop-row board out: what each cell holds, which cells are freed,
    the colours the kept cells show, the pool. */
 static void sb_setup(SbCtx *e, const RowChoice rows[EDGE_LEN], int stop, int orient) {
@@ -5985,8 +5997,9 @@ static void sb_setup(SbCtx *e, const RowChoice rows[EDGE_LEN], int stop, int ori
     for (int k = 0; k < CLUE_N; k++)
         if (clue_on(k))
             for (int o = 0; o < 4; o++) used_clear(e->pool_all, g_clue[o][k].piece);
-    uint64_t h = splitmix64(0xB0A2D51DEULL ^ (uint64_t)g_sb_K << 8 ^ (uint64_t)stop << 16
-                            ^ (uint64_t)(orient + 1) << 24);
+    /* Not the clue orientation: a centre clue above the stop row is not on the
+       board, and two orientations may leave the same board, one problem. */
+    uint64_t h = splitmix64(0xB0A2D51DEULL ^ (uint64_t)g_sb_K << 8 ^ (uint64_t)stop << 16);
     for (int c = g_sb_K; c < PUZZLE_SIDE - g_sb_K; c++)
         h = splitmix64(h ^ e->face[stop * PUZZLE_SIDE + c][0]);
     e->base = h;
@@ -6076,7 +6089,7 @@ static void sb_board(BtNode *o, BtCtx *x, int stop) {
     SbStats *st = &x->sbs;
     const BeamEntry *t = &x->lvl[stop];
     sb_setup(e, x->rows, stop, ENTRY_HAS_ORIENT(t) ? (int)ENTRY_ORIENT(t) : -1);
-    e->nodes = 0; e->cap = ext_cap(); e->cut = false; e->top = 0;
+    e->nodes = 0; e->cap = ext_cap(); e->cut = e->cut_any = false; e->top = 0;
     st->boards++;
     /* Can each band's top close at all, every usable piece repeating? */
     sbh_reset(&e->memo);
@@ -6088,7 +6101,7 @@ static void sb_board(BtNode *o, BtCtx *x, int stop) {
     }
     if (!alive) { st->dropped++; goto done; }
     /* Every re-tiling of each lower window, from the whole pool. */
-    for (int b = 0; b < 2; b++) sb_window(e, b, false);
+    for (int b = 0; b < 2; b++) { sb_budget(e, 4 - b); sb_window(e, b, false); }
     /* The upper windows take only the lower pieces some re-tiling gives up. */
     uint64_t pool_up[4];
     memcpy(pool_up, e->pool_all, sizeof pool_up);
@@ -6108,14 +6121,28 @@ static void sb_board(BtNode *o, BtCtx *x, int stop) {
     /* Every filling of each upper window. */
     sbh_reset(&e->memo);
     e->pool = pool_up;
+    uint64_t pool_right[4];
     for (int b = 0; b < 2; b++) {
         e->band = b;
         e->deep = stop;
+        sb_budget(e, 2 - b);
+        if (b == 1 && e->nsol[0]) {
+            /* A right filling holding a piece every left solution holds could
+               never pair: leave those pieces out. Nothing is lost, but when the
+               searches are cut short, where the left solutions mostly share
+               their first rows, the right band's budget goes to fillings that
+               can pair. */
+            uint64_t all[4] = { ~0ULL, ~0ULL, ~0ULL, ~0ULL };
+            for (uint32_t i = 0; i < e->nsol[0]; i++)
+                for (int k = 0; k < 4; k++) all[k] &= e->sol[0][i].used[k];
+            for (int k = 0; k < 4; k++) pool_right[k] = pool_up[k] & ~all[k];
+            e->pool = pool_right;
+        }
         if (sb_live(e, stop)) sb_window(e, b, true);
         else e->up[b].n = 0;
         st->reach[b][e->deep]++;
+        sb_pair_band(e, b);
     }
-    for (int b = 0; b < 2; b++) sb_pair_band(e, b);
     if (e->nsol[0]) st->left++;
     if (e->nsol[1]) st->right++;
     if (!e->nsol[0] || !e->nsol[1]) goto done;
@@ -6138,12 +6165,22 @@ tickets_done:
     st->tickets += written;
 done:
     st->nodes += e->nodes;
-    if (e->cut) st->cut++;
+    if (e->cut || e->cut_any) st->cut++;
     st->t += omp_get_wtime() - t0;
 }
 
 static void bt_out_push(BtNode *o, BtCtx *x, int stop, bool brk) {
-    if (g_sb_K) { sb_board(o, x, stop); return; }
+    if (g_sb_K) {
+        sb_board(o, x, stop);
+        /* A board's bands may take up to --extend_nodes nodes, many backtracker
+           node checks' worth: look at the clock after each board. */
+        if (g_stop || omp_get_wtime() >= x->deadline) {
+            x->abort = true;
+            #pragma omp atomic write
+            g_bt.abort = true;
+        }
+        return;
+    }
     bt_out_grow(o);
     const BeamEntry *t = &x->lvl[stop];
     const int orient = ENTRY_HAS_ORIENT(t) ? (int)ENTRY_ORIENT(t) : -1;
