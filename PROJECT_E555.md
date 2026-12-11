@@ -1494,6 +1494,14 @@ places at least N pieces (192 + run from stop row 11, 176 + run from 10).
   rows 11..14 (32 cells, 56 inner pieces left) fills on 1 board in 4,400.
   There `--center_block 8,14` writes ~16,500 partials of 208..215 pieces;
   R = 13 would write 794,000. The block's search takes about a tenth of the run.
+- Complete blocks (the main file), on the same boards: from stop row 10,
+  C = 6 on 45,209 (206 pieces), C = 7 on 384 (211; 620 written in 12 min)
+  and C = 8 on 2 (216); from stop row 11, C = 5 on 20 (212) and C = 6..8 on
+  none. Row 15 is the bottleneck: it takes C top edges in a row from the 22
+  left, and only 7 of the 85,518 boards whose 8-wide block filled rows
+  11..14 found them. Over 60 configurations of two seeds (about a minute
+  each on 4 threads), stop row 10 with C = 8 wrote 11 blocks on 7 boards;
+  stop row 11 with C = 6 wrote none (629,000 stop-row boards).
 - An independent brute force over the raw stop-row boards found the same
   complete blocks and longest runs (stop row 11, C = 4 and 8).
 
