@@ -69,10 +69,3 @@ bin/E555_beamer data/seed_Edge5.txt --random_edges --samples 0 --top_columns 4 -
 bin/E555_beamer data/seed_Edge5.txt --random_edges --samples 0 --top_columns 4 --beam_width 10000 \
   --backtrack_row 6 --stop_row 11 --sideburns 4 --sideburns_top 14 --clue_center --wall_time 86400 --threads 64 --print_cmd \
   --out_dir beam_sb4t14 > beam_sb4t14.out 2>&1
-
-# 2026-12-11: --sideburns 5,6 at stop row 9 (bands to row 14): a thousand times the tickets of stop row 11 in a 4-core comparison; ~2 KB a ticket, the 2,000,000 cap may come within the hour.
-../bin/E555_beamer ../data/seed_Edge5.txt --random_edges --samples 0 --free_edges --top_bottoms 10 --top_columns 10 \
-  --tau_bottoms 0 --tau_columns 0 --bail_columns 3 --clue_center --beam_width 5000 --beam_expand 1 --beam_expand_row 7 \
-  --pool_factor 150 --bc_window 10,8 --parent_cap 4 --frac_rand 0 --lambda_J 3 --lambda_Mahalanobis 2 \
-  --stop_row 9 --backtrack_row 6 --backtrack_row_factor 2 --extend_nodes 100000 --sideburns 5,6 --sideburns_top 14 \
-  --time_limit 60 --wall_time 3600 --max_emitted 2000000 --threads 20 --out_dir beam_sb5s9 --print_cmd > beam_sb5s9.out 2>&1

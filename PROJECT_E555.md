@@ -1382,16 +1382,10 @@ row  0   l  l  l  l  c  c  c  c  c  c  c  c  l  l  l  l        corners and frame
   colours the bands' row T shows the open rows above it. A clue cell above T
   keeps its clue.
 - **Budget and determinism.** `--extend_nodes` bounds the candidates one board
-  tries (default 10,000,000 under the flag), shared out over its four window
-  searches in order (lower left, lower right, upper left, upper right): each
-  may use an even share of what the board has left, so a window too big to
-  enumerate does not starve the others. The right upper window leaves out
-  the pieces every left solution holds (a filling with one could never pair),
-  which matters once searches are cut: a cut list holds the first fillings in
-  search order, and the left ones then share their lower rows. The
-  backtracker looks at the clock after every board, so `--time_limit` and
-  `--wall_time` hold however long one takes. Order is fixed, so any thread
-  count writes the same file.
+  tries (default 10,000,000 under the flag), shared evenly by its four window
+  searches so one too big to enumerate cannot starve the others. The right
+  upper window skips the pieces every left solution holds. Order is fixed, so
+  any thread count writes the same file.
 - Refused with `--backtrack_min_col`, `--cap_top`, `--free_top_clue`,
   `--backtrack_unlock_right`, `--incomplete_top` and `--lambda_corners`.
 - `[sum] sideburns K,F:` (`K,F to row T:` under `--sideburns_top`) gives the stop-row boards, those dropped at once
@@ -1435,27 +1429,6 @@ backtrack). The search costs well under a millisecond per board:
 - Leaving row 15 open (`--sideburns_top 14`) turns K = 4 from nothing into a
   ticket per 214 stop-row boards here: rows 12..14 of a band fill on about
   1 board in 12 (left 3,141, right 3,171), against 1 in 800 to row 15.
-- **Wider bands lower down.** With the bands to row 14, stop row 11 at K = 4,
-  stop row 9 at K = 5 and stop row 7 at K = 6 leave centres of similar size
-  (40, 46 and 44 open cells). 20 minutes each on 4 threads, F = 6,
-  `--backtrack_row 6`, `--clue_center` and the 11 h run's other settings;
-  stop rows 9 and 7 with `--extend_nodes 100000 --time_limit 60`. Dive
-  scores: one ticket from each of 44, 200 and 200 boards, 10,000 dives each.
-
-  | stop row, K | stop-row boards | both bands | boards with a ticket | tickets | dive mean, best |
-  |---|---|---|---|---|---|
-  | 11, 4 | 37,069 | 142 | 44 | 230 | 453.5, 458 |
-  | 9, 5 | 729,161 | 260,673 | 47,918 | 783,128 | 450.4, 457 |
-  | 7, 6 | 695,454 | 419,664 | 3,132 | 21,037 | 448.5, 453 |
-
-  Stop row 11 is beam-bound (93% of the time) and its rows 10..11 starve the
-  backtracker. At stop rows 9 and 7 it makes boards faster than their bands
-  can be searched, so the budget a board gets is the knob: at stop row 9,
-  100,000 nodes wrote 3.8 times the tickets of 1,000,000 (30,000: fewer
-  tickets, 11% more boards). Stop row 9 gives a thousand times the boards
-  of stop row 11 at about 3 points less a dive, about what its 6 more open
-  cells cost. K = 6 bands (42 cells, rows 8..14) cannot be enumerated even
-  in part, and most boards' two band lists clash.
 - A prototype that re-tiled each band as one strip from row 0 to row 15
   (backtracked rows included) completed each band alone on nearly every
   board at K = 4 but still gave no ticket, at 0.3 s a board.
