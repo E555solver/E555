@@ -1381,13 +1381,19 @@ row  0   l  l  l  l  c  c  c  c  c  c  c  c  l  l  l  l        corners and frame
   below and a frame colour beside. The centre problem then also holds the
   colours the bands' row T shows the open rows above it. A clue cell above T
   keeps its clue.
+- **Partial tops (`--incomplete_top`).** The tickets still go to row 15, and
+  T (default 14) becomes the partials' row: the upper windows are searched to
+  row T and each filling is then carried on to row 15. A board with a ticket
+  to row 15 writes those; one without writes its tickets to row T to
+  `_partial.csv` (kind `top` in `[sum] partials:`, dived as their own batch
+  under `--end_dive`). No one-break stop rows are searched.
 - **Budget and determinism.** `--extend_nodes` bounds the candidates one board
   tries (default 10,000,000 under the flag), shared evenly by its four window
   searches so one too big to enumerate cannot starve the others. The right
   upper window skips the pieces every left solution holds. Order is fixed, so
   any thread count writes the same file.
 - Refused with `--backtrack_min_col`, `--cap_top`, `--free_top_clue`,
-  `--backtrack_unlock_right`, `--incomplete_top` and `--lambda_corners`.
+  `--backtrack_unlock_right`, `--center_block` and `--lambda_corners`.
 - `[sum] sideburns K,F:` (`K,F to row T:` under `--sideburns_top`) gives the stop-row boards, those dropped at once
   (by band), the bands completed (left, right, both), the lower re-tilings
   and pieces released per board, tickets found and written, and the time; a
@@ -1437,6 +1443,59 @@ backtrack). The search costs well under a millisecond per board:
   bands. An independent brute force over the raw stop-row boards found
   exactly the same centre problems in every tested case (K = 2..3, F = 1..7,
   with and without clues, `--sideburns_top` 13..15).
+
+**Centre block (`--center_block C[,R]`).** The opposite of the sideburns:
+every stop-row board gets the block of its C centre columns filled above the
+stop row up to row 15, and the two squares beside it, the top corners among
+them, are left for the dives or the tail. The block is columns
+8-ceil(C/2)..7+floor(C/2): C = 8 is columns 4..11, and from stop row 11 it
+leaves two 4 x 4 squares (32 cells).
+
+- **Search.** Exact, from the pieces off the board: rows S+1..15 bottom-up,
+  each left to right, an inner piece inside and a top edge, frame up, on row
+  15 (in rotations mode only an edge the configuration dealt to the top, in
+  its spin); every joint matched. A clue cell in the block keeps its clue.
+  The frame is not re-dealt. A board costs a few microseconds.
+- **Output.** Each complete block leaves an open problem (the pieces left, the
+  colours around the open cells); each distinct one is written once. Under
+  `--incomplete_top` a board without a complete block is written to
+  `_partial.csv` (kind `top`) at its longest run, the deepest prefix of that
+  order (the first found), if the run completes the rows up to R (default 13).
+- **Budget and determinism.** `--extend_nodes` per board (default
+  10,000,000); order is fixed, so any thread count writes the same file. The
+  near-duplicate filter is off. Refused with `--backtrack_min_col`,
+  `--cap_top`, `--free_top_clue`, `--backtrack_unlock_right` and
+  `--sideburns`.
+- `[sum] center_block C` gives the stop-row boards, the longest run's mean,
+  how many blocks filled up to each row, the complete blocks and the
+  partials; `--verbose` adds `cb_full=`, `cb_blocks=` and `top_partials=` to
+  `[dfs]`.
+
+Measured on the 12 configurations of one `--random_edges` run (width 5,000,
+`--backtrack_row 5`, `--clue_center`, 4 threads): boards whose longest run
+places at least N pieces (192 + run from stop row 11, 176 + run from 10).
+
+| stop row, C | stop-row boards | time | >= 208 | >= 212 | >= 214 | 216 | best |
+|---|---|---|---|---|---|---|---|
+| 11, 6 | 126,531 | 12 min | 1,351 | 87 | 4 | 0 | 214 |
+| 11, 7 | | | 645 | 29 | 14 | 3 | 216 |
+| 11, 8 | | | 105 | 20 | 1 | 0 | 214 |
+| 10, 8 | 73.5 M | 14 min | 16,613 | 469 | 18 | 2 | 216 |
+| 10, 9 | | | 12,312 | 209 | 63 | 4 | 216 |
+| 10, 10 | | | 5,898 | 130 | 13 | 1 | 217 |
+
+- From stop row 11 the 8-wide block fills its row 12 on 4.9% of the boards,
+  row 13 on 0.08% and row 14 on none; every cell of it is inner, matched on
+  two sides among 17 colours, from the 42 inner pieces left. A band cell next
+  to the frame matches among 5 frame colours: on the same boards
+  `--sideburns 4,5 --sideburns_top 14` places 216 pieces on 166 boards.
+- Stop row 10 gives 580 times the stop-row boards in about the same time
+  (row 11 is where the backtracker's tree dies), and an 8-wide block over
+  rows 11..14 (32 cells, 56 inner pieces left) fills on 1 board in 4,400.
+  There `--center_block 8,14` writes ~16,500 partials of 208..215 pieces;
+  R = 13 would write 794,000. The block's search takes about a tenth of the run.
+- An independent brute force over the raw stop-row boards found the same
+  complete blocks and longest runs (stop row 11, C = 4 and 8).
 
 ### 5.11 Finishing boards: end dives and polish (`--end_dive`, `--end_polish`)
 
@@ -1749,7 +1808,7 @@ same stop-row boards or roots they write the same file at any thread count.
 | `--lambda_exhaust_inner F` | 0.15 | the bias, in u_row per weighted face; 0 = off |
 | `--exhaust_check ROW:TOL,ROW:fK,...` or `none` | S-1:6,S:4N (auto1: 8:10,S:4; auto2: 8:14,S:13; `--blackwood`: a ramp, 5.9) | up to 16 entries; below the stop row `ROW:TOL` bounds the worse marked colour's residual, `ROW:fK` the marked faces left; `S:k` lets k marked faces stay at the stop row (`S:0` exact). Given, it replaces every default: rows not listed, the stop row too, get no check. `--verbose` prints the share cut and both measures' percentiles by row |
 | `--blackwood` | off | Blackwood preset (5.9): marks c14 c22, a ramp of faces-left checks (S = 10: `2:f66,3:f49,4:f36,5:f26,6:f18,7:f14,8:f13,9:f11,10:7`); sets `--exhaust_border_color --stop_row 10 --backtrack_min_col 3 --no_top_dedup --end_dive 5000 --end_polish 6000 --parent_cap 16` unless given |
-| `--incomplete_top` | off | also write stop-row boards with two of the three segments (`_partial.csv`) or segment B alone (`_partial_B.csv`); with `--backtrack_row`, stop rows with exactly one break in columns K+1..15 instead (`_partial.csv`, dived as their own batch under `--end_dive`; 5.9), and their extension past column K searched again with one break, every board's under `--end_dive` (5.10); under `--backtrack_unlock_right`, the break anywhere on columns 1..W and the layered extension's second pass (5.9, 5.10); not unlocked without `--backtrack_row` |
+| `--incomplete_top` | off | also write stop-row boards with two of the three segments (`_partial.csv`) or segment B alone (`_partial_B.csv`); with `--backtrack_row`, stop rows with exactly one break in columns K+1..15 instead (`_partial.csv`, dived as their own batch under `--end_dive`; 5.9), and their extension past column K searched again with one break, every board's under `--end_dive` (5.10); under `--backtrack_unlock_right`, the break anywhere on columns 1..W and the layered extension's second pass (5.9, 5.10); under `--sideburns` or `--center_block`, break-free stop-row boards whose top is filled only in part instead (5.10); not unlocked without `--backtrack_row` |
 | `--beam_width K` | 250000 | boards per row |
 | `--stop_row R` | 11 | last row filled, 1..13 |
 | `--backtrack_row N` | off | exhaustive search from row N (5.9) |
@@ -1759,7 +1818,8 @@ same stop-row boards or roots they write the same file at any thread count.
 | `--backtrack_min_col K` | 0 | write only boards whose extension fills K columns; cuts partial rows whose column 1 cannot reach row 14 (5.10). Under `--backtrack_unlock_right H,R`: band columns left open, 0..H, default H (5.9) |
 | `--no_top_dedup` | -- | keep top-row near duplicates (5.9) |
 | `--sideburns K[,F]` | off | instead of the extension: complete columns 0..K-1 and 16-K..15 (K = 2..7) of every stop-row board up to row 15, re-tiling their rows 0..F (default the backtrack row; -1 = none) for pieces; one board per distinct open centre; `--extend_nodes` is its budget per board (default 10000000), shared by its four window searches; turns the near-duplicate filter off (5.10) |
-| `--sideburns_top T` | 15 | with `--sideburns`: fill the bands only up to row T (above the stop row); their cells above T are left open, their pieces free, for the dives (14: row 15 and its corners open) (5.10) |
+| `--sideburns_top T` | 15 | with `--sideburns`: fill the bands only up to row T (above the stop row); their cells above T are left open, their pieces free, for the dives (14: row 15 and its corners open); with `--incomplete_top` the tickets go to row 15 and T (default 14) is the partials' row (5.10) |
+| `--center_block C[,R]` | off | instead of the extension: fill the C centre columns (8-ceil(C/2)..7+floor(C/2), C = 2..14) of every stop-row board up to row 15, row by row; every distinct complete block is written; with `--incomplete_top` a board without one goes to `_partial.csv` at its longest run if that completes row R (default 13); `--extend_nodes` is its budget per board (default 10000000); turns the near-duplicate filter off (5.10) |
 | `--backtrack_unlock_right H[,R]` | 0 | the board is the block rows 0..R-1 whole and rows R..S x columns 0..15-H (H = 2..13; R default N+1, so no beam piece is given back; 0 also gives back the beam rows and the bottom row's band part; above S: off); rows N+1..S are searched over the block's columns and the layered extension grows the band (5.9, 5.10). With `--exhaust_inner_color`: 3x the left columns are drawn, and the marked edges the band keeps count against `S:k`; `--blackwood`'s ramp holds on the beam rows only (stop row 3), and it leaves min_col and the dives alone |
 | `--beam_expand E`, `--beam_expand_row R` | 1, 7 | late width multiplier (1 = none) and its row |
 | `--lambda_J F` | 1.0 | closure weight |
