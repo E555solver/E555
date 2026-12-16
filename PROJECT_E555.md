@@ -2162,6 +2162,19 @@ version, same depths.
   it uses a **depth oracle**, the maximum number of further levels reachable
   when pieces may repeat, and cuts a branch only when that upper bound cannot
   tie the deepest board found. The deepest exact prefix is kept.
+- **The final side grows from both ends.** When it ends on a corner closure
+  or on the kept base (`--keep_base`), every board where the search from its
+  start stops (a dead end) is also grown **back from the far end**: the
+  closure chain, then level after level downward, through a reverse index of
+  the database (records by left colour and top signature, built on first use;
+  0.1 GB at W = 5). The far end may fill every level above the dead end, and
+  the dead end's own level only when its bottom matches the start's top (the
+  side is then complete). Pieces from both ends count. The depth bound adds the
+  most levels the far end can place, measured once per entry of the final side
+  with the pieces free then, so the search stays exact. A start with no start
+  chain (pinned corner, used pieces) is grown from the far end alone.
+  `--one_end` gives the old one-ended search. Applies with any `--rounds`, but
+  not with `--stop_row` or `--hold_band`/later passes (no fixed far end there).
 - When the strip is the last unfilled region, a parity/supply test (every inner
   colour's surplus non-negative and even) prunes at every node.
 
@@ -2209,7 +2222,8 @@ the ring around it (156 cells at W = 3, 220 at W = 5). In each round's frame:
   core's far row.
 - **Round 4**, the final side, fills its whole band from a border chain and
   closes the corner under round 1's first level. It tries the records that
-  reach deepest first, so the depth bound prunes from the start.
+  reach deepest first, so the depth bound prunes from the start, and grows
+  back from that corner wherever it stops (7.1).
 - Rounds 1 and 2 end open, but the next round has to turn its corner. An end
   is live only when some border chain and records through the next round's
   first W-1 levels, walled by that end, reach a live state of that round
@@ -2230,7 +2244,8 @@ inner left colour, and round 4 ends on the W x W block they form with the base,
 matching it exactly. The use: a stop-row-11 beamer board with
 `--backtrack_min_col 3 --cap_top` has a complete 4 x 4 top-left block, so
 `--rotate 2 --strip_width 4 --keep_base` keeps it as the base, and the input
-itself tiles rounds 1..3.
+itself tiles rounds 1..3. Since round 4 grows from both ends, the open start
+does slightly better on these boards (7.8).
 
 W defaults to 4; `--strip_width 0` picks the narrowest width whose kept region
 is complete and break-free (`16 - rows filled` for a board filled in whole rows).
@@ -2347,6 +2362,7 @@ well short of the top. The useful output is the deepest board, for Stage C.
 | `--reflow [a,b,..]` | off | free the `--columns` windows and write every break-free re-tiling of their cells (same cells, same score), each board once (7.7) |
 | `--hold_band` | off | rounds 1..3: keep the occupied cells in the half of the final side opposite the traversal and search the other half (7.3) |
 | `--keep_base` | off | 4 rounds: also keep round 1's base (frame row 0, columns 16-W..15) when the board has it complete and matched; round 1 grows from it, round 4 ends on it (7.2) |
+| `--one_end` | off | grow the final side from its start only; default: from each dead end, also back from its far end (the closing corner or the kept base), pieces of both ends counted (7.1) |
 | `--trim [N]` | off | 4 rounds: rounds 1..3 as a beam keeping the N best boards per level by closure key, plus the input's own path; round 4 exact from each round-3 completion. Bare `--trim`: widths 100, 300, 1000, .. 100,000 until two add no piece (7.8). Off (or 0) = exhaustive |
 | `--passes N` | 1 | rounds 1..3: passes, alternating direction, each from every tie of the last (7.3) |
 | `--stop_row R` | -- | stop the final side at frame level R (not with `--hold_band` or `--passes` above 1) |
@@ -2635,8 +2651,8 @@ Choosing N:
 - **Results.** Every result is core + base + rounds 1..3 + W pieces per
   round-4 level grown from the far corner: 212 or 216 at W = 4; 206, 211 or
   216 at W = 5. Input pieces in the beamer's extension past the base are lost
-  unless round 4 reaches them.
-
+  unless round 4 reaches them. These numbers and those below, up to "Both
+  ends", were measured one-ended (what `--one_end` gives).
 | W (S) | cores | input | `--trim 1` | bare `--trim` | `--trim 100000` |
 |---|---|---|---|---|---|
 | 4 (11) | 65 | 208.8 | 212.7 | 212.9 (0.4 s) | 212.9 (32 s) |
@@ -2659,7 +2675,27 @@ Choosing N:
   width 300, 185.3 at 100,000 and 189.0 at 1,000,000 (6 min a board);
   round 3 never completed.
 
-On `--keep_base` boards, use bare `--trim`.
+**Both ends** (the default now; bare `--trim`, the same boards):
+
+| W (S) | `--keep_base`, one end | `--keep_base`, both | open start, one end | open start, both |
+|---|---|---|---|---|
+| 4 (11) | 212.9 | 213.3 (0.3 s) | 201.4 (23 cores, width 1000) | **213.5** (0.6 s) |
+| 5 (10) | 208.2 | 208.2 (9 s) | -- | **208.8** (21 s) |
+
+- With the base kept, the far end rarely fits: the level next to the base
+  must match W+1 fixed colours. 5 of 65 W = 4 cores gain one or two levels
+  (best 216 -> 220), none at W = 5. `--one_end` gives the same pieces as
+  before on every board.
+- Without it, round 4 rebuilds the corner block from the far end: every
+  board gains, and the open start beats the kept base.
+- A wider core: W = 5 on stop-row-11 boards (width 1000) goes from 194.2 to
+  208.4 (best 216), against 209.2 in.
+- With `--rounds 3 --rotate -1` on the 42 W = 4 results, the final side is
+  round 4's open band. One-ended, every board lost pieces (212.8 -> 200.1);
+  two-ended, none did (213.1, 3 gained).
+
+On these boards use bare `--trim`, without `--keep_base` (it was needed only
+while round 4 grew from one end).
 
 `--trim` is not exhaustive. It can miss a tiling the exhaustive search finds,
 and the closure key is a weak guide where the pieces run out.

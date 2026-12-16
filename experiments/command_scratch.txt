@@ -102,3 +102,7 @@ bin/E555_beamer data/seed_Edge5.txt --random_edges --samples 0 --exhaust_border_
   --wall_time 86400 --threads 20 --print_cmd --out_dir beam_kb11 > beam_kb11.out 2>&1
 bin/E555_roundhouse data/seed_Edge5.txt beam_kb11/beam_completions_random_11.csv rh_kb11.csv --rounds 4 --strip_width 4 \
   --rotate 2 --keep_base --trim --clue_center --threads 20 --print_cmd > rh_kb11.out 2>&1
+
+# 2026-12-16: the same stop-row-11 boards now that round 4 also grows back from its far corner: the open start (no --keep_base) gives 213.5 avg (best 220) against 213.3 with --keep_base, 0.6 s a board.
+bin/E555_roundhouse data/seed_Edge5.txt beam_kb11/beam_completions_random_11.csv rh_open11.csv --rounds 4 --strip_width 4 \
+  --rotate 2 --trim --clue_center --threads 20 --print_cmd > rh_open11.out 2>&1

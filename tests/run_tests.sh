@@ -108,7 +108,7 @@ ALL_STEPS=(
     "roundhouse_synth|core|roundhouse|REGRESSION: rebuilds the solution at strip widths 3 and 5"
     "roundhouse_two_rounds|extra|roundhouse|closes the board in two rounds, rotating between them"
     "roundhouse_cache|extra|roundhouse|4 rounds keep the known solution (open start, --keep_base, --trim; the beam alike at 1 and 4 threads); --passes reverses and holds"
-    "roundhouse_legal|extra|roundhouse|every emitted board is break-free and frame-legal"
+    "roundhouse_legal|extra|roundhouse|every emitted board is break-free and frame-legal; the final side grows back from its far end (--one_end: not)"
     "roundhouse_cw|extra|roundhouse|--cw mirrors the seed, so the spiral runs the other way round"
     "roundhouse_hold_band|extra|roundhouse|--hold_band keeps the far half of the final side and searches the near half (refused with 4 rounds); a search falling short writes its input (--emit_any: its result)"
     "roundhouse_columns|extra|roundhouse|--columns refills column windows from the bottom: skylines rebuilt to 480, rotated and mirrored, one listed window; --reflow writes every same-score re-tiling once"
@@ -2369,12 +2369,21 @@ step_roundhouse_legal() {
     # the assertion, not which boards came out.
     bin/E555_roundhouse data/synth_seed.txt "$OUT/rh_rows10.csv" "$OUT/rh_r3.csv" \
         --rounds 3 --strip_width 5 --ties 4 --wall_time 8 > "$OUT/roundhouse_r3.log"
-    python3 - data/synth_seed.txt "$OUT/rh_r3.csv" <<'EOF' || exit 1
+    # A wrong corner piece pinned where the final side starts leaves it no start
+    # chain: the side grows back from its closing corner to the row above the
+    # start (256->253); --one_end places nothing (256->208).
+    for e in "" --one_end; do
+        bin/E555_roundhouse data/synth_seed.txt data/synth_solution_480.csv "$OUT/rh_far$e.csv" \
+            --rounds 1 --strip_width 3 --TR 31 $e > "$OUT/roundhouse_far$e.log"
+    done
+    grep -q "pieces=256->253 " "$OUT/roundhouse_far.log" && grep -q "pieces=256->208 " "$OUT/roundhouse_far--one_end.log" || \
+        { grep -h "\[board\]" "$OUT"/roundhouse_far*.log; fail "the far end of the final side did not grow back (or --one_end did not stop it)"; }
+    python3 - data/synth_seed.txt "$OUT/rh_r3.csv" "$OUT/rh_far.csv" <<'EOF' || exit 1
 import sys
 seed = [list(map(int, l.split())) for l in open(sys.argv[1]) if l.strip()]
 face = lambda p, rot, d: seed[p][(d + rot) % 4]
 n = 0
-for line in open(sys.argv[2]):
+for line in open(sys.argv[2]).readlines() + open(sys.argv[3]).readlines():
     if not line.strip() or line.lstrip()[0] in "#%": continue
     f = [t.strip() for t in line.split(",")][-512:]
     cell = {}
