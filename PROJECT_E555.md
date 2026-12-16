@@ -2620,6 +2620,47 @@ Choosing N:
   When a width already reaches round 4 (`completions=`), widen only while
   the `[trim]` lines still gain pieces.
 
+**Measured on `--keep_base` boards** (beamer `--stop_row S
+--backtrack_min_col W-1`, W = 15-S; `--rotate 2 --strip_width W --keep_base
+--clue_center`, 4 threads):
+
+- **The ring is nearly rigid.** On one W = 4 board the exhaustive search ended
+  (`DONE`) in 66 min and 240 G nodes. It found 27.3 M round-1 tilings and
+  49.4 M round-2 completions, but only 1 round-3 completion: the input's own.
+  - With round 1 fixed to the input's, the exact counts over 23 boards were
+    1..51 round-2 tilings and 1..4 round-3 completions.
+  - At W = 5 (one board), 11,422 round-2 tilings fed 3.2 M round-3 starts and
+    ended in 6 completions, the same as with round 2 fixed as well.
+  - Round 3 loses about 80% of its boards per level.
+- **Results.** Every result is core + base + rounds 1..3 + W pieces per
+  round-4 level grown from the far corner: 212 or 216 at W = 4; 206, 211 or
+  216 at W = 5. Input pieces in the beamer's extension past the base are lost
+  unless round 4 reaches them.
+
+| W (S) | cores | input | `--trim 1` | bare `--trim` | `--trim 100000` |
+|---|---|---|---|---|---|
+| 4 (11) | 65 | 208.8 | 212.7 | 212.9 (0.4 s) | 212.9 (32 s) |
+| 5 (10) | 47 | 202.1 | 207.4 | 208.2 (10 s) | 208.2 at 10,000 (53 s) |
+
+- **Where bare `--trim` gains.** It beat the input's path on 4 of 65 W = 4
+  cores and 7 of 47 W = 5 cores, by one level each, through round-3 variants
+  close to the input's. Wider beams found nothing more.
+- **Without `--keep_base`** 23 of these W = 4 boards drop from 209.2 to
+  201.4, because round 4 must rebuild the top-left block from the far corner.
+- **A wider core than 15-S** makes round 4 rebuild a complete beam row:
+  W = 5 on stop-row-11 boards gives 194.2 at width 1000, against 209.2.
+- **Supply of input boards.** Stop row 10 with min_col 4 wrote 2,860 boards
+  in 6 min; stop row 11 with min_col 3 wrote 80 in 50 min. Stop row 12
+  (W = 3) wrote none in 45 min: 9 row-12 boards in 233 G nodes, none with
+  min_col 2.
+- **`--backtrack_unlock_right 4` boards** (stop row 11) leave two adjacent
+  sides open, so the input tiles rounds 1..3 in no orientation, and every one
+  loses pieces. The best, `--rotate 3 --cw`, went from 191.4 to 178.3 at
+  width 300, 185.3 at 100,000 and 189.0 at 1,000,000 (6 min a board);
+  round 3 never completed.
+
+On `--keep_base` boards, use bare `--trim`.
+
 `--trim` is not exhaustive. It can miss a tiling the exhaustive search finds,
 and the closure key is a weak guide where the pieces run out.
 

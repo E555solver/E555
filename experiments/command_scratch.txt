@@ -93,3 +93,12 @@ bin/E555_beamer data/seed_Edge5.txt --random_edges --samples 0 --exhaust_border_
 bin/E555_roundhouse data/seed_Edge5.txt beam_cb10/beam_completions_random_10_partial.csv rh_cb10_w5.csv \
   --rounds 4 --strip_width 5 --rotate 2 --trim --clue_center --ties 4 --time_limit 300 --threads 20 --print_cmd \
   > rh_cb10_w5.out 2>&1
+
+# 2026-12-16: stop-row-11 boards with a complete 4x4 top-left block (min_col 3), then --rounds 4 --keep_base at W=4: ~1.5 boards a minute on 4 threads, 208.8 -> 212.9 avg (216 on 1 core in 6) in 0.4 s a board; wider --trim adds nothing (the ring around the core is nearly rigid).
+bin/E555_beamer data/seed_Edge5.txt --random_edges --samples 0 --exhaust_border_color --free_edges --top_bottoms 10 \
+  --top_columns 4 --tau_bottoms 0 --tau_columns 0.1 --bail_columns 0 --clue_center --pin_clue 3 --beam_width 10000 \
+  --beam_expand 1 --beam_expand_row 7 --pool_factor 64 --bc_window 7,7 --parent_cap 4 --frac_rand 0.1 --lambda_J 1 \
+  --lambda_Mahalanobis 1 --stop_row 11 --backtrack_row 6 --extend_nodes 100000 --backtrack_min_col 3 --time_limit 120 \
+  --wall_time 86400 --threads 20 --print_cmd --out_dir beam_kb11 > beam_kb11.out 2>&1
+bin/E555_roundhouse data/seed_Edge5.txt beam_kb11/beam_completions_random_11.csv rh_kb11.csv --rounds 4 --strip_width 4 \
+  --rotate 2 --keep_base --trim --clue_center --threads 20 --print_cmd > rh_kb11.out 2>&1
