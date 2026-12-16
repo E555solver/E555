@@ -1,0 +1,6 @@
+# Build products and run products of the LightGBM experiment: never committed.
+bin/
+runs/
+*.f32
+*.bin
+__pycache__/

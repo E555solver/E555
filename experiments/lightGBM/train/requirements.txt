@@ -1,0 +1,4 @@
+# The trainer and its helpers (the beamer itself needs nothing beyond the C toolchain).
+#   pip install -r train/requirements.txt
+lightgbm>=4.0
+numpy>=1.21

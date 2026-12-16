@@ -18,7 +18,7 @@ pip install ortools       # only needed for src/C_tail/E555_topper.py and E555_e
 - Flags are `-Wall -Wextra -O3 -fopenmp`. The test gate fails on **any** compiler warning.
 - Changing `ARCH`/`OPT`/`CC` forces a rebuild through `bin/.buildflags`. A binary built with `-march=native` dies with SIGILL on an older CPU.
 - beamer, finalizer and roundhouse all link `src/B_beam/E555_database.c`; the beamer, the finalizer and the diver also link `src/C_tail/E555_dive.c` (the end-dive engine, no argv of its own), and the diver links `E555_database.c` too. The backtracker is standalone.
-- `experiments/` holds old experiments, each with its own Makefile (`cd experiments/<name> && make ARCH=generic`) and no check: `datadriven/` (a beamer fork) compiles `E555_database.c` unmodified, `soft/` (needs NLopt) also `E555_dive.c`. After changing those files or their headers, build them by hand.
+- `experiments/` holds old experiments, each with its own Makefile (`cd experiments/<name> && make ARCH=generic`) and no check: `datadriven/` (a beamer fork) compiles `E555_database.c` unmodified, `soft/` (needs NLopt) also `E555_dive.c`, and `lightGBM/` (a beamer fork, LightGBM-ranked beam; `check.sh` compares it with the upstream beamer) compiles both. After changing those files or their headers, build them by hand.
 
 ## Tests
 
