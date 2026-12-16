@@ -26,9 +26,12 @@
  *
  * Geometry
  *   rounds 1..3 use nested right/top/left bands around a rectangular core.
- *   rounds 4 keeps a centered core, the complete first wall column, and the
- *   bottom-right W-piece anchor chain.  The four rotations then cover all sides;
- *   complete near/far overlap levels are treated as fixed prefixes/suffixes.
+ *   rounds 4 keeps only the centred core.  Round 1 runs beside it, starting
+ *   from every record that fits next to its corner (an open start, best
+ *   closure first); rounds 2 and 3 start at a corner; round 4 fills the whole
+ *   last band and closes the corner under round 1's first level.  Rounds 1 and
+ *   2 end only where the next round can get past its corner (corner oracle),
+ *   and round 4 tries the deepest-reaching records first.
  *
  * Direction
  *   --ccw is the native traversal. --cw mirrors seed and board, runs the same
@@ -37,11 +40,9 @@
  * Hold mode
  *   For rounds 1..3, --hold_band retains occupied cells in the half of the
  *   final side opposite the current traversal and searches the other half.
- *   The retained half is a ceiling, not a required endpoint.  With 4 rounds
- *   it retains the complete levels before the final side's fixed end, which
- *   join that end.  Held cells are checked again at output; a change is a
- *   fatal invariant failure.  A mismatched open seam is emitted with the `j`
- *   provenance tag.
+ *   The retained half is a ceiling, not a required endpoint.  Held cells are
+ *   checked again at output; a change is a fatal invariant failure.  A
+ *   mismatched open seam is emitted with the `j` provenance tag.
  *
  * Ties
  *   A search counts every board at its deepest reach and keeps a uniform
@@ -52,11 +53,10 @@
  * Passes
  *   --passes N is a large-neighbourhood search over the frame, as a
  *   tree: each later pass starts one search from every tie of each search of
- *   the pass before, reverses the spiral and keeps the same final side.  It
- *   uses 4 rounds when the board's 4-round shape is complete (rounds 3 only;
- *   held as --hold_band says), otherwise the rounds of pass 1 with
- *   --hold_band.  A branch stops after two passes without a gain.  Searches
- *   with the same kept region are made once.
+ *   the pass before, reverses the spiral and keeps the same final side, with
+ *   the rounds of pass 1 and --hold_band (rounds 1..3).  A branch stops after
+ *   two passes without a gain.  Searches with the same kept region are made
+ *   once.
  *
  * Columns
  *   --columns is a separate mode on the same frame transform: a window of W
@@ -104,6 +104,7 @@
 #include <stdbool.h>
 #include <stdarg.h>
 #include <math.h>
+#include <ctype.h>
 #include <errno.h>
 #include <inttypes.h>
 #include <signal.h>
@@ -137,6 +138,12 @@ static int      o_rounds       = 3;
 static int      o_rotate       = 1;
 static bool     o_reverse      = false; /* --cw for pass 1 */
 static bool     o_hold_band    = false;
+static bool     o_keep_base    = false; /* --keep_base: --rounds 4 keeps the input's base */
+static uint32_t o_trim         = 0;     /* --trim N: beam of N through rounds 1..3, 0 = exact */
+#define TRIM_AUTO      UINT32_MAX       /* bare --trim: widths 100, 300, 1000, ... */
+#define TRIM_FIRST     100
+#define TRIM_MAX       100000           /* the widest automatic beam (memory) */
+#define TRIM_STEPS     7                /* widths TRIM_FIRST..TRIM_MAX */
 static bool     o_emit_any     = false; /* --emit_any: write results below the input too */
 static int      o_passes       = 1;
 static bool     o_columns      = false; /* --columns: slide a W-column window */
@@ -184,8 +191,10 @@ static struct {
     uint32_t gain_pos, gain_zero, gain_neg;           /* final board vs input */
     uint32_t stuck_round[NRD];      /* pass ended without completing round r */
     uint32_t skip_why[4];           /* empty cell, break, misfit, other */
-    uint32_t rounds4, hold_passes, later_dup;  /* later passes: 4-round shape, held band, DUP */
+    uint32_t hold_passes, later_dup;  /* later passes: held band, DUP */
     uint32_t db_how[4];             /* databases reused, built, filtered, family built */
+    uint32_t trim_at[TRIM_STEPS];   /* bare --trim: the width that found each result */
+    uint32_t trim_stop[5];          /* bare --trim: why the widening stopped */
     uint64_t nodes;
     uint64_t emit_solved, emit_deepest, emit_joined, emit_filled, emit_input, emit_reflow;
     uint64_t emit_twin, emit_below;     /* rows not written: repeats, below the input */
@@ -270,11 +279,33 @@ typedef struct {
     uint64_t  evals;                    /* states evaluated (diagnostics) */
 } Oracle;
 
+/* How a strip's first level is found. The database is keyed by a level's left
+   colour and the signature of the level below, so the first level needs a rule
+   of its own:
+     START_BORDER  level 0 lies on the frame border: every legal border chain;
+     START_OPEN    --rounds 4, round 1: the first level sits beside the core
+                   with nothing below it, so every record matching the wall
+                   colour, whatever its bottom signature;
+     START_PREFIX  complete fixed levels lie below: their top signature. */
+enum { START_BORDER, START_OPEN, START_PREFIX };
+
+/* One live start of an open first level: its record (global index, which also
+   orders equal keys as enumerated) and the closure key after placing it. */
+typedef struct {
+    uint32_t rec, sig;
+    float    key;
+} OpenStart;
+
+/* Border-chain signatures of one left colour, for the corner oracle. */
+typedef struct { uint32_t *sig; size_t n, cap; } SigList;
+
 /* Everything one round's strip needs. A strip is entered many times per board
    (once per completion of the round before), and each entry recomputes these. */
-typedef struct {
+typedef struct RoundState {
     int       wall[NLV];
-    int       start_level;              /* first DB level searched */
+    bool      wall_any[NLV];            /* no wall: any inner left colour (--keep_base) */
+    int       start_kind;
+    int       start_level;              /* first level the search places (fixed sig below it) */
     uint32_t  start_sig;                /* top colors of fixed prefix */
     int       prefix_n, suffix_n;       /* complete fixed levels near / far */
     int       top_level;                /* last DB level */
@@ -283,16 +314,49 @@ typedef struct {
     bool      end_fixed;                /* exact signature at far seam */
     uint32_t  end_sig;
     bool      depth_oracle;             /* final side: maximize prefix */
-    int16_t   pin_term_pid[NLV];
-    int8_t    pin_term_spin[NLV];
     int       wall_suffix[NLV][NUM_COLORS_TOTAL];
     int       cells_above[NLV];
     BorderChain *bc;    size_t bc_n, bc_cap;
     BorderChain *close; size_t close_n, close_cap;
+    OpenStart *os;      size_t os_n, os_cap;
     uint32_t *seed_sig; size_t seed_n, seed_cap;   /* piece-blind closure sigs */
     uint64_t  seed_key; bool seed_valid;
     Oracle    oc;
+    /* --rounds 4: an open end is live only when the next round can get past
+       its corner: corner_tail indexes Rh.tail (that round, -1 = none). In a
+       tail, cl[] memoises that answer per end signature (gen << 2 | 1 dead,
+       2 live) and cbc[] holds its level-0 chains by left colour. */
+    int       corner_tail;
+    uint32_t *cl; size_t cl_n; uint32_t cl_gen; uint64_t cl_key;
+    SigList   cbc[MAX_EDGE_SIDE_COLOR + 1];
 } RoundState;
+
+/* The board part of a search context, saved and restored whole. */
+typedef struct {
+    Oriented  grid[PUZZLE_SIDE][PUZZLE_SIDE];
+    bool      has[PUZZLE_SIDE][PUZZLE_SIDE];
+    uint16_t  order[PUZZLE_SIDE][PUZZLE_SIDE];
+    uint64_t  placed[4], zob;
+    int       avail[NUM_COLORS_TOTAL], S[NUM_COLORS_TOTAL];
+    int       n_placed, rot_applied;
+} BoardState;
+
+/* --trim: one level placed by the beam. Its board is its ancestors' levels,
+   replayed from the cut board (a round change turns the board). */
+typedef struct {
+    int32_t  parent;                    /* index into the log, -1 = the cut board */
+    uint8_t  round, level;
+    bool     on_input;                  /* every level so far as on the input */
+    uint16_t pid[MAX_W];
+    uint8_t  spin[MAX_W];
+    uint32_t sig;                       /* the signature above the level */
+    float    key;                       /* closure key */
+    uint32_t order;                     /* push order within its layer */
+    uint64_t hash;                      /* same hash: same future (merged) */
+    uint64_t bkey;                      /* round 1's colours facing round 4 */
+} BeamNode;
+
+typedef struct { BeamNode *v; size_t n, cap; } BeamVec;
 
 typedef enum { HOLD_REPORT_OFF, HOLD_REPORT_ACTIVE, HOLD_REPORT_EMPTY,
                HOLD_REPORT_FALLBACK } HoldReport;
@@ -334,6 +398,7 @@ typedef struct Rh {
     int       n_placed;
     int       avail[NUM_COLORS_TOTAL];
     int       input_placed, base_kept;
+    bool      base_ok;                  /* --keep_base: the base row is kept */
     char      in_id[96];
     uint32_t  line_id;
     int       clue_orient;
@@ -347,7 +412,6 @@ typedef struct Rh {
     HoldReport hold_report;
     char      hold_reason[128];
     char      board_reason[512];
-    uint64_t  db_reusable[4];
     /* search */
     Snap      input_snap;
     RoundState rd[NRD];
@@ -361,6 +425,27 @@ typedef struct Rh {
     uint32_t  tick;
     bool      stop_now;
     uint32_t  verbose_seen[NRD];
+    /* --rounds 4 */
+    int       S[NUM_COLORS_TOTAL];      /* free half-edges per colour: the closure key */
+    bool      track_S;
+    uint64_t  serial4;                  /* this search: keys the corner oracle */
+    RoundState tail[2];                 /* rounds 2 and 3 from their corners (corner oracle) */
+    uint32_t *ord; uint8_t *ord_reach;  /* final round: a level's records, deepest first */
+    size_t    ord_cap, ord_per;
+    /* --trim */
+    uint64_t  zob;                      /* Zobrist hash of the placed set */
+    BoardState cut;                     /* the board the search starts from */
+    int16_t   input_at[NUM_PIECES];     /* the input's piece per cell (search space), -1 */
+    bool      beam_on;
+    int       beam_from;                /* pieces placed when the expansion began */
+    int32_t   beam_parent;
+    const BeamNode *blog;               /* the beam's log (the master's) */
+    bool      beam_dropped;             /* a selection dropped boards: the beam was not exact */
+    uint32_t  trim_at;                  /* bare --trim: the width that found the result */
+    int       trim_stop;                /* bare --trim: why the widening stopped (k_trim_stop) */
+    BeamVec   kids;                     /* children of this context's expansions */
+    RoundState rd1_stash;               /* a worker's own round 1 while it borrows one */
+    bool      rd1_own;
     /* search-parallel split of round 1 */
     bool      collecting;
     int       split_level;
@@ -468,16 +553,31 @@ static bool orient_frame(uint16_t pid, int sideA, int sideB, Oriented *out) {
     return false;
 }
 
+/* Random keys of the pieces: a placed set hashes to the XOR of its pieces'. */
+static uint64_t g_zob[NUM_PIECES];
+static void zob_init(void) {
+    uint64_t x = 0x5EED0F1E2D3C4B5AULL;
+    for (int p = 0; p < NUM_PIECES; p++) {
+        x += 0x9E3779B97F4A7C15ULL;
+        uint64_t z = x;
+        z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
+        z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
+        g_zob[p] = z ^ (z >> 31);
+    }
+}
+
 /* Put a piece on / take it off the board's bookkeeping. The colour tally the
    parity prune reads is maintained here so the hot loop never rescans. */
 static void take_piece(uint16_t pid) {
     used_set(RH->placed, pid);
+    RH->zob ^= g_zob[pid];
     RH->n_placed++;
     int e[4] = { g_seed_top[pid], g_seed_right[pid], g_seed_bottom[pid], g_seed_left[pid] };
     for (int k = 0; k < 4; k++) if (color_is_inner(e[k])) RH->avail[e[k]]--;
 }
 static void drop_piece(uint16_t pid) {
     used_clear(RH->placed, pid);
+    RH->zob ^= g_zob[pid];
     RH->n_placed--;
     int e[4] = { g_seed_top[pid], g_seed_right[pid], g_seed_bottom[pid], g_seed_left[pid] };
     for (int k = 0; k < 4; k++) if (color_is_inner(e[k])) RH->avail[e[k]]++;
@@ -1077,37 +1177,37 @@ static inline void lz_put(uint32_t *t, uint32_t sig, uint32_t v) {
     __atomic_store_n(&t[sig], v, __ATOMIC_RELAXED);
 }
 
-/* Does the record's edge terminal match a pinned terminal (round 4)? */
-static inline bool pin_ok(const RhDb *d, const Cell *cell, uint32_t j, int wall,
-                          uint32_t sig, int pin_pid, int pin_spin) {
-    uint8_t bot[MAX_W]; sig_bottoms_w(clamp_w(d->W), sig, bot);
-    uint16_t ci[MAX_W]; int term;
-    if (!rh_decode(d, cell, j, wall, bot, ci, &term, NULL)) return false;
-    return g_edge_term[term].piece_id == (uint16_t)pin_pid &&
-           g_edge_term[term].rotation == (uint8_t)pin_spin;
+static bool corner_live(int ti, uint32_t s);
+
+/* The walls a level is tried against: its wall colour, or every inner colour
+   on a level with no wall (--keep_base). */
+static inline void wall_range(const RoundState *rd, int r, int *w0, int *w1) {
+    if (rd->wall_any[r]) { *w0 = COLOR_MIN; *w1 = COLOR_MAX; }
+    else *w0 = *w1 = rd->wall[r];
 }
 
 static bool lz_live(RoundState *rd, int r, uint32_t sig) {
-    if (r > rd->top_level) return (rd->oc.top_live[sig >> 6] >> (sig & 63)) & 1u;
+    if (r > rd->top_level) {
+        if (rd->corner_tail >= 0) return corner_live(rd->corner_tail, sig);
+        return (rd->oc.top_live[sig >> 6] >> (sig & 63)) & 1u;
+    }
     uint32_t *t = rd->oc.lz[r];
     const uint32_t g = rd->oc.lz_gen[r];
     uint32_t x = lz_get(t, sig);
     if ((x >> 8) == g) return (x & 0xFF) == 2;
     const RhDb *d = RH->db;
-    const int wall = rd->wall[r];
     bool live = false;
-    if (color_is_inner(wall)) {
+    int w0, w1; wall_range(rd, r, &w0, &w1);
+    for (int wall = w0; wall <= w1 && !live; wall++) {
+        if (!color_is_inner(wall)) continue;
         const uint64_t fi = (uint64_t)INNER_IDX(wall) * d->nsig + sig;
         const Cell *cell = d->cells[fi];
-        if (cell) {
-            const uint32_t *sc = d->succ + d->rec_off[fi];
-            const int pin_pid = rd->pin_term_pid[r], pin_spin = rd->pin_term_spin[r];
-            for (uint32_t j = 0; j < cell->n && !live; j++) {
-                const uint32_t succ = sc[j];
-                if (succ == UINT32_MAX) continue;
-                if (pin_pid >= 0 && !pin_ok(d, cell, j, wall, sig, pin_pid, pin_spin)) continue;
-                live = lz_live(rd, r + 1, succ);
-            }
+        if (!cell) continue;
+        const uint32_t *sc = d->succ + d->rec_off[fi];
+        for (uint32_t j = 0; j < cell->n && !live; j++) {
+            const uint32_t succ = sc[j];
+            if (succ == UINT32_MAX) continue;
+            live = lz_live(rd, r + 1, succ);
         }
     }
     rd->oc.evals++;
@@ -1123,24 +1223,22 @@ static int lz_reach(RoundState *rd, int r, uint32_t sig) {
     uint32_t x = lz_get(t, sig);
     if ((x >> 8) == g) return (int)(x & 0xFF) - 1;
     const RhDb *d = RH->db;
-    const int wall = rd->wall[r];
     int best = 0;
-    if (color_is_inner(wall)) {
+    const int cap = rd->top_level - r + 1 + (rd->close_top ? 1 : 0);
+    const bool end_check = (r == rd->top_level && rd->end_fixed);
+    int w0, w1; wall_range(rd, r, &w0, &w1);
+    for (int wall = w0; wall <= w1 && best < cap; wall++) {
+        if (!color_is_inner(wall)) continue;
         const uint64_t fi = (uint64_t)INNER_IDX(wall) * d->nsig + sig;
         const Cell *cell = d->cells[fi];
-        if (cell) {
-            const uint32_t *sc = d->succ + d->rec_off[fi];
-            const int pin_pid = rd->pin_term_pid[r], pin_spin = rd->pin_term_spin[r];
-            const int cap = rd->top_level - r + 1 + (rd->close_top ? 1 : 0);
-            const bool end_check = (r == rd->top_level && rd->end_fixed);
-            for (uint32_t j = 0; j < cell->n && best < cap; j++) {
-                const uint32_t succ = sc[j];
-                if (succ == UINT32_MAX) continue;
-                if (end_check && succ != rd->end_sig) continue;
-                if (pin_pid >= 0 && !pin_ok(d, cell, j, wall, sig, pin_pid, pin_spin)) continue;
-                int cand = 1 + lz_reach(rd, r + 1, succ);
-                if (cand > best) best = cand;
-            }
+        if (!cell) continue;
+        const uint32_t *sc = d->succ + d->rec_off[fi];
+        for (uint32_t j = 0; j < cell->n && best < cap; j++) {
+            const uint32_t succ = sc[j];
+            if (succ == UINT32_MAX) continue;
+            if (end_check && succ != rd->end_sig) continue;
+            int cand = 1 + lz_reach(rd, r + 1, succ);
+            if (cand > best) best = cand;
         }
     }
     rd->oc.evals++;
@@ -1164,16 +1262,19 @@ static void lz_bump(Oracle *oc, int r, size_t nsig) {
 
 /* Seed the table above the last database level: the closure signatures, the
    exact far seam, or "anything goes" when the strip stops below the border. */
+static void oracle_alloc_top(Oracle *oc, size_t nsig) {
+    if (oc->top_n >= nsig) return;
+    free(oc->top_live); free(oc->top_reach);
+    oc->top_live = xmalloc((nsig + 63) / 64 * sizeof(uint64_t));
+    oc->top_reach = xmalloc(nsig);
+    oc->top_n = nsig;
+}
+
 static void oracle_seed_top(int round) {
     RoundState *rd = &RH->rd[round];
     Oracle *oc = &rd->oc;
     const size_t nsig = DBX->nsig, nw = (nsig + 63) / 64;
-    if (oc->top_n < nsig) {
-        free(oc->top_live); free(oc->top_reach);
-        oc->top_live = xmalloc(nw * sizeof(uint64_t));
-        oc->top_reach = xmalloc(nsig);
-        oc->top_n = nsig;
-    }
+    oracle_alloc_top(oc, nsig);
     if (rd->depth_oracle) {
         memset(oc->top_reach, 0, nsig);
         if (rd->close_top)
@@ -1211,9 +1312,9 @@ static void oracle_prepare(int round, uint64_t board_serial) {
                        (uint64_t)rd->end_fixed << 2);
     geom = mix64(geom, rd->end_fixed ? rd->end_sig : 0);
     geom = mix64(geom, rd->seed_key);
-    for (int r = lo; r <= hi; r++)
-        geom = mix64(geom, (uint64_t)(uint16_t)rd->pin_term_pid[r] << 8 |
-                           (uint8_t)rd->pin_term_spin[r]);
+    /* an end seeded by the next round's corner depends on this search's core */
+    geom = mix64(geom, rd->corner_tail >= 0 ? RH->serial4 * 4 + (uint64_t)rd->corner_tail : 0);
+    for (int r = lo; r <= hi; r++) geom = mix64(geom, rd->wall_any[r]);
     int h;
     if (!oc->valid || oc->geom != geom) {
         oracle_seed_top(round);
@@ -1249,6 +1350,100 @@ static void oracle_seed_closure(int round) {
     rd->seed_n = n;
     free(tmp);
     rd->seed_key = key; rd->seed_valid = true;
+}
+
+/* -- The corner oracle (--rounds 4) --------------------------------------- */
+/* Rounds 1 and 2 end open, but the next round starts at a corner: a border
+ * chain on its level 0, then W-1 levels walled by this round's last level, then
+ * the core. An end signature s is live only when, ignoring which pieces are
+ * used, some chain and records through those levels reach a live state above
+ * them. That is a "tail": the next round's oracle with s's colours as the walls
+ * of levels 1..W-1 (its inner tops reversed; its terminal top is the chain's
+ * left colour). The core walls above are fixed for the search, so only the
+ * W-1 changed levels are re-evaluated per s, and each answer is memoised. Round
+ * 2's tail is seeded by round 3's the same way; round 3's end is open, since
+ * round 4 is the final side. Each thread has its own tails. */
+
+static int cmp_u32(const void *a, const void *b) {
+    uint32_t x = *(const uint32_t *)a, y = *(const uint32_t *)b;
+    return (x > y) - (x < y);
+}
+
+/* Build both tails for this search, in round 1's frame. */
+static void tails_prepare(void) {
+    Rh *rh = RH;
+    const int W = chain_w(), hi = PUZZLE_SIDE - 1 - W;
+    #pragma omp atomic capture
+    rh->serial4 = ++g_board_serial_seq;
+    for (int t = 0; t < 2; t++) {
+        RoundState *x = &rh->tail[t];
+        memset(x->wall, 0, sizeof x->wall);
+        memset(x->wall_any, 0, sizeof x->wall_any);
+        x->start_kind = START_BORDER; x->start_level = 1; x->top_level = hi;
+        x->close_top = x->end_fixed = x->depth_oracle = x->relaxed_hold = false;
+        x->corner_tail = t == 0 ? 1 : -1;
+        /* round 2 runs along the core's top row, round 3 down its left column */
+        for (int L = W; L <= hi; L++)
+            x->wall[L] = t == 0 ? rh->grid[hi][PUZZLE_SIDE-1-L].top : rh->grid[PUZZLE_SIDE-1-L][W].left;
+        int ir, ic; frame_to_input(0, PUZZLE_SIDE-1, rh->rot_applied + t + 1, &ir, &ic);
+        const int pin = g_pin_corner[(ir == 0 ? 0 : 2) + (ic == 0 ? 0 : 1)];
+        for (int lc = 1; lc <= MAX_EDGE_SIDE_COLOR; lc++) {
+            BorderChain *tmp = NULL, cur; size_t n = 0, cap = 0;
+            memset(&cur, 0, sizeof cur);
+            uint64_t used[4]; memcpy(used, rh->base_used, sizeof used);
+            int inner[MAX_W];
+            bc_dfs(0, lc, 2, pin, used, &cur, inner, &tmp, &n, &cap);
+            SigList *L = &x->cbc[lc];
+            if (L->cap < n) { L->cap = n; L->sig = xrealloc(L->sig, n * sizeof(uint32_t)); }
+            L->n = 0;
+            for (size_t i = 0; i < n; i++) L->sig[L->n++] = tmp[i].sig;
+            free(tmp);
+            qsort(L->sig, L->n, sizeof(uint32_t), cmp_u32);   /* each start state once */
+            size_t u = 0;
+            for (size_t i = 0; i < L->n; i++) if (!u || L->sig[u-1] != L->sig[i]) L->sig[u++] = L->sig[i];
+            L->n = u;
+        }
+    }
+}
+
+/* Can the round of tail ti get past its corner when the round before ends on s? */
+static bool corner_live(int ti, uint32_t s) {
+    Rh *rh = RH;
+    RoundState *t = &rh->tail[ti];
+    Oracle *oc = &t->oc;
+    const size_t nsig = rh->db->nsig;
+    const int W = chain_w();
+    if (t->cl_key != rh->serial4 || t->cl_n < nsig) {
+        if (t->cl_n < nsig) {
+            free(t->cl);
+            t->cl = calloc(nsig, sizeof(uint32_t));
+            if (!t->cl) fatal("out of memory (corner oracle)");
+            t->cl_n = nsig; t->cl_gen = 0;
+        }
+        if (++t->cl_gen >= (1u << 29)) { memset(t->cl, 0, t->cl_n * sizeof(uint32_t)); t->cl_gen = 1; }
+        t->cl_key = rh->serial4;
+        oc->valid = false;
+    }
+    const uint32_t x = t->cl[s];
+    if ((x >> 2) == t->cl_gen) return (x & 3) == 2;
+    uint8_t top[MAX_W]; sig_bottoms_w(W, s, top);
+    for (int k = 1; k < W; k++) t->wall[k] = top[W-1-k];
+    int h = 0;
+    if (!oc->valid) {
+        oracle_alloc_top(oc, nsig);
+        for (size_t i = 0; i < (nsig + 63) / 64; i++) oc->top_live[i] = ~0ULL;
+        h = t->top_level;
+    } else {
+        for (int r = W - 1; r >= 1 && !h; r--) if (t->wall[r] != oc->wall[r]) h = r;
+    }
+    for (int r = 1; r <= h; r++) lz_bump(oc, r, nsig);
+    memcpy(oc->wall, t->wall, sizeof oc->wall);
+    oc->valid = true;
+    bool live = false;
+    const SigList *L = &t->cbc[top[W-1]];
+    for (size_t i = 0; i < L->n && !live; i++) live = lz_live(t, 1, L->sig[i]);
+    t->cl[s] = t->cl_gen << 2 | (live ? 2u : 1u);
+    return live;
 }
 
 /* -- Parity / supply prune ------------------------------------------------- */
@@ -1416,8 +1611,59 @@ static uint32_t select_ties(const Snap *pool, uint32_t n, uint32_t want, uint32_
 
 static void run_round(int round);
 
+/* -- The closure key (--rounds 4) ------------------------------------------- */
+/* The beamer's closure term (5.5): S_c free half-edges of colour c (sides of
+ * unplaced pieces, plus placed sides facing an empty cell) pair up within their
+ * colour in (S_c - 1)!! ways, so sum_c log((S_c - 1)!!) ranks boards that fill
+ * the same cells; higher is better. Each junction formed takes 2 from its
+ * colour. g_lf uses the lgamma form, defined for odd counts too. */
+static float g_lf[4 * NUM_PIECES + 1];
+
+static void lf_init(void) {
+    for (int k = 0; k <= 4 * NUM_PIECES; k++)
+        g_lf[k] = (float)(lgamma(k + 1.0) - 0.5 * k * log(2.0) - lgamma(0.5 * k + 1.0));
+}
+
+static inline float lf(int k) { return g_lf[k < 0 ? 0 : k]; }
+
+static float closure_key(void) {
+    double k = 0.0;
+    for (int c = 1; c < NUM_COLORS_TOTAL; c++) k += lf(RH->S[c]);
+    return (float)k;
+}
+
+static void s_init(void) {
+    Rh *rh = RH;
+    memset(rh->S, 0, sizeof rh->S);
+    for (int pid = 0; pid < NUM_PIECES; pid++) {
+        if (used_test(rh->placed, (uint16_t)pid)) continue;
+        int e[4] = { g_seed_top[pid], g_seed_right[pid], g_seed_bottom[pid], g_seed_left[pid] };
+        for (int k = 0; k < 4; k++) if (e[k] > 0) rh->S[e[k]]++;
+    }
+    static const int dr[4] = { 1, 0, -1, 0 }, dc[4] = { 0, 1, 0, -1 };
+    for (int r = 0; r < PUZZLE_SIDE; r++)
+        for (int c = 0; c < PUZZLE_SIDE; c++) {
+            if (!rh->has[r][c]) continue;
+            for (int k = 0; k < 4; k++) {
+                int nr = r + dr[k], nc = c + dc[k];
+                if (nr < 0 || nr >= PUZZLE_SIDE || nc < 0 || nc >= PUZZLE_SIDE || rh->has[nr][nc]) continue;
+                int x = side_color(&rh->grid[r][c], k);
+                if (x > 0) rh->S[x]++;
+            }
+        }
+}
+
+/* The junctions a piece at (r,c) forms with its placed neighbours. */
+static inline void s_join(int r, int c, const Oriented *o, int delta) {
+    int *S = RH->S;
+    if (r+1 < PUZZLE_SIDE && RH->has[r+1][c] && o->top)    S[o->top]    += delta;
+    if (r   > 0           && RH->has[r-1][c] && o->bottom) S[o->bottom] += delta;
+    if (c+1 < PUZZLE_SIDE && RH->has[r][c+1] && o->right)  S[o->right]  += delta;
+    if (c   > 0           && RH->has[r][c-1] && o->left)   S[o->left]   += delta;
+}
+
 /* Place only the empty cells of a chain level. The returned bit mask makes
-   backtracking leave fixed prefixes, terminal anchors and held cells untouched. */
+   backtracking leave fixed prefixes and held cells untouched. */
 static uint16_t level_place(int level, const uint16_t pid[], const uint8_t spin[]) {
     const int W = chain_w();
     uint16_t added = 0;
@@ -1425,6 +1671,7 @@ static uint16_t level_place(int level, const uint16_t pid[], const uint8_t spin[
         int c = PUZZLE_SIDE - W + k;
         if (RH->has[level][c]) continue;
         RH->grid[level][c] = rh_oriented(pid[k], spin[k]);
+        if (RH->track_S) s_join(level, c, &RH->grid[level][c], -2);
         RH->has[level][c] = true;
         RH->order[level][c] = (uint16_t)(RH->n_placed - RH->base_kept + 1);
         take_piece(pid[k]);
@@ -1434,10 +1681,11 @@ static uint16_t level_place(int level, const uint16_t pid[], const uint8_t spin[
 }
 static void level_remove(int level, uint16_t added) {
     const int W = chain_w();
-    for (int k = 0; k < W; k++) {
+    for (int k = W - 1; k >= 0; k--) {
         if (!(added & (uint16_t)(1u << k))) continue;
         int c = PUZZLE_SIDE - W + k;
         RH->has[level][c] = false;
+        if (RH->track_S) s_join(level, c, &RH->grid[level][c], 2);
         RH->order[level][c] = 0;
         drop_piece(RH->grid[level][c].piece_id);
     }
@@ -1493,16 +1741,138 @@ static void try_close(int round, uint32_t sig) {
 }
 
 static void push_task(int round, int level, uint32_t sig);
+static void beam_push(int round, int level, uint32_t sig);
+static const char *fmt_cnt(char *b, size_t n, uint64_t v);
+static void strip_dfs(int round, int level, uint32_t sig);
 
-/* Fill levels bottom-up. Per record, in the order that rejects most cheaply:
-   cached successor against the oracle, cached piece ids against the board, the
-   depth bound, then the decode for the spins, clue guards and parity. */
-static void strip_dfs(int round, int level, uint32_t sig) {
+/* Decode one surviving record, apply the clue guards and parity, place it and
+   go one level up. True when it was placed. */
+static inline bool try_record(int round, int level, const Cell *cell, uint32_t j, int wall,
+                              const uint8_t bot[], uint32_t succ) {
+    Rh *const rh = RH;
+    const int W = clamp_w(rh->W), c0 = PUZZLE_SIDE - W;
+    uint16_t ci[MAX_W]; int term;
+    if (!rh_decode(rh->db, cell, j, wall, bot, ci, &term, NULL)) return false;
+    uint16_t pids[MAX_W]; uint8_t spins[MAX_W];
+    for (int i = 0; i < W - 1; i++) { pids[i] = g_cat[ci[i]].piece_id; spins[i] = g_cat[ci[i]].rotation; }
+    pids[W-1]  = g_edge_term[term].piece_id;
+    spins[W-1] = g_edge_term[term].rotation;
+
+    /* Clue guards: a cell that owes a clue takes exactly that piece and
+       spin, and a clue piece goes nowhere else. */
+    if (g_clue_mask && rh->clue_orient >= 0) {
+        for (int i = 0; i < W; i++) {
+            int spin_need;
+            const ClueCell *cc = rh_clue_at_frame(level, c0 + i, &spin_need);
+            if (cc ? (pids[i] != cc->piece || spins[i] != (uint8_t)spin_need) : rh_is_clue_piece(pids[i]))
+                return false;
+        }
+    }
+
+    uint16_t added = level_place(level, pids, spins);
+    bool placed = false;
+    if (parity_ok(round, level+1, succ)) {
+        placed = true;
+        strip_dfs(round, level+1, succ);
+    }
+    level_remove(level, added);
+    return placed;
+}
+
+/* The records of one database cell, in order. Per record, in the order that
+   rejects most cheaply: cached successor against the oracle, cached piece ids
+   against the board, the depth bound, then the decode. */
+static inline bool dfs_cell(int round, int level, uint32_t sig, int wall) {
     Rh *const rh = RH;
     RoundState *const rd = &rh->rd[round];
     const RhDb *const d = rh->db;
     const int W = clamp_w(rh->W);
+    const uint64_t fi = (uint64_t)INNER_IDX(wall) * d->nsig + sig;
+    const Cell *cell = d->cells[fi];
+    if (!cell) return false;
+    uint8_t bot[MAX_W]; sig_bottoms_w(W, sig, bot);
+    const uint32_t base = d->rec_off[fi];
+    const uint32_t *succ_tab = d->succ + base;
+    const uint8_t *pid_tab = d->pids + (size_t)base * (size_t)W;
+    const bool depth = rd->depth_oracle;
+    const bool end_check = depth && level == rd->top_level && rd->end_fixed;
+    bool advanced = false;
+    for (uint32_t j = 0; j < cell->n; j++) {
+        if (budget_spent()) break;
+        rh->nodes++;
+        const uint32_t succ = succ_tab[j];
+        if (succ == UINT32_MAX) continue;
+        const uint8_t *p = pid_tab + (size_t)j * (size_t)W;
+        bool clash = false;
+        for (int i = 0; i < W && !clash; i++) clash = used_test(rh->placed, p[i]);
+        if (clash) continue;
+        if (depth) {
+            /* A fixed suffix may be approached without promising to reach it,
+               but the last adjacent level is legal only when its seam matches. */
+            if (end_check && succ != rd->end_sig) continue;
+            if (cannot_help(rh->n_placed + (1 + lz_reach(rd, level+1, succ)) * W)) continue;
+        } else if (!lz_live(rd, level+1, succ)) {
+            continue;
+        }
+        advanced |= try_record(round, level, cell, j, wall, bot, succ);
+        if (rh->stop_now) break;
+    }
+    return advanced;
+}
+
+/* --rounds 4, final side: the same records, deepest reach first, so the first
+   boards found are near the deepest and the bound prunes from the start. */
+static inline bool dfs_deepest_first(int round, int level, uint32_t sig) {
+    Rh *const rh = RH;
+    RoundState *const rd = &rh->rd[round];
+    const RhDb *const d = rh->db;
+    const int W = clamp_w(rh->W), wall = rd->wall[level];
+    const uint64_t fi = (uint64_t)INNER_IDX(wall) * d->nsig + sig;
+    const Cell *cell = d->cells[fi];
+    if (!cell) return false;
+    uint8_t bot[MAX_W]; sig_bottoms_w(W, sig, bot);
+    const uint32_t base = d->rec_off[fi];
+    const uint32_t *succ_tab = d->succ + base;
+    const uint8_t *pid_tab = d->pids + (size_t)base * (size_t)W;
+    const bool end_check = level == rd->top_level && rd->end_fixed;
+    uint32_t *buf = rh->ord + (size_t)level * rh->ord_per;
+    uint8_t *rch = rh->ord_reach + (size_t)level * rh->ord_per;
+    uint32_t n = 0, cnt[NLV + 2] = {0};
+    for (uint32_t j = 0; j < cell->n; j++) {
+        if (budget_spent()) return false;
+        rh->nodes++;
+        const uint32_t succ = succ_tab[j];
+        if (succ == UINT32_MAX) continue;
+        if (end_check && succ != rd->end_sig) continue;
+        const uint8_t *p = pid_tab + (size_t)j * (size_t)W;
+        bool clash = false;
+        for (int i = 0; i < W && !clash; i++) clash = used_test(rh->placed, p[i]);
+        if (clash) continue;
+        const int reach = 1 + lz_reach(rd, level+1, succ);
+        if (cannot_help(rh->n_placed + reach * W)) continue;
+        buf[n] = j; rch[n] = (uint8_t)reach; cnt[reach]++; n++;
+    }
+    bool advanced = false;
+    for (int r = NLV + 1; r >= 1 && !rh->stop_now; r--) {
+        if (!cnt[r]) continue;
+        if (cannot_help(rh->n_placed + r * W)) break;
+        for (uint32_t k = 0; k < n && !rh->stop_now; k++) {
+            if (rch[k] != r) continue;
+            advanced |= try_record(round, level, cell, buf[k], wall, bot, succ_tab[buf[k]]);
+        }
+    }
+    return advanced;
+}
+
+/* Fill levels bottom-up. */
+static void strip_dfs(int round, int level, uint32_t sig) {
+    Rh *const rh = RH;
+    RoundState *const rd = &rh->rd[round];
     if (budget_spent()) return;
+    if (rh->beam_on && rh->n_placed > rh->beam_from && round < rh->rounds) {
+        beam_push(round, level - 1, sig);
+        return;
+    }
     if (rh->collecting && round == 1 && level == rh->split_level) {
         push_task(round, level, sig);
         return;
@@ -1512,81 +1882,16 @@ static void strip_dfs(int round, int level, uint32_t sig) {
         else strip_done(round);
         return;
     }
-
-    const int wall = rd->wall[level];
-    const uint64_t fi = (uint64_t)INNER_IDX(wall) * d->nsig + sig;
-    const Cell *cell = d->cells[fi];
-    if (!cell) { offer_board(); return; }
-    uint8_t bot[MAX_W]; sig_bottoms_w(W, sig, bot);
-    const uint32_t base = d->rec_off[fi];
-    const uint32_t *succ_tab = d->succ + base;
-    const uint8_t *pid_tab = d->pids + (size_t)base * (size_t)W;
-    const bool depth = rd->depth_oracle;
-    const int pin_pid = rd->pin_term_pid[level];
-    const int pin_spin = rd->pin_term_spin[level];
-    const int c0 = PUZZLE_SIDE - W;
-    bool inner_busy = false;
-    for (int i = 0; i < W - 1; i++) inner_busy |= rh->has[level][c0+i];
-    if (inner_busy) { offer_board(); return; }
-    const bool term_busy = rh->has[level][PUZZLE_SIDE-1];
-    const bool end_check = depth && level == rd->top_level && rd->end_fixed;
+    const int W = clamp_w(rh->W);
+    for (int c = PUZZLE_SIDE - W; c < PUZZLE_SIDE; c++)
+        if (rh->has[level][c]) { offer_board(); return; }
     bool advanced = false;
-
-    for (uint32_t j = 0; j < cell->n; j++) {
-        if (budget_spent()) break;
-        rh->nodes++;
-        const uint32_t succ = succ_tab[j];
-        if (succ == UINT32_MAX) continue;
-        const uint8_t *p = pid_tab + (size_t)j * (size_t)W;
-        bool clash = false;
-        for (int i = 0; i < W - 1 && !clash; i++) clash = used_test(rh->placed, p[i]);
-        if (clash) continue;
-        if (pin_pid >= 0) {
-            if (p[W-1] != (uint8_t)pin_pid) continue;
-        } else if (term_busy || used_test(rh->placed, p[W-1])) {
-            continue;
-        }
-        if (depth) {
-            /* A fixed suffix may be approached without promising to reach it,
-               but the last adjacent level is legal only when its seam matches. */
-            if (end_check && succ != rd->end_sig) continue;
-            if (cannot_help(rh->n_placed + (1 + lz_reach(rd, level+1, succ)) * W)) continue;
-        } else if (!lz_live(rd, level+1, succ)) {
-            continue;
-        }
-
-        uint16_t ci[MAX_W]; int term;
-        if (!rh_decode(d, cell, j, wall, bot, ci, &term, NULL)) continue;
-        uint16_t pids[MAX_W]; uint8_t spins[MAX_W];
-        for (int i = 0; i < W - 1; i++) { pids[i] = g_cat[ci[i]].piece_id; spins[i] = g_cat[ci[i]].rotation; }
-        pids[W-1]  = g_edge_term[term].piece_id;
-        spins[W-1] = g_edge_term[term].rotation;
-        if (pin_pid >= 0) {
-            if (spins[W-1] != (uint8_t)pin_spin) continue;
-            const Oriented *fixed = &rh->grid[level][PUZZLE_SIDE-1];
-            if (!term_busy || fixed->piece_id != pids[W-1] || fixed->rotation != spins[W-1]) continue;
-        }
-
-        /* Clue guards: a cell that owes a clue takes exactly that piece and
-           spin, and a clue piece goes nowhere else. */
-        if (g_clue_mask && rh->clue_orient >= 0) {
-            bool bad = false;
-            for (int i = 0; i < W && !bad; i++) {
-                int spin_need;
-                const ClueCell *cc = rh_clue_at_frame(level, c0 + i, &spin_need);
-                if (cc) bad = (pids[i] != cc->piece || spins[i] != (uint8_t)spin_need);
-                else    bad = rh_is_clue_piece(pids[i]);
-            }
-            if (bad) continue;
-        }
-
-        uint16_t added = level_place(level, pids, spins);
-        if (parity_ok(round, level+1, succ)) {
-            advanced = true;
-            strip_dfs(round, level+1, succ);
-        }
-        level_remove(level, added);
-        if (rh->stop_now) break;
+    if (rd->depth_oracle && rh->rounds == 4 && !rd->wall_any[level]) {
+        advanced = dfs_deepest_first(round, level, sig);
+    } else {
+        int w0, w1; wall_range(rd, level, &w0, &w1);
+        for (int wall = w0; wall <= w1 && !rh->stop_now; wall++)
+            if (color_is_inner(wall)) advanced |= dfs_cell(round, level, sig, wall);
     }
     if (!advanced) offer_board();
 }
@@ -1615,83 +1920,111 @@ static bool fixed_level_signature(int level, bool bottom, uint32_t *out) {
     return true;
 }
 
-/* Derive the active right strip in the current frame. Ordinary rounds start
-   with a free border chain. --rounds 4 may instead inherit complete prefix
-   levels and, on its final side, fixed edge terminals. */
-static bool strip_geometry(int round) {
-    RoundState *rd = &RH->rd[round];
-    const int W = chain_w();
-    const int wall_col = PUZZLE_SIDE - 1 - W;
-    const int rounds = RH->rounds;
-    memset(rd->pin_term_pid, 0xFF, sizeof rd->pin_term_pid);
-    memset(rd->pin_term_spin, 0xFF, sizeof rd->pin_term_spin);
+static void geometry_reset(RoundState *rd) {
+    memset(rd->wall_any, 0, sizeof rd->wall_any);
+    rd->start_kind = START_BORDER; rd->start_level = 1; rd->start_sig = 0;
     rd->relaxed_hold = false;
     rd->prefix_n = 0; rd->suffix_n = 0;
-    rd->start_sig = 0;
     rd->end_fixed = false; rd->end_sig = 0;
     rd->depth_oracle = false;
+    rd->corner_tail = -1;
+}
+
+/* The first level a strip places (the open level, the first after a fixed
+   prefix, or the border chain's). */
+static inline int first_level(const RoundState *rd) {
+    return rd->start_kind == START_BORDER ? 0 : rd->start_kind == START_OPEN ? rd->start_level - 1
+                                                                            : rd->start_level;
+}
+
+/* Read the walls of the strip's levels from the column left of it. */
+static bool read_walls(RoundState *rd) {
+    const int wall_col = PUZZLE_SIDE - 1 - RH->W;
+    for (int r = 0; r <= MAX_LEVEL+1; r++) rd->wall[r] = 0;
+    for (int r = first_level(rd); r <= rd->top_level; r++) {
+        if (rd->wall_any[r]) continue;
+        if (!RH->has[r][wall_col]) return false;
+        rd->wall[r] = RH->grid[r][wall_col].right;
+    }
+    return true;
+}
+
+/* --rounds 4 keeps only the core (rows and columns W..15-W). In each round's
+   frame: round 1 fills rows W..15-W, starting open beside the core's corner;
+   rounds 2 and 3 start with a border chain at a corner and end at the core's
+   far row; round 4, the final side, fills its whole band from a border chain
+   and closes the corner under round 1's first level. With the base kept
+   (--keep_base), round 1 starts on it at level 1 instead, its levels below the
+   core free on the left, and round 4 ends on the W x W block they form. */
+static bool strip_geometry4(int round) {
+    RoundState *rd = &RH->rd[round];
+    const int W = chain_w(), hi = PUZZLE_SIDE - 1 - W;
+    geometry_reset(rd);
+    int last = hi;
+    if (round == 1) {
+        rd->corner_tail = 0;
+        if (RH->base_ok) {
+            rd->start_kind = START_PREFIX; rd->start_level = 1; rd->prefix_n = 1;
+            if (!fixed_level_signature(0, false, &rd->start_sig)) return false;
+            for (int r = 1; r < W; r++) rd->wall_any[r] = true;
+        } else {
+            rd->start_kind = START_OPEN;
+            rd->start_level = W + 1;        /* level W is enumerated whole */
+        }
+    } else if (round == 2) {
+        rd->corner_tail = 1;
+    } else if (round == 4) {
+        last = PUZZLE_SIDE - 1;
+        if (RH->base_ok) {
+            for (int r = hi + 1; r < PUZZLE_SIDE; r++) if (level_occupancy(r) != W) return false;
+            rd->suffix_n = W;
+            last = hi;
+        }
+        if (g_stop_level >= 0 && g_stop_level < last) last = g_stop_level;
+        else if (RH->base_ok) {
+            if (!fixed_level_signature(hi + 1, true, &rd->end_sig)) return false;
+            rd->end_fixed = true;
+        }
+        rd->depth_oracle = g_stop_level < 0;
+    }
+    rd->close_top = last == PUZZLE_SIDE - 1;
+    rd->top_level = rd->close_top ? PUZZLE_SIDE - 2 : last;
+    return read_walls(rd);
+}
+
+/* Derive the active right strip in the current frame: rounds 1..3 start with a
+   free border chain and end at the wall's top (or the held half). */
+static bool strip_geometry(int round) {
+    if (RH->rounds == 4) return strip_geometry4(round);
+    RoundState *rd = &RH->rd[round];
+    const int wall_col = PUZZLE_SIDE - 1 - chain_w();
+    const int rounds = RH->rounds;
+    geometry_reset(rd);
 
     int wall_top = -1;
     for (int r = 0; r < PUZZLE_SIDE && RH->has[r][wall_col]; r++) wall_top = r;
     if (wall_top < 1) return false;
-
-    int prefix = 0;
-    while (prefix <= wall_top && level_occupancy(prefix) == W) prefix++;
-    if (rounds == 4) {
-        if (round == 1 && prefix != 1) return false;
-    } else if (prefix != 0) {
-        return false;
+    for (int r = 0; r <= wall_top; r++) {
+        if (RH->hold_active && round == rounds && r >= HOLD_SPLIT) continue;
+        if (level_occupancy(r) != 0) return false;
     }
 
-    int suffix_start = PUZZLE_SIDE;
-    if (rounds == 4 && round == 4) {
-        while (suffix_start > prefix && level_occupancy(suffix_start-1) == W) suffix_start--;
-        rd->suffix_n = PUZZLE_SIDE - suffix_start;
-    }
-
-    for (int r = prefix; r <= wall_top; r++) {
-        int n = level_occupancy(r);
-        if (RH->hold_active && rounds < 4 && round == rounds && r >= HOLD_SPLIT) continue;
-        if (rounds == 4 && round == 4 && r >= suffix_start) continue;
-        if (rounds == 4 && round == 4 && n == 1 && RH->has[r][PUZZLE_SIDE-1]) {
-            rd->pin_term_pid[r] = (int16_t)RH->grid[r][PUZZLE_SIDE-1].piece_id;
-            rd->pin_term_spin[r] = (int8_t)RH->grid[r][PUZZLE_SIDE-1].rotation;
-            continue;
-        }
-        if (n != 0) return false;
-    }
-
-    int natural_last = (rounds == 4 && round == 4 && rd->suffix_n) ? suffix_start - 1 : wall_top;
-    int last = natural_last;
-    if (RH->hold_active && rounds < 4 && round == rounds) {
-        if (HOLD_SPLIT > natural_last) return false;
+    int last = wall_top;
+    if (RH->hold_active && round == rounds) {
+        if (HOLD_SPLIT > wall_top) return false;
         last = HOLD_SPLIT - 1;
         rd->relaxed_hold = true;
     }
     /* --stop_row applies to the final side only: earlier sides must finish or
        they cannot build the wall the next rotation needs. */
     if (round == rounds && g_stop_level >= 0 && g_stop_level < last) last = g_stop_level;
-    if (last < (prefix ? prefix : 0)) return false;
-
-    rd->prefix_n = prefix;
-    rd->start_level = prefix ? prefix : 1;
-    if (prefix && !fixed_level_signature(prefix-1, false, &rd->start_sig)) return false;
-    if (rd->suffix_n && last == natural_last) {
-        if (!fixed_level_signature(suffix_start, true, &rd->end_sig)) return false;
-        rd->end_fixed = true;
-    }
-    rd->close_top = (!rd->end_fixed && natural_last == PUZZLE_SIDE-1 && last == PUZZLE_SIDE-1);
+    if (last < 0) return false;
+    rd->close_top = (wall_top == PUZZLE_SIDE-1 && last == PUZZLE_SIDE-1);
     rd->top_level = rd->close_top ? PUZZLE_SIDE-2 : last;
     /* Earlier sides and an explicit stop row must be completed. Otherwise the
        final side maximizes exact prefix depth (a held half is a ceiling). */
     rd->depth_oracle = (round == rounds && g_stop_level < 0);
-
-    for (int r = 0; r <= rd->top_level; r++) {
-        if (!RH->has[r][wall_col]) return false;
-        rd->wall[r] = RH->grid[r][wall_col].right;
-    }
-    for (int r = rd->top_level+1; r <= MAX_LEVEL+1; r++) rd->wall[r] = 0;
-    return true;
+    return read_walls(rd);
 }
 
 /* -- One round ------------------------------------------------------------- */
@@ -1705,11 +2038,101 @@ static void note_refuted(int round, int level, const char *what) {
 
 static uint64_t g_cur_board_serial(void);
 
-/* The search below a ready strip: the fixed prefix, or every live start chain.
-   Under the split this runs once to collect round-1 subtrees instead. */
+/* START_OPEN: every record at the open level whose left colour is the wall's,
+   whatever its bottom colours, that survives the filters of strip_dfs, sorted
+   best closure key first (enumeration order among equals). Returns the
+   records tried; rd->os_n holds the starts. */
+static int cmp_open(const void *a, const void *b) {
+    const OpenStart *x = a, *y = b;
+    if (x->key != y->key) return x->key < y->key ? 1 : -1;
+    return (x->rec > y->rec) - (x->rec < y->rec);
+}
+
+static void open_decode(const RoundState *rd, const OpenStart *o, uint16_t pid[], uint8_t spin[],
+                        uint32_t *succ, uint16_t ci_out[]) {
+    const RhDb *d = RH->db;
+    const int W = chain_w(), wall = rd->wall[rd->start_level - 1];
+    const uint64_t fi = (uint64_t)INNER_IDX(wall) * d->nsig + o->sig;
+    uint8_t bot[MAX_W]; sig_bottoms_w(W, o->sig, bot);
+    uint16_t ci[MAX_W] = {0}; int term = 0;
+    rh_decode(d, d->cells[fi], o->rec - d->rec_off[fi], wall, bot, ci, &term, succ);
+    for (int i = 0; i < W - 1; i++) { pid[i] = g_cat[ci[i]].piece_id; spin[i] = g_cat[ci[i]].rotation; }
+    pid[W-1] = g_edge_term[term].piece_id; spin[W-1] = g_edge_term[term].rotation;
+    if (ci_out) memcpy(ci_out, ci, sizeof ci);
+}
+
+static size_t open_starts(int round) {
+    Rh *const rh = RH;
+    RoundState *rd = &rh->rd[round];
+    const RhDb *d = rh->db;
+    const int W = chain_w(), level = rd->start_level - 1, c0 = PUZZLE_SIDE - W;
+    const int wall = rd->wall[level];
+    rd->os_n = 0;
+    size_t tried = 0;
+    for (int i = 0; i < W; i++) if (rh->has[level][c0+i]) return 0;
+    if (!color_is_inner(wall)) return 0;
+    const double k0 = closure_key();
+    for (uint32_t sig = 0; sig < d->nsig; sig++) {
+        const uint64_t fi = (uint64_t)INNER_IDX(wall) * d->nsig + sig;
+        const Cell *cell = d->cells[fi];
+        if (!cell) continue;
+        const uint32_t base = d->rec_off[fi];
+        const uint8_t *pid_tab = d->pids + (size_t)base * (size_t)W;
+        for (uint32_t j = 0; j < cell->n; j++) {
+            const uint32_t succ = d->succ[base + j];
+            if (succ == UINT32_MAX) continue;
+            const uint8_t *p = pid_tab + (size_t)j * (size_t)W;
+            bool clash = false;
+            for (int i = 0; i < W && !clash; i++) clash = used_test(rh->placed, p[i]);
+            if (clash) continue;
+            tried++;
+            if (!lz_live(rd, level + 1, succ)) continue;
+            OpenStart o = { base + j, sig, 0.0f };
+            uint16_t pid[MAX_W], ci[MAX_W]; uint8_t spin[MAX_W]; uint32_t s2;
+            open_decode(rd, &o, pid, spin, &s2, ci);
+            bool bad = false;
+            for (int i = 0; i < W && !bad && g_clue_mask && rh->clue_orient >= 0; i++) {
+                int spin_need;
+                const ClueCell *cc = rh_clue_at_frame(level, c0 + i, &spin_need);
+                bad = cc ? (pid[i] != cc->piece || spin[i] != (uint8_t)spin_need) : rh_is_clue_piece(pid[i]);
+            }
+            if (bad) continue;
+            /* its junctions: the wall, then each piece with the next */
+            int jc[MAX_W]; jc[0] = wall;
+            for (int i = 0; i < W - 1; i++) jc[i+1] = g_cat[ci[i]].right;
+            double k = k0;
+            for (int i = 0; i < W; i++) { k += lf(rh->S[jc[i]] - 2) - lf(rh->S[jc[i]]); rh->S[jc[i]] -= 2; }
+            for (int i = 0; i < W; i++) rh->S[jc[i]] += 2;
+            o.key = (float)k;
+            if (rd->os_n == rd->os_cap) {
+                rd->os_cap = rd->os_cap ? rd->os_cap * 2 : 4096;
+                rd->os = xrealloc(rd->os, rd->os_cap * sizeof(OpenStart));
+            }
+            rd->os[rd->os_n++] = o;
+        }
+    }
+    qsort(rd->os, rd->os_n, sizeof(OpenStart), cmp_open);
+    return tried;
+}
+
+/* The search below a ready strip: the fixed prefix, every open start, or every
+   live start chain. Under the split this runs once to collect round-1 subtrees
+   instead. */
 static void strip_search(int round, size_t alive) {
     RoundState *rd = &RH->rd[round];
-    if (rd->prefix_n) { strip_dfs(round, rd->start_level, rd->start_sig); return; }
+    if (rd->start_kind == START_PREFIX) { strip_dfs(round, rd->start_level, rd->start_sig); return; }
+    if (rd->start_kind == START_OPEN) {
+        const int lv = rd->start_level - 1;
+        for (size_t b = 0; b < alive; b++) {
+            if (budget_spent()) break;
+            uint16_t pid[MAX_W]; uint8_t spin[MAX_W]; uint32_t succ;
+            open_decode(rd, &rd->os[b], pid, spin, &succ, NULL);
+            uint16_t added = level_place(lv, pid, spin);
+            strip_dfs(round, rd->start_level, succ);
+            level_remove(lv, added);
+        }
+        return;
+    }
     for (size_t b = 0; b < alive; b++) {
         if (budget_spent()) break;
         const BorderChain *bc = &rd->bc[b];
@@ -1722,11 +2145,36 @@ static void strip_search(int round, size_t alive) {
 
 static void split_round1(size_t alive);
 
+static const char *k_start_name[3] = { "border", "open", "prefix" };
+
+/* A strip entry's geometry, closure chains and oracle. */
+enum { READY_OK, READY_NO_GEOMETRY, READY_NO_CLOSURE };
+static int strip_ready(int round) {
+    RoundState *rd = &RH->rd[round];
+    if (!strip_geometry(round)) return READY_NO_GEOMETRY;
+    if (rd->close_top) {
+        enumerate_border_row(PUZZLE_SIDE-1, 0, RH->placed, &rd->close, &rd->close_n, &rd->close_cap);
+        qsort(rd->close, rd->close_n, sizeof(BorderChain), cmp_bc_sig);
+        if (!rd->close_n && !rd->depth_oracle) return READY_NO_CLOSURE;
+        oracle_seed_closure(round);
+    } else {
+        rd->close_n = 0;
+        rd->seed_n = 0; rd->seed_key = 0; rd->seed_valid = false;
+    }
+    double t0 = omp_get_wtime();
+    oracle_prepare(round, g_cur_board_serial());
+    parity_prepare(round);
+    RH->ct.oracle_sec += omp_get_wtime() - t0;
+    return READY_OK;
+}
+
 static void do_strip(int round) {
     RoundState *rd = &RH->rd[round];
     bool log = g_verbose && RH->verbose_seen[round]++ == 0;
     const char *side = side_text(g_reverse, RH->rotate, round);
-    if (!strip_geometry(round)) {
+    double t0 = omp_get_wtime();
+    const int ready = strip_ready(round);
+    if (ready == READY_NO_GEOMETRY) {
         if (log)
             printf("[round] line=%u n=%d side=%s status=NO_GEOMETRY placed=%d\n",
                    RH->line_id, round, side, RH->n_placed);
@@ -1735,45 +2183,46 @@ static void do_strip(int round) {
     }
     RH->ct.strips[round]++;
 
-    int first_new = rd->prefix_n ? rd->prefix_n : 0;
+    int first_new = first_level(rd);
     int last = rd->close_top ? rd->top_level + 1 : rd->top_level;
     if (log) {
         int sr0, sr1, sc0, sc1;
         box_to_orig(first_new, last, PUZZLE_SIDE-RH->W, PUZZLE_SIDE-1,
                     RH->rot_applied, &sr0, &sr1, &sc0, &sc1);
-        printf("[round] line=%u n=%d side=%s levels=%d..%d prefix=%d suffix=%d closure=%d "
-               "oracle=%s input_box=%d..%d,%d..%d hold=%d\n",
-               RH->line_id, round, side, first_new, last, rd->prefix_n, rd->suffix_n,
+        printf("[round] line=%u n=%d side=%s levels=%d..%d start=%s suffix=%d closure=%d "
+               "oracle=%s%s input_box=%d..%d,%d..%d hold=%d\n",
+               RH->line_id, round, side, first_new, last, k_start_name[rd->start_kind], rd->suffix_n,
                rd->close_top ? 1 : 0, rd->depth_oracle ? "depth" : "endpoint",
-               sr0, sr1, sc0, sc1, rd->relaxed_hold ? 1 : 0);
+               rd->corner_tail >= 0 ? "+corner" : "", sr0, sr1, sc0, sc1, rd->relaxed_hold ? 1 : 0);
     }
 
-    if (rd->close_top) {
-        enumerate_border_row(PUZZLE_SIDE-1, 0, RH->placed, &rd->close, &rd->close_n, &rd->close_cap);
-        qsort(rd->close, rd->close_n, sizeof(BorderChain), cmp_bc_sig);
-        if (!rd->close_n && !rd->depth_oracle) {
+    if (ready == READY_NO_CLOSURE) {
+        if (log)
+            printf("[round] line=%u n=%d side=%s status=NO_CLOSURE placed=%d\n",
+                   RH->line_id, round, side, RH->n_placed);
+        note_refuted(round, rd->top_level + 1, "no closing corner chain");
+        offer_board();
+        return;
+    }
+
+    size_t raw = 0, alive = 0;
+    if (rd->start_kind == START_OPEN) {
+        raw = open_starts(round);
+        alive = rd->os_n;
+        if (log)
+            printf("[oracle] line=%u round=%d mode=endpoint open_starts=%zu/%zu states_evaluated=%" PRIu64
+                   " sec=%.3f\n", RH->line_id, round, alive, raw, rd->oc.evals, omp_get_wtime()-t0);
+        if (!alive) {
             if (log)
-                printf("[round] line=%u n=%d side=%s status=NO_CLOSURE placed=%d\n",
-                       RH->line_id, round, side, RH->n_placed);
-            note_refuted(round, rd->top_level + 1, "no closing corner chain");
+                printf("[round] line=%u n=%d side=%s status=COLOR_DEAD level=%d placed=%d\n",
+                       RH->line_id, round, side, first_new, RH->n_placed);
+            note_refuted(round, first_new, "colour alone");
             offer_board();
             return;
         }
-        oracle_seed_closure(round);
-    } else {
-        rd->close_n = 0;
-        rd->seed_n = 0; rd->seed_key = 0; rd->seed_valid = false;
-    }
-
-    double t0 = omp_get_wtime();
-    oracle_prepare(round, g_cur_board_serial());
-    parity_prepare(round);
-    RH->ct.oracle_sec += omp_get_wtime() - t0;
-
-    size_t raw = 0, alive = 0;
-    if (rd->depth_oracle) {
+    } else if (rd->depth_oracle) {
         int reach0 = 0;
-        if (rd->prefix_n) {
+        if (rd->start_kind == START_PREFIX) {
             reach0 = lz_reach(rd, rd->start_level, rd->start_sig);
         } else {
             enumerate_border_row(0, 2, RH->placed, &rd->bc, &rd->bc_n, &rd->bc_cap);
@@ -1787,7 +2236,7 @@ static void do_strip(int round) {
         if (log)
             printf("[oracle] line=%u round=%d mode=depth starts=%zu max_levels=%d sec=%.3f\n",
                    RH->line_id, round, raw, reach0, omp_get_wtime()-t0);
-        if (!rd->prefix_n && !alive) {
+        if (rd->start_kind == START_BORDER && !alive) {
             if (log)
                 printf("[round] line=%u n=%d side=%s status=NO_START placed=%d\n",
                        RH->line_id, round, side, RH->n_placed);
@@ -1797,7 +2246,7 @@ static void do_strip(int round) {
         }
     } else {
         bool live;
-        if (rd->prefix_n) {
+        if (rd->start_kind == START_PREFIX) {
             live = lz_live(rd, rd->start_level, rd->start_sig);
         } else {
             enumerate_border_row(0, 2, RH->placed, &rd->bc, &rd->bc_n, &rd->bc_cap);
@@ -1811,7 +2260,7 @@ static void do_strip(int round) {
             printf("[oracle] line=%u round=%d mode=endpoint starts=%zu/%zu states_evaluated=%" PRIu64
                    " sec=%.3f\n", RH->line_id, round, alive, raw, rd->oc.evals, omp_get_wtime()-t0);
         if (!live) {
-            int at = rd->prefix_n ? rd->start_level : 1;
+            int at = rd->start_level;
             if (log)
                 printf("[round] line=%u n=%d side=%s status=COLOR_DEAD level=%d placed=%d\n",
                        RH->line_id, round, side, at, RH->n_placed);
@@ -1821,7 +2270,7 @@ static void do_strip(int round) {
         }
     }
 
-    if (round == 1 && g_split && !omp_in_parallel() && g_nthreads > 1) split_round1(alive);
+    if (round == 1 && g_split && !RH->beam_on && !omp_in_parallel() && g_nthreads > 1) split_round1(alive);
     else strip_search(round, alive);
 }
 
@@ -1868,19 +2317,40 @@ static void ctx_board_from(Rh *w, const Rh *m) {
     memcpy(w->order, m->order, sizeof w->order);
     memcpy(w->placed, m->placed, sizeof w->placed);
     memcpy(w->avail, m->avail, sizeof w->avail);
+    memcpy(w->S, m->S, sizeof w->S);
+    w->zob = m->zob;
     w->n_placed = m->n_placed;
     w->rot_applied = m->rot_applied;
 }
 
-/* Make w a worker of m: same board and round-1 state (borrowed), its own
-   storage for rounds 2.., m's shared best list. */
-static void ctx_fork(Rh *w, const Rh *m) {
+/* Make w a worker of m: same board, its own storage for the rounds from
+   own_from on (round 1's is borrowed below that: the split shares it), m's
+   shared best list. */
+static void ord_reserve(Rh *rh);
+
+static void ctx_fork(Rh *w, const Rh *m, int own_from) {
     RoundState own[NRD]; memcpy(own, w->rd, sizeof own);
+    RoundState stash = w->rd1_own ? own[1] : w->rd1_stash;
+    RoundState tail[2]; memcpy(tail, w->tail, sizeof tail);
+    uint32_t *ord = w->ord; uint8_t *ord_reach = w->ord_reach; size_t ord_cap = w->ord_cap;
     SplitTask *tk = w->tasks; size_t tcap = w->task_cap;
+    BeamVec kids = w->kids;
     RhShared keep_sh; memcpy(&keep_sh, &w->sh_own, sizeof keep_sh);
     memcpy(w, m, sizeof *w);
     memcpy(&w->sh_own, &keep_sh, sizeof keep_sh);
     for (int r = 2; r < NRD; r++) w->rd[r] = own[r];
+    if (own_from == 1) w->rd[1] = stash;
+    w->rd1_own = own_from == 1;
+    w->rd1_stash = stash;
+    w->kids = kids; w->kids.n = 0;
+    /* the tails' setup is m's (read only), their oracles and memos its own */
+    for (int t = 0; t < 2; t++) {
+        w->tail[t].oc = tail[t].oc;
+        w->tail[t].cl = tail[t].cl; w->tail[t].cl_n = tail[t].cl_n;
+        w->tail[t].cl_gen = tail[t].cl_gen; w->tail[t].cl_key = tail[t].cl_key;
+    }
+    w->ord = ord; w->ord_reach = ord_reach; w->ord_cap = ord_cap;
+    ord_reserve(w);
     w->tasks = tk; w->task_cap = tcap; w->task_n = 0;
     w->collecting = false;
     w->nodes = w->nodes_flushed = 0; w->tick = 0; w->stop_now = false;
@@ -1891,8 +2361,7 @@ static void ctx_fork(Rh *w, const Rh *m) {
 static void split_round1(size_t alive) {
     Rh *const m = RH;
     const RoundState *rd = &m->rd[1];
-    const int first_db = rd->prefix_n ? rd->start_level : 1;
-    int L = first_db + 1;
+    int L = rd->start_level + 1;
     if (L > rd->top_level) { strip_search(1, alive); return; }
     const size_t want = (size_t)g_nthreads * 64;
     for (;;) {
@@ -1906,11 +2375,11 @@ static void split_round1(size_t alive) {
     const size_t ntask = m->task_n;
     if (!ntask) return;
     const SplitTask *tasks = m->tasks;
-    const int first = rd->prefix_n ? rd->start_level : 0;
+    const int first = first_level(rd);
     #pragma omp parallel num_threads(g_nthreads)
     {
         Rh *w = g_wctx[omp_get_thread_num()];
-        ctx_fork(w, m);
+        ctx_fork(w, m, 2);
         RH = w;
         #pragma omp for schedule(dynamic, 1)
         for (size_t t = 0; t < ntask; t++) {
@@ -1938,6 +2407,320 @@ static void split_round1(size_t alive) {
     if (m->sh->stop) m->stop_now = true;
     if (g_verbose)
         printf("[split] line=%u level=%d tasks=%zu threads=%d\n", m->line_id, L, ntask, g_nthreads);
+}
+
+/* -- --trim: a beam through rounds 1..3 -------------------------------------- */
+/* Each layer places one more level on every board it keeps. A node is expanded
+ * by replaying its levels on the cut board and running the exact search for
+ * one level: strip_dfs hands back every child as soon as it has placed a level
+ * (beam_push), so the exact search's filters all apply, round changes
+ * included. Children with the same future are merged (same pieces placed,
+ * round, level and signature, and the same colours still facing empty cells
+ * of a later round); the N best by closure key are kept, ties by push order,
+ * plus the input's own path. The round-3 completions then run round 4 exactly,
+ * sharing the depth bound. Deterministic at any thread count: a layer's
+ * children are merged in node order. */
+
+static void board_save(BoardState *b) {
+    const Rh *rh = RH;
+    memcpy(b->grid, rh->grid, sizeof b->grid); memcpy(b->has, rh->has, sizeof b->has);
+    memcpy(b->order, rh->order, sizeof b->order); memcpy(b->placed, rh->placed, sizeof b->placed);
+    memcpy(b->avail, rh->avail, sizeof b->avail); memcpy(b->S, rh->S, sizeof b->S);
+    b->zob = rh->zob; b->n_placed = rh->n_placed; b->rot_applied = rh->rot_applied;
+}
+static void board_load(const BoardState *b) {
+    Rh *rh = RH;
+    memcpy(rh->grid, b->grid, sizeof b->grid); memcpy(rh->has, b->has, sizeof b->has);
+    memcpy(rh->order, b->order, sizeof b->order); memcpy(rh->placed, b->placed, sizeof b->placed);
+    memcpy(rh->avail, b->avail, sizeof b->avail); memcpy(rh->S, b->S, sizeof b->S);
+    rh->zob = b->zob; rh->n_placed = b->n_placed; rh->rot_applied = b->rot_applied;
+}
+
+static void bvec_push(BeamVec *v, const BeamNode *x) {
+    if (v->n == v->cap) { v->cap = v->cap ? v->cap * 2 : 1024; v->v = xrealloc(v->v, v->cap * sizeof(BeamNode)); }
+    v->v[v->n++] = *x;
+}
+
+/* A level just placed (frame row `level`) becomes a child of the node being
+   expanded. */
+static void beam_push(int round, int level, uint32_t sig) {
+    Rh *const rh = RH;
+    const int W = chain_w(), c0 = PUZZLE_SIDE - W;
+    const BeamNode *par = rh->beam_parent >= 0 ? &rh->blog[rh->beam_parent] : NULL;
+    BeamNode k;
+    memset(&k, 0, sizeof k);
+    k.parent = rh->beam_parent;
+    k.round = (uint8_t)round; k.level = (uint8_t)level; k.sig = sig;
+    bool same = !par || par->on_input;
+    for (int i = 0; i < W; i++) {
+        const Oriented *o = &rh->grid[level][c0 + i];
+        k.pid[i] = o->piece_id; k.spin[i] = o->rotation;
+        if (same) {
+            int ar, ac; frame_to_orig(level, c0 + i, rh->rot_applied, &ar, &ac);
+            same = rh->input_at[ar * PUZZLE_SIDE + ac] == (int16_t)o->piece_id &&
+                   rh->input_snap.rot[o->piece_id] == ((o->rotation + rh->rot_applied) & 3);
+        }
+    }
+    k.on_input = same;
+    k.key = closure_key();
+    /* round 1's colours facing round 4: its first level's bottoms (open start)
+       or its levels' left colours below the core (kept base) */
+    uint64_t b = 0;
+    if (round == 1) {
+        const RoundState *rd = &rh->rd[1];
+        if (rd->start_kind == START_OPEN) {
+            const int lv = rd->start_level - 1;
+            for (int i = 0; i < W; i++) b = mix64(b, rh->grid[lv][c0 + i].bottom);
+        } else {
+            for (int r = 1; r < W && r <= level; r++) b = mix64(b, rh->grid[r][c0].left);
+        }
+    } else if (par) {
+        b = par->bkey;
+    }
+    k.bkey = b;
+    uint64_t h = mix64(rh->zob, (uint64_t)round << 8 | (uint64_t)level);
+    h = mix64(h, sig);
+    h = mix64(h, b);
+    if (round > 1 && level < W)         /* the previous round's end still faces this strip */
+        for (int r = 0; r < W; r++) h = mix64(h, (uint64_t)rh->rd[round].wall[r]);
+    k.hash = h;
+    bvec_push(&rh->kids, &k);
+}
+
+/* Lay node idx's levels on the cut board; the board ends in its round's frame. */
+static void beam_replay(const BeamNode *log, int32_t idx) {
+    int32_t chain[3 * NLV]; int n = 0;
+    for (int32_t i = idx; i >= 0 && n < 3 * NLV; i = log[i].parent) chain[n++] = i;
+    board_load(&RH->cut);
+    int round = 1;
+    for (int k = n - 1; k >= 0; k--) {
+        const BeamNode *x = &log[chain[k]];
+        while (round < x->round) { rotate_cw(); round++; }
+        level_place(x->level, x->pid, x->spin);
+    }
+}
+
+static int cmp_beam_hash(const void *a, const void *b) {
+    const BeamNode *x = a, *y = b;
+    if (x->hash != y->hash) return x->hash < y->hash ? -1 : 1;
+    return (x->order > y->order) - (x->order < y->order);
+}
+static int cmp_beam_key(const void *a, const void *b) {
+    const BeamNode *x = a, *y = b;
+    if (x->key != y->key) return x->key < y->key ? 1 : -1;
+    return (x->order > y->order) - (x->order < y->order);
+}
+
+/* Children of node idx (-1: the cut board) into RH->kids. */
+static void beam_expand(int32_t idx) {
+    Rh *const rh = RH;
+    rh->beam_parent = idx;
+    if (idx < 0) {
+        board_load(&rh->cut);
+        rh->beam_from = rh->n_placed;
+        run_round(1);
+        return;
+    }
+    const BeamNode *x = &rh->blog[idx];
+    beam_replay(rh->blog, idx);
+    if (strip_ready(x->round) != READY_OK) { offer_board(); return; }
+    rh->beam_from = rh->n_placed;
+    strip_dfs(x->round, x->level + 1, x->sig);
+}
+
+/* Merge the pool's twins (the first pushed stays, on the input if any was),
+   then keep the N best and the input's node. Returns the twins merged. */
+static size_t beam_select(BeamVec *pool, size_t N) {
+    if (!pool->n) return 0;
+    qsort(pool->v, pool->n, sizeof(BeamNode), cmp_beam_hash);
+    size_t u = 0;
+    for (size_t i = 0; i < pool->n; i++) {
+        if (u && pool->v[u-1].hash == pool->v[i].hash) { pool->v[u-1].on_input |= pool->v[i].on_input; continue; }
+        pool->v[u++] = pool->v[i];
+    }
+    const size_t merged = pool->n - u;
+    pool->n = u;
+    qsort(pool->v, pool->n, sizeof(BeamNode), cmp_beam_key);
+    if (pool->n > N) {
+        RH->beam_dropped = true;
+        size_t keep = N;
+        for (size_t i = N; i < pool->n; i++) if (pool->v[i].on_input) { pool->v[keep++] = pool->v[i]; break; }
+        pool->n = keep;
+    }
+    return merged;
+}
+
+/* Append ctx w's children of one expansion to the pool, in order. */
+static void beam_take(BeamVec *pool, const BeamVec *kids, size_t from, size_t to, uint32_t *order,
+                      size_t N, size_t *merged) {
+    for (size_t i = from; i < to; i++) {
+        BeamNode k = kids->v[i];
+        k.order = (*order)++;
+        bvec_push(pool, &k);
+        if (pool->n >= 4 * N) *merged += beam_select(pool, N);
+    }
+}
+
+/* A worker's counters into the master's. */
+static void beam_merge_ctx(Rh *m, const Rh *w) {
+    uint64_t dn = w->nodes - w->nodes_flushed;
+    #pragma omp atomic
+    g_nodes_all += dn;
+    #pragma omp critical(split_merge)
+    {
+        m->nodes += w->nodes; m->nodes_flushed += w->nodes;
+        for (int r = 0; r < NRD; r++) { m->ct.strips[r] += w->ct.strips[r]; m->ct.done[r] += w->ct.done[r]; }
+    }
+}
+
+/* What one beam did, for the [trim] line. */
+typedef struct {
+    size_t completions;                 /* round-3 completions handed to round 4 */
+    uint64_t children;                  /* boards pushed over all layers */
+    int round, level;                   /* the deepest layer kept */
+} BeamSum;
+
+/* One beam of width N from the cut board (saved in m->cut). */
+static BeamSum beam_run(size_t N) {
+    Rh *const m = RH;
+    const int W = chain_w(), hi = PUZZLE_SIDE - 1 - W;
+    BeamSum sum = { 0, 0, 1, W };
+    BeamVec log = { NULL, 0, 0 }, pool = { NULL, 0, 0 };
+    m->beam_on = true;
+    m->blog = NULL;
+    m->kids.n = 0;
+    beam_expand(-1);
+    uint32_t order = 0; size_t merged = 0;
+    beam_take(&pool, &m->kids, 0, m->kids.n, &order, N, &merged);
+    sum.children = m->kids.n;
+    const bool split = g_split && g_nthreads > 1;
+    for (;;) {
+        beam_select(&pool, N);
+        const size_t l0 = log.n;
+        for (size_t i = 0; i < pool.n; i++) bvec_push(&log, &pool.v[i]);
+        const size_t l1 = log.n;
+        pool.n = 0; order = 0;
+        if (l1 == l0) break;
+        sum.round = log.v[l0].round; sum.level = log.v[l0].level;
+        if (m->stop_now) {
+            /* out of time: the deepest layer reached is the result, best keys first */
+            m->beam_on = false;
+            for (size_t i = l0; i < l1 && i < l0 + g_tie_pool; i++) { beam_replay(log.v, (int32_t)i); offer_board(); }
+            break;
+        }
+        const bool final = log.v[l0].round == 3 && log.v[l0].level == hi;
+        m->blog = log.v;
+        if (final) {
+            /* round 4 from every round-3 completion, best key first */
+            sum.completions = l1 - l0;
+            m->beam_on = false;
+            if (!split) {
+                for (size_t i = l0; i < l1 && !budget_spent(); i++) { beam_replay(log.v, (int32_t)i); strip_done(3); }
+            } else {
+                #pragma omp parallel num_threads(g_nthreads)
+                {
+                    Rh *w = g_wctx[omp_get_thread_num()];
+                    ctx_fork(w, m, 1);
+                    RH = w;
+                    #pragma omp for schedule(dynamic, 1)
+                    for (size_t i = l0; i < l1; i++) {
+                        if (w->stop_now) continue;
+                        beam_replay(log.v, (int32_t)i);
+                        strip_done(3);
+                    }
+                    beam_merge_ctx(m, w);
+                    RH = NULL;
+                }
+                RH = m;
+            }
+            break;
+        }
+        if (!split) {
+            for (size_t i = l0; i < l1 && !m->stop_now; i++) {
+                m->kids.n = 0;
+                beam_expand((int32_t)i);
+                beam_take(&pool, &m->kids, 0, m->kids.n, &order, N, &merged);
+                sum.children += m->kids.n;
+            }
+        } else {
+            /* a chunk of nodes at a time over the workers, each node's children
+               kept in place, then taken in node order */
+            const size_t chunk = (size_t)g_nthreads * 64;
+            size_t *at = xmalloc(chunk * sizeof *at), *cnt = xmalloc(chunk * sizeof *cnt);
+            int *who = xmalloc(chunk * sizeof *who);
+            for (size_t c0 = l0; c0 < l1 && !m->stop_now; c0 += chunk) {
+                const size_t c1 = c0 + chunk < l1 ? c0 + chunk : l1;
+                #pragma omp parallel num_threads(g_nthreads)
+                {
+                    Rh *w = g_wctx[omp_get_thread_num()];
+                    ctx_fork(w, m, 1);
+                    w->beam_on = true;
+                    RH = w;
+                    #pragma omp for schedule(dynamic, 1)
+                    for (size_t i = c0; i < c1; i++) {
+                        const size_t k0 = w->kids.n;
+                        if (!w->stop_now) beam_expand((int32_t)i);
+                        at[i - c0] = k0; cnt[i - c0] = w->kids.n - k0; who[i - c0] = omp_get_thread_num();
+                    }
+                    beam_merge_ctx(m, w);
+                    RH = NULL;
+                }
+                RH = m;
+                if (m->sh->stop) m->stop_now = true;
+                for (size_t i = c0; i < c1; i++) {
+                    const BeamVec *kv = &g_wctx[who[i - c0]]->kids;
+                    beam_take(&pool, kv, at[i - c0], at[i - c0] + cnt[i - c0], &order, N, &merged);
+                    sum.children += cnt[i - c0];
+                }
+            }
+            free(at); free(cnt); free(who);
+        }
+    }
+    m->beam_on = false;
+    m->blog = NULL;
+    if (m->sh->stop) m->stop_now = true;
+    free(log.v); free(pool.v);
+    return sum;
+}
+
+static const char *const k_trim_stop[5] = { "flat", "exact", "complete", "time", "widest" };
+
+/* --trim: one beam of width o_trim, or (bare --trim) beams of growing width
+   until two add no piece, one drops nothing (it was exact), round 4 completes,
+   the time runs out or TRIM_MAX is done. A later width keeps only boards
+   deeper than the best so far: the result and its ties come from the width
+   that reached it. */
+static void trim_run(void) {
+    Rh *const m = RH;
+    RhShared *const sh = m->sh;
+    const bool autow = o_trim == TRIM_AUTO;
+    board_save(&m->cut);
+    m->trim_at = 0; m->trim_stop = -1;
+    int flat = 0;
+    for (uint32_t N = autow ? TRIM_FIRST : o_trim; ; N = N % 3 ? N * 3 : N / 3 * 10) {
+        const int before = sh->best_depth;
+        const double t0 = omp_get_wtime();
+        m->beam_dropped = false;
+        BeamSum b = beam_run(N);
+        const bool deeper = sh->best_depth > before;
+        if (deeper) { m->trim_at = N; flat = 0; } else flat++;
+        int stop = !autow ? -1 : m->stop_now ? 3 : m->ct.done[4] ? 2 : !m->beam_dropped ? 1 :
+                   flat >= 2 ? 0 : N >= TRIM_MAX ? 4 : -1;
+        if (g_verbose) {
+            char c[32], at[48];
+            if (b.completions) snprintf(at, sizeof at, "completions=%zu", b.completions);
+            else snprintf(at, sizeof at, "died_at=round%d/level%d", b.round, b.level);
+            printf("[trim] line=%u N=%u %s children=%s pieces=%d%s sec=%.1f", m->line_id, N, at,
+                   fmt_cnt(c, sizeof c, b.children), sh->best_depth, deeper ? "" : " (no gain)",
+                   omp_get_wtime() - t0);
+            if (stop >= 0) printf(" stop=%s", k_trim_stop[stop]);
+            printf("\n");
+        }
+        if (!autow || stop >= 0) { m->trim_stop = stop; break; }
+        /* the next width keeps only deeper boards */
+        __atomic_store_n(&sh->bound, (uint64_t)(sh->best_depth + 2), __ATOMIC_RELAXED);
+    }
+    board_load(&m->cut);
 }
 
 /* -- Greedy break fill (--breaks) ------------------------------------------ */
@@ -2113,15 +2896,13 @@ static uint64_t core_hash(void) {
 }
 
 /* Cells retained before the spiral starts, in frame coordinates. Rounds 1..3
-   keep the nested core. Round 4 keeps a centered core, the complete wall column
-   for side 1, and the W-piece bottom-right anchor chain. */
+   keep the nested core; 4 rounds keep the centred core, plus the base (frame
+   row 0, columns 16-W..15) under --keep_base. */
 static bool cell_kept(int r, int c, int W) {
     if (RH->rounds == 4) {
         int hi = PUZZLE_SIDE - 1 - W;
-        bool core = r >= W && r <= hi && c >= W && c <= hi;
-        bool wall = c == hi;
-        bool anchor = r == 0 && c >= PUZZLE_SIDE - W;
-        return core || wall || anchor;
+        if (RH->base_ok && r == 0 && c > hi) return true;
+        return r >= W && r <= hi && c >= W && c <= hi;
     }
     bool keep = c <= PUZZLE_SIDE-1-W;
     if (RH->rounds >= 2) keep = keep && r <= PUZZLE_SIDE-1-W;
@@ -2150,19 +2931,14 @@ static void kept_text(int W, char *out, size_t n) {
     int r0 = PUZZLE_SIDE, r1 = -1, c0 = PUZZLE_SIDE, c1 = -1;
     for (int r = 0; r < PUZZLE_SIDE; r++)
         for (int c = 0; c < PUZZLE_SIDE; c++) {
-            if (RH->rounds == 4 ? !(r >= W && r <= PUZZLE_SIDE-1-W && c >= W && c <= PUZZLE_SIDE-1-W)
-                                : !cell_kept(r, c, W)) continue;
+            if (!cell_kept(r, c, W)) continue;
             int ar, ac; frame_to_input(r, c, RH->rot_applied, &ar, &ac);
             if (ar < r0) r0 = ar;
             if (ar > r1) r1 = ar;
             if (ac < c0) c0 = ac;
             if (ac > c1) c1 = ac;
         }
-    if (RH->rounds == 4)
-        snprintf(out, n, "rows %d..%d x cols %d..%d, plus one full wall line and a %d-piece corner anchor",
-                 r0, r1, c0, c1, W);
-    else
-        snprintf(out, n, "rows %d..%d x cols %d..%d", r0, r1, c0, c1);
+    snprintf(out, n, "rows %d..%d x cols %d..%d", r0, r1, c0, c1);
 }
 
 static bool piece_seats(const Oriented *o, int r, int c) {
@@ -2208,45 +2984,8 @@ static bool retained_for_hold_check(int r, int c, int W) {
     return cell_kept(r,c,W) || RH->hold_mask[r][c];
 }
 
-/* --rounds 4: round 4 already ends on fixed pieces (the wall line, then round
-   1's strip). Mark, in initial-frame cells, the complete levels just before
-   them, so they join that fixed end. Returns the cells marked. */
-static int hold4_mark(int W, bool mark[PUZZLE_SIDE][PUZZLE_SIDE]) {
-    int lr[PUZZLE_SIDE][MAX_W], lc[PUZZLE_SIDE][MAX_W], n[PUZZLE_SIDE] = {0};
-    for (int r = 0; r < PUZZLE_SIDE; r++)
-        for (int c = 0; c < PUZZLE_SIDE; c++) {
-            int R, C;
-            turn_cell_cw(r, c, 3, &R, &C);
-            if (C < PUZZLE_SIDE-W || n[R] >= MAX_W) continue;
-            lr[R][n[R]] = r; lc[R][n[R]++] = c;
-        }
-    int R = PUZZLE_SIDE-1, kept = 0;
-    for (; R >= 1; R--) {                     /* the fixed end: kept or round 1's */
-        bool fixed = true;
-        for (int k = 0; k < n[R]; k++)
-            if (!cell_kept(lr[R][k], lc[R][k], W) && lc[R][k] < PUZZLE_SIDE-W) fixed = false;
-        if (!fixed) break;
-    }
-    for (; R >= 1; R--) {                     /* complete levels before it */
-        bool full = n[R] == W;
-        for (int k = 0; k < n[R] && full; k++) full = RH->has[lr[R][k]][lc[R][k]];
-        /* never on an earlier round's strip or wall line, which would move
-           that round's end */
-        for (int k = 0; k < n[R] && full; k++)
-            for (int t = 0; t < 3 && full; t++) {
-                int R2, C2;
-                turn_cell_cw(lr[R][k], lc[R][k], t, &R2, &C2);
-                if (C2 >= PUZZLE_SIDE-1-W) full = false;
-            }
-        if (!full) break;
-        for (int k = 0; k < n[R]; k++) { mark[lr[R][k]][lc[R][k]] = true; kept++; }
-    }
-    return kept;
-}
-
-/* Select and validate the held cells of the final side: with rounds 1..3 the
-   occupied cells of its far half (the seam is intentionally open), with
-   --rounds 4 its complete levels before the fixed end (hold4_mark). */
+/* Select and validate the held cells of the final side (rounds 1..3): the
+   occupied cells of its far half; the seam is intentionally open. */
 static void hold_band_prepare(void) {
     Rh *rh = RH;
     memset(rh->hold_mask, 0, sizeof rh->hold_mask);
@@ -2258,13 +2997,10 @@ static void hold_band_prepare(void) {
     if (!rh->hold_band) return;
     const char *fs = side_text(g_reverse, rh->rotate, rh->rounds);
 
-    bool held4[PUZZLE_SIDE][PUZZLE_SIDE];
-    memset(held4, 0, sizeof held4);
-    if (rh->rounds == 4) hold4_mark(rh->W, held4);
     int hr0=PUZZLE_SIDE, hr1=-1, hc0=PUZZLE_SIDE, hc1=-1;
     for (int r = 0; r < PUZZLE_SIDE; r++)
         for (int c = 0; c < PUZZLE_SIDE; c++) {
-            int half = rh->rounds == 4 ? (held4[r][c] ? 1 : -1) : hold_half(r,c,rh->W);
+            int half = hold_half(r,c,rh->W);
             if (half == 0 && rh->has[r][c]) rh->hold_near_occupied++;
             if (half == 1 && rh->has[r][c]) {
                 rh->hold_mask[r][c] = true;
@@ -2284,11 +3020,7 @@ static void hold_band_prepare(void) {
             }
         }
     if (!rh->hold_kept) {
-        if (rh->rounds == 4)
-            snprintf(rh->hold_reason, sizeof rh->hold_reason,
-                     "no complete level before the fixed end of %s", fs);
-        else
-            snprintf(rh->hold_reason, sizeof rh->hold_reason, "no pieces in the far half of %s", fs);
+        snprintf(rh->hold_reason, sizeof rh->hold_reason, "no pieces in the far half of %s", fs);
         if (g_verbose)
             printf("[hold] line=%u status=EMPTY side=%s near_half_occupied=%d\n",
                    rh->line_id, fs, rh->hold_near_occupied);
@@ -2331,9 +3063,8 @@ static void hold_band_prepare(void) {
     rh->hold_report = HOLD_REPORT_ACTIVE;
     if (g_verbose)
         printf("[hold] line=%u status=ACTIVE side=%s kept=%d box=%d..%d,%d..%d "
-               "near_half_occupied=%d seam=%s\n",
-               rh->line_id, fs, rh->hold_kept, hr0,hr1,hc0,hc1,rh->hold_near_occupied,
-               rh->rounds == 4 ? "fixed" : "open");
+               "near_half_occupied=%d seam=open\n",
+               rh->line_id, fs, rh->hold_kept, hr0,hr1,hc0,hc1,rh->hold_near_occupied);
 }
 
 /* Load one board into the frame under this context's configuration, apply the
@@ -2402,6 +3133,7 @@ static bool load_and_cut(uint32_t line, const char *input_id,
     /* Width. An explicit --strip_width is validated as given; 0 takes the
        narrowest usable one, which keeps the most proven structure. */
     char why[160] = "", kept[160];
+    rh->base_ok = false;
     if (forced_W) {
         rh->W = forced_W;
         if (!core_usable(rh->W, why, sizeof why)) {
@@ -2424,6 +3156,17 @@ static bool load_and_cut(uint32_t line, const char *input_id,
             return false;
         }
         rh->W = chosen;
+    }
+
+    /* --keep_base: the W pieces at the bottom of round 1's strip, when they
+       are all there, seated and matched among themselves. */
+    if (o_keep_base && rh->rounds == 4) {
+        bool ok = true;
+        for (int c = PUZZLE_SIDE - rh->W; c < PUZZLE_SIDE && ok; c++) {
+            ok = rh->has[0][c] && piece_seats(&rh->grid[0][c], 0, c);
+            if (ok && c + 1 < PUZZLE_SIDE) ok = rh->has[0][c+1] && rh->grid[0][c].right == rh->grid[0][c+1].left;
+        }
+        rh->base_ok = ok;
     }
 
     hold_band_prepare();
@@ -2468,15 +3211,10 @@ static bool load_and_cut(uint32_t line, const char *input_id,
 
     rh->n_placed = 0;
     memset(rh->placed, 0, sizeof rh->placed);
-    memset(rh->db_reusable, 0, sizeof rh->db_reusable);
     for (int c = 0; c < NUM_COLORS_TOTAL; c++) rh->avail[c] = 0;
     for (int r = 0; r < PUZZLE_SIDE; r++)
         for (int c = 0; c < PUZZLE_SIDE; c++)
-            if (rh->has[r][c]) {
-                used_set(rh->placed, rh->grid[r][c].piece_id); rh->n_placed++;
-                if (rh->rounds == 4 && r == 0 && c >= PUZZLE_SIDE-rh->W)
-                    used_set(rh->db_reusable, rh->grid[r][c].piece_id);
-            }
+            if (rh->has[r][c]) { used_set(rh->placed, rh->grid[r][c].piece_id); rh->n_placed++; }
     memcpy(rh->base_used, rh->placed, sizeof rh->base_used);
     rh->base_kept = rh->n_placed;
     for (int pid = 0; pid < NUM_PIECES; pid++) {
@@ -2489,6 +3227,13 @@ static bool load_and_cut(uint32_t line, const char *input_id,
                  "fewer than W=%d cells are free after the cut", rh->W);
         return false;
     }
+    rh->track_S = rh->rounds == 4;
+    if (rh->track_S) s_init();
+    rh->zob = 0;
+    for (int pid = 0; pid < NUM_PIECES; pid++) if (used_test(rh->placed, (uint16_t)pid)) rh->zob ^= g_zob[pid];
+    for (int c = 0; c < NUM_PIECES; c++) rh->input_at[c] = -1;
+    for (int pid = 0; pid < NUM_PIECES; pid++)
+        if (rh->input_snap.pos[pid] != 999) rh->input_at[rh->input_snap.pos[pid]] = (int16_t)pid;
     return true;
 }
 
@@ -2815,6 +3560,19 @@ static void result_is_cur(Job *j) {
     j->ties[0] = j->cur; j->n_ties = 1; j->ties_are_cur = true;
 }
 
+/* --rounds 4: per level, room for one database cell's records. */
+static void ord_reserve(Rh *rh) {
+    if (rh->rounds != 4) return;
+    const size_t per = (size_t)rh->db->max_cell_n + 1, need = (size_t)NLV * per;
+    if (rh->ord_cap < need) {
+        free(rh->ord); free(rh->ord_reach);
+        rh->ord = xmalloc(need * sizeof(uint32_t));
+        rh->ord_reach = xmalloc(need);
+        rh->ord_cap = need;
+    }
+    rh->ord_per = per;
+}
+
 /* One search, on the calling thread's context. */
 static void run_job_pass(Job *j) {
     Rh *rh = RH;
@@ -2837,26 +3595,14 @@ static void run_job_pass(Job *j) {
     }
 
     /* Configuration: pass 1 as asked; later passes reverse the spiral, keep the
-       final side, and take 4 rounds when that shape is complete. */
+       final side and hold its far half. */
     int pos[NUM_PIECES], rot[NUM_PIECES];
     ub_arrays(&j->cur, pos, rot);
     const int F = side_index(o_reverse, o_rotate, o_rounds);
-    char why4[512] = "";
-    bool ok = false;
-    if (pass == 1) {
-        rh->rounds = o_rounds; rh->rotate = o_rotate; rh->hold_band = o_hold_band;
-        ok = load_and_cut(L->line, L->id, pos, rot, o_W);
-    } else {
-        if (o_rounds >= 3) {
-            rh->rounds = 4; rh->rotate = rotate_for(g_reverse, 4, F); rh->hold_band = o_hold_band;
-            ok = load_and_cut(L->line, L->id, pos, rot, o_W);
-            if (!ok) snprintf(why4, sizeof why4, "%s", rh->board_reason);
-        }
-        if (!ok && o_rounds < 4) {
-            rh->rounds = o_rounds; rh->rotate = rotate_for(g_reverse, o_rounds, F); rh->hold_band = true;
-            ok = load_and_cut(L->line, L->id, pos, rot, o_W);
-        }
-    }
+    rh->rounds = o_rounds;
+    if (pass == 1) { rh->rotate = o_rotate; rh->hold_band = o_hold_band; }
+    else           { rh->rotate = rotate_for(g_reverse, o_rounds, F); rh->hold_band = true; }
+    bool ok = load_and_cut(L->line, L->id, pos, rot, o_W);
     if (!ok) {
         #pragma omp critical(report)
         {
@@ -2896,21 +3642,13 @@ static void run_job_pass(Job *j) {
         #pragma omp atomic
         g_stats.searched++;
     } else {
-        if (rh->rounds == 4) {
-            #pragma omp atomic
-            g_stats.rounds4++;
-        } else {
-            #pragma omp atomic
-            g_stats.hold_passes++;
-        }
+        #pragma omp atomic
+        g_stats.hold_passes++;
     }
-    if (g_verbose && why4[0])
-        printf("[pass] line=%u pass=%d%s%s rounds=4 unusable (%s); rounds=%d with --hold_band\n",
-               L->line, pass, j->path[0] ? " branch=" : "", j->path, why4, rh->rounds);
 
     /* The database: every piece but the kept ones, reused while that set holds. */
     uint64_t ex[4];
-    for (int k = 0; k < 4; k++) ex[k] = rh->placed[k] & ~rh->db_reusable[k];
+    memcpy(ex, rh->placed, sizeof ex);
     /* A later pass's searches from one search's results (a family) keep nearly
        the same pieces: one database excluding the pieces they all keep is
        built per family and thread, and each search filters it. */
@@ -2952,8 +3690,9 @@ static void run_job_pass(Job *j) {
     uint64_t evals0 = 0;
     for (int r = 1; r <= MAX_ROUNDS; r++) evals0 += rh->rd[r].oc.evals;
     const int start_placed = j->cur.placed;
+    if (rh->rounds == 4) { tails_prepare(); ord_reserve(rh); }
     sh->t_config = omp_get_wtime();
-    if (!run_stopped()) run_round(1);
+    if (!run_stopped()) { if (o_trim && rh->rounds == 4) trim_run(); else run_round(1); }
     else { sh->truncated = true; }
     double sec = omp_get_wtime() - sh->t_config;
     {
@@ -3009,6 +3748,11 @@ static void run_job_pass(Job *j) {
     j->leaf = pass >= o_passes || j->no_gain >= 2 || status == ST_STOPPED || !j->n_ties;
     char sp[64]; spiral_text(g_reverse, rh->rotate, rh->rounds, true, sp, sizeof sp);
     char hold[32] = "";
+    if (o_keep_base) snprintf(hold, sizeof hold, " base=%s", rh->base_ok ? "kept" : "free");
+    if (o_trim == TRIM_AUTO && rh->trim_at) {
+        size_t n = strlen(hold);
+        snprintf(hold + n, sizeof hold - n, " trim=%u", rh->trim_at);
+    }
     if (rh->hold_band)
         snprintf(hold, sizeof hold, " hold=%s", rh->hold_report == HOLD_REPORT_ACTIVE ? "" :
                  rh->hold_report == HOLD_REPORT_FALLBACK ? "fallback" : "empty");
@@ -3052,6 +3796,12 @@ static void run_job_pass(Job *j) {
         else if (status == ST_BUDGET) g_stats.budget++;
         else g_stats.stopped++;
         if (stuck) g_stats.stuck_round[stuck]++;
+        if (o_trim == TRIM_AUTO && rh->trim_at) {
+            int k = 0;
+            for (uint32_t w = TRIM_FIRST; w < rh->trim_at && k < TRIM_STEPS - 1; w = w % 3 ? w * 3 : w / 3 * 10) k++;
+            g_stats.trim_at[k]++;
+            if (rh->trim_stop >= 0) g_stats.trim_stop[rh->trim_stop]++;
+        }
         g_boards_done++;
     }
     if (j->leaf) write_job(j, true);
@@ -4377,8 +5127,8 @@ static void print_summary(double wall) {
     printf("[sum] searches: %u done, %u out of time (--time_limit), %u stopped",
            g_stats.done, g_stats.budget, g_stats.stopped);
     if (o_passes > 1)
-        printf("; later passes: %u with 4 rounds, %u with --hold_band, %u unusable, %u duplicate",
-               g_stats.rounds4, g_stats.hold_passes, g_stats.later_skip, g_stats.later_dup);
+        printf("; later passes: %u with --hold_band, %u unusable, %u duplicate",
+               g_stats.hold_passes, g_stats.later_skip, g_stats.later_dup);
     printf("\n");
     if (o_passes > 1) {
         uint32_t per[MAX_PASSES + 1] = { 0 };
@@ -4407,6 +5157,15 @@ static void print_summary(double wall) {
     if (any_stuck) {
         printf("[sum] searches that never completed round:");
         for (int r = 1; r < NRD; r++) if (g_stats.stuck_round[r]) printf(" %d:%u", r, g_stats.stuck_round[r]);
+        printf("\n");
+    }
+    if (o_trim == TRIM_AUTO && g_stats.searched) {
+        printf("[sum] --trim widths that found the results:");
+        uint32_t w = TRIM_FIRST;
+        for (int k = 0; k < TRIM_STEPS; k++, w = w % 3 ? w * 3 : w / 3 * 10)
+            if (g_stats.trim_at[k]) printf(" %u:%u", w, g_stats.trim_at[k]);
+        printf("; widening stopped:");
+        for (int k = 0; k < 5; k++) if (g_stats.trim_stop[k]) printf(" %s %u", k_trim_stop[k], g_stats.trim_stop[k]);
         printf("\n");
     }
     printf("[sum] databases: %u built, %u filtered from %u shared by a family, %u reused\n",
@@ -4441,23 +5200,33 @@ static const char *k_usage =
 "  bin/E555_roundhouse seed.txt boards.csv output.csv [options]\n"
 "\n"
 "GEOMETRY\n"
-"  --rounds N             1..4 sides searched, one per rotation (default 3)\n"
+"  --rounds N             1..4 sides searched, one per rotation (default 3);\n"
+"                         4 keeps only the centred core (rows and columns\n"
+"                         W..15-W) and re-tiles the whole ring around it\n"
 "  --strip_width W        2..5; 0 takes the narrowest usable W (default 4)\n"
 "  --rotate K             -3..3 quarter-turns before the cut (default 1)\n"
 "  --ccw | --cw           spiral direction of pass 1 (default CCW)\n"
 "  --hold_band            rounds 1..3: keep the occupied far half of the final\n"
-"                         side and search the near half up to it; 4 rounds:\n"
-"                         keep the complete levels before its fixed end\n"
+"                         side and search the near half up to it\n"
+"  --keep_base            4 rounds: also keep the W pieces at the bottom of\n"
+"                         round 1's strip (W-1 edges and the corner) when they\n"
+"                         are all there and matched; round 1 grows from them\n"
+"                         and round 4 ends on them (else the board starts open)\n"
 "  --stop_row R           end the final side at frame level R (0..15)\n"
 "  --BL/--BR/--TL/--TR P  pin an input-board corner piece\n"
 "\n"
 "SEARCH\n"
-"  --passes N             passes (default 1). Each later pass\n"
+"  --passes N             passes (default 1; rounds 1..3). Each later pass\n"
 "                         searches again from every tie of the pass before (up\n"
 "                         to ties^N boards per input), reverses the spiral and\n"
-"                         keeps the final side: 4 rounds when that shape is\n"
-"                         complete (with --rounds 3), else the same rounds with\n"
-"                         --hold_band. A branch stops after 2 passes without gain\n"
+"                         keeps the final side, with --hold_band. A branch stops\n"
+"                         after 2 passes without gain\n"
+"  --trim [N]             4 rounds: a beam through rounds 1..3 keeping the N\n"
+"                         best boards per level by closure key (and the\n"
+"                         input's own path), then round 4 exactly from each\n"
+"                         round-3 completion (default: exhaustive). Without N,\n"
+"                         widths 100, 300, 1000, .. 100000 in turn until two\n"
+"                         add no piece, one was exact or --time_limit ends\n"
 "  --ties N               boards kept per search at its deepest reach (default\n"
 "                         1): the first found, then each time the one farthest\n"
 "                         (most pieces placed differently) from those kept\n"
@@ -4544,7 +5313,8 @@ static void reject_removed_flag(const char *a) {
    removed flags above, so the flag check reads only the parser's literals. */
 static bool strip_only_flag(const char *a) {
     static const char *strip[] = { "--rounds", "--passes", "--ties", "--tie_depth", "--hold_band",
-                                   "--stop_row", "--BL", "--BR", "--TL", "--TR", "--emit_any", NULL };
+                                   "--stop_row", "--BL", "--BR", "--TL", "--TR", "--emit_any",
+                                   "--keep_base", "--trim", NULL };
     for (int k = 0; strip[k]; k++) if (!strcmp(a, strip[k])) return true;
     return false;
 }
@@ -4568,6 +5338,9 @@ static void print_cmd(const char *a0, const char *seed_path, const char *csv_pat
         return;
     }
     if (o_hold_band) printf(" --hold_band");
+    if (o_keep_base) printf(" --keep_base");
+    if (o_trim == TRIM_AUTO) printf(" --trim");
+    else if (o_trim) printf(" --trim %u", o_trim);
     if (o_emit_any) printf(" --emit_any");
     if (g_verbose) printf(" --verbose");
     if (g_print_cmd) printf(" --print_cmd");
@@ -4677,6 +5450,11 @@ int main(int argc, char **argv) {
         else if (!strcmp(a, "--ccw")) o_reverse = false;
         else if (!strcmp(a, "--stop_row") && i+1 < argc) g_stop_level = cli_int(a, argv[++i]);
         else if (!strcmp(a, "--hold_band")) o_hold_band = true;
+        else if (!strcmp(a, "--keep_base")) o_keep_base = true;
+        else if (!strcmp(a, "--trim")) {
+            o_trim = TRIM_AUTO;
+            if (i+1 < argc && isdigit((unsigned char)argv[i+1][0])) o_trim = cli_u32(a, argv[++i]);
+        }
         else if (!strcmp(a, "--emit_any")) o_emit_any = true;
         else if (!strcmp(a, "--columns")) {
             o_columns = true;
@@ -4729,6 +5507,14 @@ int main(int argc, char **argv) {
     if (g_stop_level < -1 || g_stop_level > 15) fatal("--stop_row must be 0..15");
     if (o_hold_band && g_stop_level >= 0)
         fatal("--hold_band already fixes the final-side endpoint; remove --stop_row");
+    if (o_rounds == 4 && o_hold_band)
+        fatal("--hold_band is for --rounds 1..3: with 4 rounds only the core is kept, and holding "
+              "part of the final side would fix where round 1 starts again");
+    if (o_keep_base && o_rounds != 4) fatal("--keep_base needs --rounds 4");
+    if (o_trim && o_rounds != 4) fatal("--trim needs --rounds 4");
+    if (o_rounds == 4 && o_passes > 1)
+        fatal("--passes is for --rounds 1..3 (later passes hold the final side's far half); "
+              "with --rounds 4 run one pass");
     if (o_passes > 1 && g_stop_level >= 0)
         fatal("--passes holds the final side's far half in later passes, which already fixes "
               "its endpoint; remove --stop_row");
@@ -4783,14 +5569,25 @@ int main(int argc, char **argv) {
         printf("[cfg] pass 1: %s; rounds=%d rotate=%d W=%s hold=%s stop_row=", sp, o_rounds,
                o_rotate == 3 ? -1 : o_rotate, wtxt, o_hold_band ? "on" : "off");
         if (g_stop_level >= 0) printf("%d\n", g_stop_level); else printf("none (deepest reach)\n");
+        if (o_rounds == 4)
+            printf("[cfg] 4 rounds: only the centred core is kept%s; round 1 starts from every record "
+                   "beside its corner%s, rounds 1 and 2 end only where the next round can turn its corner\n",
+                   o_keep_base ? " (and round 1's base where the board has it)" : "",
+                   o_keep_base ? " (or on the base)" : "");
+        if (o_trim == TRIM_AUTO)
+            printf("[cfg] trim=auto: rounds 1..3 are beams of width %d, %d, %d, .. %d by closure key, "
+                   "with the input's path, round 4 exact from each round-3 completion; the widths "
+                   "stop when two add no piece or one was exact\n", TRIM_FIRST, 3 * TRIM_FIRST,
+                   10 * TRIM_FIRST, TRIM_MAX);
+        else if (o_trim)
+            printf("[cfg] trim=%u: rounds 1..3 are a beam keeping the %u best boards per level by "
+                   "closure key, and the input's path; round 4 is exact from each round-3 completion\n",
+                   o_trim, o_trim);
         if (o_passes > 1)
             printf("[cfg] passes=%d: each later pass searches again from every tie of the pass before "
-                   "(up to ties^passes boards per input), reverses the spiral and ends on %s again (%s); "
-                   "a branch stops after 2 passes without a gain\n",
-                   o_passes, side_text(o_reverse, o_rotate, o_rounds),
-                   o_rounds == 4 ? "4 rounds" : o_rounds == 3
-                       ? "4 rounds when that shape is complete, else 3 rounds with --hold_band"
-                       : "the same rounds with --hold_band");
+                   "(up to ties^passes boards per input), reverses the spiral and ends on %s again "
+                   "(the same rounds with --hold_band); a branch stops after 2 passes without a gain\n",
+                   o_passes, side_text(o_reverse, o_rotate, o_rounds));
         printf("[cfg] ties=%u per search, the most different of up to %u sampled; tie_depth=%u breaks=%d time_limit=",
                g_ties, g_tie_pool, g_tie_depth, g_max_breaks);
         if (g_config_time_sec > 0) printf("%gs per search", g_config_time_sec); else printf("none");
@@ -4808,6 +5605,8 @@ int main(int argc, char **argv) {
     fflush(stdout);
 
     g_free_edges = true;
+    lf_init();
+    zob_init();
     load_seed_and_catalog(seed_path);
     seed_save();
     build_inner_color_totals();

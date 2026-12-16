@@ -107,10 +107,10 @@ ALL_STEPS=(
     "finalizer_top_lock|extra|finalizer|a clean border locks its top rows (--keep_ring: its ring); --backtrack_row and --end_dive reach the solution"
     "roundhouse_synth|core|roundhouse|REGRESSION: rebuilds the solution at strip widths 3 and 5"
     "roundhouse_two_rounds|extra|roundhouse|closes the board in two rounds, rotating between them"
-    "roundhouse_cache|extra|roundhouse|the oracle cache keeps every solution; --passes reverses and takes 4 rounds"
+    "roundhouse_cache|extra|roundhouse|4 rounds keep the known solution (open start, --keep_base, --trim; the beam alike at 1 and 4 threads); --passes reverses and holds"
     "roundhouse_legal|extra|roundhouse|every emitted board is break-free and frame-legal"
     "roundhouse_cw|extra|roundhouse|--cw mirrors the seed, so the spiral runs the other way round"
-    "roundhouse_hold_band|extra|roundhouse|--hold_band keeps the far half of the final side and searches the near half; with 4 rounds, the clean levels before its end; a search falling short writes its input (--emit_any: its result)"
+    "roundhouse_hold_band|extra|roundhouse|--hold_band keeps the far half of the final side and searches the near half (refused with 4 rounds); a search falling short writes its input (--emit_any: its result)"
     "roundhouse_columns|extra|roundhouse|--columns refills column windows from the bottom: skylines rebuilt to 480, rotated and mirrored, one listed window; --reflow writes every same-score re-tiling once"
     "backtracker_dives|extra|backtracker|greedy dives on the example board, plus an own-output round-trip"
     "backtracker_exhaustive|core|backtracker|exhaustive enumeration identical at 1 and 4 threads"
@@ -1868,24 +1868,43 @@ EOF
 # complete by then), and the ids carry the tie of each pass.
 step_roundhouse_cache() {
     rh_fixtures
+    # 4 rounds keep only the core: round 1 starts open (W=3), on the kept base
+    # (--keep_base), or as a beam that keeps the input's path (--trim 1, W=4;
+    # bare --trim: the first width completes round 4 and the widening stops).
     for dir in --ccw --cw; do
         for rot in 0 1 2 3; do
-            log="$OUT/roundhouse_r4_${dir#--}$rot.log"
-            bin/E555_roundhouse data/synth_seed.txt data/synth_solution_480.csv \
-                "$OUT/rh_r4_${dir#--}$rot.csv" --rounds 4 --strip_width 4 \
-                --rotate "$rot" "$dir" > "$log"
-            grep -q "pieces=256->256" "$log" || \
-                { grep "\[board\]" "$log"; fail "--rounds 4 $dir --rotate $rot lost the known solution"; }
+            for mode in "3" "3 --keep_base" "4 --keep_base --trim 1" "4 --trim"; do
+                tag="${dir#--}${rot}_$(echo "$mode" | tr -d ' -')"
+                log="$OUT/roundhouse_r4_$tag.log"
+                bin/E555_roundhouse data/synth_seed.txt data/synth_solution_480.csv \
+                    "$OUT/rh_r4_$tag.csv" --rounds 4 --strip_width $mode --rotate "$rot" "$dir" > "$log"
+                grep -q "pieces=256->256" "$log" || \
+                    { grep "\[board\]" "$log"; fail "--rounds 4 W=$mode $dir --rotate $rot lost the known solution"; }
+            done
         done
     done
-    echo "ok: --rounds 4 keeps the known solution at every rotation, both ways"
+    grep -q "trim=100 " "$OUT/roundhouse_r4_ccw0_4trim.log" && \
+        grep -q "^\[sum\] --trim widths that found the results: 100:1; widening stopped: complete 1$" \
+            "$OUT/roundhouse_r4_ccw0_4trim.log" || \
+        { grep "\[board\]\|\[sum\] --trim" "$OUT/roundhouse_r4_ccw0_4trim.log"; fail "bare --trim did not stop at width 100 on the solution"; }
+    echo "ok: --rounds 4 keeps the known solution at every rotation, both ways, with --keep_base and --trim"
+    # The beam is the same at any thread count (one board: split over 4).
+    for t in 1 4; do
+        bin/E555_roundhouse data/synth_seed.txt data/synth_solution_480.csv "$OUT/rh_trim$t.csv" \
+            --rounds 4 --strip_width 3 --rotate 1 --trim 3 --threads $t --verbose > "$OUT/roundhouse_trim$t.log"
+        grep -E "^\[trim\]|pieces=" "$OUT/roundhouse_trim$t.log" | sed 's/ ties=.*//; s/ sec=.*//' > "$OUT/roundhouse_trim$t.beam"
+    done
+    grep -q "^\[trim\] .* completions=" "$OUT/roundhouse_trim1.beam" || { cat "$OUT/roundhouse_trim1.log"; fail "--trim --verbose wrote no [trim] line"; }
+    cmp -s "$OUT/roundhouse_trim1.beam" "$OUT/roundhouse_trim4.beam" || \
+        { diff "$OUT/roundhouse_trim1.beam" "$OUT/roundhouse_trim4.beam" | head; fail "--trim differs between 1 and 4 threads"; }
+    echo "ok: --trim 3 keeps the same boards at 1 and 4 threads"
 
     comp="$OUT/rh_passes.csv"
     bin/E555_roundhouse data/synth_seed.txt "$OUT/rh_rows12.csv" "$comp" --rounds 3 \
         --strip_width 4 --rotate -1 --passes 2 --ties 4 > "$OUT/roundhouse_passes.log"
-    grep -qE "\[board\] .*pass=2( branch=[0-9-]+)? status=DONE .*spiral=CW:[A-Z]+>[A-Z]+>[A-Z]+>TOP " \
+    grep -qE "\[board\] .*pass=2( branch=[0-9-]+)? status=DONE .*spiral=CW:[A-Z]+>[A-Z]+>TOP W=4 hold=" \
         "$OUT/roundhouse_passes.log" || \
-        { grep "\[board\]" "$OUT/roundhouse_passes.log"; fail "pass 2 did not take 4 rounds ending on TOP"; }
+        { grep "\[board\]" "$OUT/roundhouse_passes.log"; fail "pass 2 did not hold 3 rounds ending on TOP"; }
     # Pass 2 starts one search from each of the 4 pass-1 ties (branch=4: the
     # fourth), and the summary counts the ties found to calibrate --ties.
     grep -qE "\[board\] .*pass=2 branch=4 status=(DONE|DUP)" "$OUT/roundhouse_passes.log" && \
@@ -2068,10 +2087,18 @@ EOF
         > "$OUT/roundhouse_hold_bad.log" 2>&1 && fail "--hold_band --stop_row was accepted"
     grep -q "already fixes the final-side endpoint" "$OUT/roundhouse_hold_bad.log" || \
         { cat "$OUT/roundhouse_hold_bad.log"; fail "the conflicting pair was not explained"; }
-    # 4 rounds: a top-gap board with clean columns 0..5 (--ccw --rotate 2: the
-    # wall is column 4, round 4 runs along the top towards it). Two gap pieces
-    # get swapped colours, so the top cannot complete; without the flag column
-    # 5 is freed and lost, with it column 5 joins the fixed end and stays.
+    # 4 rounds keep only the core: holding part of the final side, or later
+    # passes (which hold), would fix where round 1 starts again; refused, as
+    # are the 4-round flags without 4 rounds.
+    for bad in "--rounds 4 --hold_band:is for --rounds 1..3" "--rounds 4 --passes 2:with --rounds 4 run one pass" \
+               "--rounds 3 --trim 5:needs --rounds 4" "--rounds 3 --keep_base:needs --rounds 4"; do
+        bin/E555_roundhouse data/synth_seed.txt data/synth_solution_480.csv "$OUT/rh_refused.csv" \
+            ${bad%%:*} > "$OUT/roundhouse_refused.log" 2>&1 && fail "${bad%%:*} was accepted"
+        grep -q -- "${bad#*:}" "$OUT/roundhouse_refused.log" || \
+            { cat "$OUT/roundhouse_refused.log"; fail "${bad%%:*} was refused without its reason"; }
+    done
+    # A top-gap board with clean columns 0..5; two gap pieces get swapped
+    # colours, so the top cannot complete.
     python3 - data/synth_solution_480.csv data/synth_seed.txt "$OUT/rh_hold4.csv" "$OUT/rh_hold4_seed.txt" <<'EOF' || exit 1
 import sys
 src, seed, dst, dseed = sys.argv[1:5]
@@ -2085,27 +2112,6 @@ for x in (13 * 16 + 9, 14 * 16 + 12):
 open(dseed, "w").write("".join(" ".join(c) + "\n" for c in cells))
 keep = [x if x // 16 < 12 or x % 16 < 6 else 999 for x in pos]
 open(dst, "w").write("left6, 0, " + ", ".join(map(str, keep)) + ", " + ", ".join(rot) + "\n")
-EOF
-    for h in off on; do
-        bin/E555_roundhouse "$OUT/rh_hold4_seed.txt" "$OUT/rh_hold4.csv" "$OUT/rh_hold4_$h.csv" \
-            --rounds 4 --rotate 2 --ccw --verbose $([ $h = on ] && echo --hold_band) \
-            > "$OUT/roundhouse_hold4_$h.log" 2>&1
-    done
-    grep -qE "\[hold\].*status=ACTIVE.*kept=4 .*seam=fixed" "$OUT/roundhouse_hold4_on.log" || \
-        { cat "$OUT/roundhouse_hold4_on.log"; fail "--hold_band with 4 rounds did not hold column 5"; }
-    python3 - "$OUT/rh_hold4.csv" "$OUT/rh_hold4_off.csv" "$OUT/rh_hold4_on.csv" <<'EOF' || exit 1
-import sys
-def row(p):
-    l = [x for x in open(p) if x.strip() and not x.lstrip().startswith(("#", "%"))][0]
-    f = [t.strip() for t in l.split(",")]
-    return [int(x) for x in f[-512:-256]], f[-256:]
-(ip, ir), (fp, fr), (hp, hr) = row(sys.argv[1]), row(sys.argv[2]), row(sys.argv[3])
-col5 = [p for p in range(256) if ip[p] != 999 and ip[p] % 16 == 5 and ip[p] // 16 >= 12]
-assert any(fp[p] != ip[p] for p in col5), "without --hold_band column 5 survived: the fixture no longer shows the loss"
-assert all(hp[p] == ip[p] and hr[p] == ir[p] for p in col5), "--hold_band moved column 5"
-n = lambda a: sum(x != 999 for x in a)
-assert n(hp) >= n(fp), "holding column 5 placed fewer pieces (%d < %d)" % (n(hp), n(fp))
-print("ok: 4 rounds keep column 5 with --hold_band (%d pieces, %d without)" % (n(hp), n(fp)))
 EOF
     # The same board with --cw --rotate 0 --rounds 3 puts the gap on round 2,
     # which cannot complete: the search falls short. By default its input is
@@ -2132,7 +2138,7 @@ assert iid == "left6_0i" and ib == inp, "a search that fell short did not write 
 assert aid.startswith("left6_0d") and n(ab) < n(inp), "--emit_any did not write the shorter result"
 print("ok: a search that falls short writes its input (%d pieces); --emit_any its result (%d)" % (n(ib), n(ab)))
 EOF
-    echo "ok: held levels met, a damaged band falls back and still runs, --stop_row refused"
+    echo "ok: held levels met, a damaged band falls back and still runs, --stop_row and the 4-round conflicts refused"
 }
 
 # --columns slides a W-column window across the frame and refills it from the

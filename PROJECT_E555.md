@@ -2178,7 +2178,7 @@ so each round frees exactly what it will refill:
 | 1 | the right band, `16W` cells | 176 |
 | 2 | + the top band, `W(16-W)` | 121 |
 | 3 | + the left band, `W(16-W)`; all four corners and 54 of 60 border pieces re-searched | 66 |
-| 4 | a centred core, the wall column and a W-piece bottom-right anchor kept; all four sides traversed | -- |
+| 4 | everything but the centred core (rows and columns W..15-W): all four sides re-tiled | 36 |
 
 The last round's strip ends on a border chain closing row 15, so a successful run
 ends on a complete board. `--rounds 1` covering the whole empty region either
@@ -2196,15 +2196,41 @@ returns a complete board or proves none exists for that core and pool.
 frees no new region; it traverses each band the other way, a different search
 over the same cells.
 
-**`--hold_band` with 4 rounds.** The fourth side already ends on fixed pieces:
-the wall column, then round 1's strip. With the flag, the complete levels just
-before them (whole W-cell lines across the band, e.g. clean columns next to the
-wall column on a top-gap board) are kept as well and join that fixed end, so
-round 4 searches up to them and must match them to close. A level on an
-earlier round's strip or wall column is never held, since that would move
-that round's end. Without the flag those levels are freed, and round 4, which
-grows from its start, rarely reaches them again: on a top-gap board with 6
-clean left columns (`--ccw --rotate 2`, wall column 4) column 5 was lost.
+**4 rounds** keep only the core, `(16-2W)^2` cells (100 at W = 3), and re-tile
+the ring around it (156 cells at W = 3, 220 at W = 5). In each round's frame:
+
+- **Round 1** fills rows W..15-W beside the core. Its first level, next to
+  the core's corner, has no level below it (that band is round 4's), so it
+  starts **open**: every database record whose left colour is the core's,
+  whatever its bottom colours, that passes the search's filters, tried best
+  closure key first (the beamer's closure term, 5.5: `sum_c log((S_c-1)!!)`
+  over the free half-edges of each colour).
+- **Rounds 2 and 3** start at a corner with a border chain and end at the
+  core's far row.
+- **Round 4**, the final side, fills its whole band from a border chain and
+  closes the corner under round 1's first level. It tries the records that
+  reach deepest first, so the depth bound prunes from the start.
+- Rounds 1 and 2 end open, but the next round has to turn its corner. An end
+  is live only when some border chain and records through the next round's
+  first W-1 levels, walled by that end, reach a live state of that round
+  (piece-blind, memoised per end: the **corner oracle**).
+
+Rounds 1..3 must finish, so the search enumerates all their tilings: on the
+synthetic solution every rotation both ways returns it at W = 3 in about
+0.1 s, but on a real row-11 board at W = 4 round 2 completed ~500,000 times in
+a minute and round 3 never (the pieces run out). `--trim` (7.8) is the way
+past that. `--hold_band` and `--passes` above 1 are refused with 4 rounds.
+
+**`--keep_base`** (4 rounds) also keeps the input's W pieces on frame row 0,
+columns 16-W..15 (W-1 bottom edges and the bottom-right corner), when all are
+placed, seated and matched among themselves (`[board] ... base=kept`, else
+`base=free` and the open start). Round 1 then grows from them at level 1; its
+levels 1..W-1 have no wall (the cells left of them are round 4's) and take any
+inner left colour, and round 4 ends on the W x W block they form with the base,
+matching it exactly. The use: a stop-row-11 beamer board with
+`--backtrack_min_col 3 --cap_top` has a complete 4 x 4 top-left block, so
+`--rotate 2 --strip_width 4 --keep_base` keeps it as the base, and the input
+itself tiles rounds 1..3.
 
 W defaults to 4; `--strip_width 0` picks the narrowest width whose kept region
 is complete and break-free (`16 - rows filled` for a board filled in whole rows).
@@ -2213,7 +2239,7 @@ inherited, never placed.
 
 ### 7.3 Output, passes and threads
 
-The search is exhaustive. Each search gets one `[board]` line:
+The search is exhaustive (rounds 1..3 under `--trim` excepted, 7.8). Each search gets one `[board]` line:
 `status=DONE` (exhausted: a complete board is a solution, otherwise no
 break-free refill of these bands goes further), `BUDGET` (`--time_limit` hit),
 `STOPPED` (`--wall_time`, `--max_emitted` or a signal), `SKIP` with the reason
@@ -2238,18 +2264,18 @@ between the two closest of 4 ties (11.7 pieces moved against 5.9).
 (the backtracker's stuck dive) with at most B mismatches; measured on 455-457
 boards: 48 freed cells refilled for 27-40 breaks, 160 for 48-52.
 
-**`--passes N`** is a large-neighbourhood search over the border, as a tree:
-each later pass starts one search from every tie of each search of the pass
-before, reverses the spiral and ends on the same side: with 4 rounds when that
-shape is complete (`--rounds 3` only; holding its complete levels too when
-`--hold_band` is given, 7.2), else with the same rounds and
-`--hold_band`, which keeps what the last pass left in the far half of that
-side and searches the near half up to it. A branch stops after two passes
-without a gain. The final searches' ties are written, up to `ties^N` boards
+**`--passes N`** (rounds 1..3) is a large-neighbourhood search over the
+border, as a tree: each later pass starts one search from every tie of each
+search of the pass before, reverses the spiral and ends on the same side, with
+the same rounds and `--hold_band`, which keeps what the last pass left in the
+far half of that side and searches the near half up to it. A branch stops
+after two passes without a gain. The final searches' ties are written, up to `ties^N` boards
 per input (a later search that cannot reach its start board writes the start
 board). The standing use: row-11 beamer boards with `--rotate -1 --rounds 3
 --strip_width 4 --passes 2 --ties 20` re-search three sides, pulling pieces
-into the top gap from both directions. Measured on 474 distinct row-11 boards
+into the top gap from both directions. Measured while pass 2 still took the
+earlier 4-round shape (a kept wall column and corner anchor) where it could,
+on 474 distinct row-11 boards
 (192 pieces), 4 threads: pass 1 adds 8 pieces on average (+24 at most), pass 2
 brings it to 14.2 in 31 s (1,371 pass-2 searches, 206 of them duplicates;
 2,225 boards written, two thirds at their line's best depth); with
@@ -2313,14 +2339,16 @@ well short of the top. The useful output is the deepest board, for Stage C.
 
 | option | default | meaning |
 |---|---|---|
-| `--rounds N` | 3 | 1..4 bands (7.2) |
+| `--rounds N` | 3 | 1..4 bands; 4 keeps only the centred core (7.2) |
 | `--strip_width W` | 4 | 2..5; 0 = narrowest usable (`--columns`: the window, 1..8, default 3) |
 | `--rotate K` | 1 | -3..3 quarter-turns before the cut (`--columns`: default 0) |
 | `--ccw` / `--cw` | `--ccw` | spiral direction (of pass 1) |
 | `--columns [a,b,..]` | off | slide a W-column window across the frame, refilling it from the bottom; no column ends lower. With a list, only the windows starting at those frame columns, in that order (7.6) |
 | `--reflow [a,b,..]` | off | free the `--columns` windows and write every break-free re-tiling of their cells (same cells, same score), each board once (7.7) |
-| `--hold_band` | off | rounds 1..3: keep the occupied cells in the half of the final side opposite the traversal and search the other half; 4 rounds: keep the complete levels before the final side's fixed end (7.2) |
-| `--passes N` | 1 | passes, alternating direction, each from every tie of the last (7.3) |
+| `--hold_band` | off | rounds 1..3: keep the occupied cells in the half of the final side opposite the traversal and search the other half (7.3) |
+| `--keep_base` | off | 4 rounds: also keep round 1's base (frame row 0, columns 16-W..15) when the board has it complete and matched; round 1 grows from it, round 4 ends on it (7.2) |
+| `--trim [N]` | off | 4 rounds: rounds 1..3 as a beam keeping the N best boards per level by closure key, plus the input's own path; round 4 exact from each round-3 completion. Bare `--trim`: widths 100, 300, 1000, .. 100,000 until two add no piece (7.8). Off (or 0) = exhaustive |
+| `--passes N` | 1 | rounds 1..3: passes, alternating direction, each from every tie of the last (7.3) |
 | `--stop_row R` | -- | stop the final side at frame level R (not with `--hold_band` or `--passes` above 1) |
 | `--BL/--BR/--TL/--TR P` | -- | pin a corner piece by its role on the input board |
 | `--ties N`, `--tie_depth N` | 1, 2 | most different boards kept per search, and how much they differ (7.3; `--reflow`: variants per input, default all, and the rows below a column's top a change must reach, default 0, 7.7) |
@@ -2390,7 +2418,8 @@ had just placed). `--verbose` adds a `[window]` line per searched window
 seated against the frame wrongly or a misplaced clue is reported `SKIP` with
 the cell and not written. For another sweep, run it again on its output, for
 example with another `--rotate`. The strip-search flags (`--rounds --passes
---ties --tie_depth --hold_band --stop_row` and the corner pins) are refused.
+--ties --tie_depth --hold_band --keep_base --trim --stop_row` and the corner
+pins) are refused.
 
 **`--breaks N` with `--columns`** lets each frame column hold N breaks (N = 1:
 at most 16 per board). A joint belongs to the column of the piece whose left
@@ -2522,6 +2551,77 @@ reshuffles its own). An input with a break is `SKIP`ped.
   The output does not depend on the thread count unless a window runs out of
   time. `--breaks`, `--emit_any` and the strip flags other than `--ties` and
   `--tie_depth` are refused.
+
+### 7.8 `--trim` -- a beam through rounds 1..3
+
+With 4 rounds the exhaustive search must enumerate every tiling of rounds
+1..3 before round 4 sees one, and from W = 4 up it thrashes there (7.2).
+`--trim N` runs rounds 1..3 as a beam instead:
+
+- **Layers.** Each layer places one more level on every board it keeps. The
+  children come from the exact search itself (one level of `strip_dfs`, or
+  the round's start: open start, border chains), so every filter, the oracles
+  and the round changes apply unchanged.
+- **Selection.** Children with the same future are merged: the same pieces
+  placed, round, level and end signature, and the same colours still facing a
+  later round (round 1's open bottoms, the previous round's end while it walls
+  this one). The N with the best closure key (7.2) stay, ties by push order,
+  plus the node that so far repeats the input's own pieces. So when the input
+  tiles rounds 1..3 (a `--keep_base` board), round 4 is searched from it.
+- **Round 4** runs exactly from each round-3 completion, best key first,
+  sharing the depth bound and the tie pool. A beam that dies before writes its
+  deepest dead ends. One that runs out of time writes its deepest layer.
+- **Determinism.** A layer's children are merged in node order, so the beam
+  is the same at any thread count. Round 4's ties depend on timing, as in the
+  exhaustive search.
+- **Cost.** Linear in N, plus the start layers. Round 1's open start and each
+  corner add every live start to the pool: at W = 5 that is about 5 M open
+  starts per beam (~4 s) and about 5,000 corner chains per kept board.
+
+**Bare `--trim` (auto width)** runs beams of width 100, 300, 1000, 3000, ..
+up to 100,000 in turn, and stops when:
+- two widths in a row add no piece (`flat`);
+- a beam dropped nothing, so it was exact (`exact`);
+- round 4 completed (`complete`);
+- `--time_limit` ran out (`time`);
+- or 100,000 was done (`widest`).
+
+A later width keeps only boards deeper than the best so far, so the result
+and its ties come from the width that reached it. The `[board]` line gives
+that width (`trim=1000`). The summary counts, over all searches, the widths
+that found the results and why the widening stopped:
+`[sum] --trim widths that found the results: 100:6 300:1 1000:1; widening
+stopped: flat 8`. `--verbose` adds one line per width: N, where the beam
+ended (`completions=` handed to round 4, or `died_at=roundR/levelL`), the
+boards pushed, the best pieces so far (`(no gain)` when it did not grow),
+seconds, and the stop reason on the last.
+
+**Measured** (8 real boards: beamer `--stop_row 10 --center_block 10,12`,
+198..203 pieces; `--rotate 2 --clue_center`, 4 threads, one search each;
+times per search include the W-wide database, ~10 s at W = 5):
+
+| W | exhaustive | `--trim 1000` | bare `--trim` |
+|---|---|---|---|
+| 3 | 156.2 avg, < 0.1 s; round 1 or 2 never completes | 154.8 avg | 156.2 avg; stops `exact` on 7 of 8 boards (the beam was the exhaustive search) |
+| 4 | 187.5 avg in 20 s (`BUDGET`); round 3 never completes | 170.5 avg in ~0.5 s; round 3 never | 177.5 avg; every width dies in round 3 |
+| 5 | 197.2 avg in 20 s (`BUDGET`); round 3 never completes | 195.4 avg in ~13 s; rounds 1..3 complete on all 8 | 196.0 avg in 22..163 s; found at width 100 (6 boards), 300, 1000; all stop `flat` |
+
+Choosing N:
+- **W = 3:** no trim. The exhaustive search ends in well under a second, and
+  bare `--trim` stops `exact` anyway.
+- **W = 4:** rounds 1..3 did not complete with either method on these boards,
+  and the exhaustive search, bounded by `--time_limit`, went deeper (its
+  depth-first dives reach further into round 3 than any beam).
+- **W = 5:** use bare `--trim`, or `--trim 300` for a fixed cost of ~6 s per
+  search plus its database. Every width from 100 up completes rounds 1..3.
+  Wider beams added pieces on 2 of 8 boards (300 on one, 1000 on another) and
+  nothing beyond 1000. Round 4, 80 cells exact, is what limits the result.
+- A larger N pays when `--verbose` shows `died_at=` moving deeper as N grows.
+  When a width already reaches round 4 (`completions=`), widen only while
+  the `[trim]` lines still gain pieces.
+
+`--trim` is not exhaustive. It can miss a tiling the exhaustive search finds,
+and the closure key is a weak guide where the pieces run out.
 
 ## 8. The whirlpool -- re-growing from every side
 
