@@ -372,6 +372,19 @@ static inline bool masks_intersect4(const uint64_t a[4], const uint64_t b[4]) {
     return ((a[0] & b[0]) | (a[1] & b[1]) | (a[2] & b[2]) | (a[3] & b[3])) != 0;
 }
 
+/* Can an unused inner piece fill a cell whose left and bottom colours are both
+   fixed (raw inner colours L, B)? The (left, bottom) bucket holds 2.7 oriented
+   pieces on average (784 over 17 x 17 pairs, at most 7 on the real puzzle), so
+   this is a few loads and bit tests. The beam lookahead asks it of the next
+   row's column-1 cell, the one cell whose two colours are known before the row
+   is chosen (PROJECT_E555.md 5.5). */
+static inline bool lb_any_free(int L, int B, const uint64_t used[4]) {
+    const int n = g_lb_count[L][B];
+    for (int k = 0; k < n; k++)
+        if (!used_test(used, LBSTEP_PID(g_lb_step[L][B][k]))) return true;
+    return false;
+}
+
 /* Flat index into the 6-D pointer array. la,b1..b4 are INNER_IDX (0..16);
    b5 is a RAW color (0..22), so one index covers both inner and edge-iface.
    la is the outermost dimension: db_flat = la*FANOUT_N + fan_flat. */

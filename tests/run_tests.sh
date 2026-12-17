@@ -3742,13 +3742,15 @@ step_beamer_resume() {
     if [ "${SKIP_BEAMER:-0}" = "1" ]; then echo "SKIPPED (SKIP_BEAMER=1)"; return 0; fi
     gate_db
     # The beam settings are pinned: the --max_emitted below is sized for them.
+    # Border row 1 writes about 84,000 boards and rows 1-2 about 165,000, so the
+    # stop at 120,000 falls inside border row 2.
     CMD=(bin/E555_beamer data/seed_Edge5.txt data/borders_annealed_fix12.csv
          --start_row 1 --num_rows 2 --top_bottoms 2 --top_columns 3 --beam_width 2000
          --stop_row 6 --rng_seed 5 --threads 4 --verbose
          --bc_window 3,3 --pool_factor 8 --beam_expand 4)
     if [ -n "$GATE_DB" ]; then CMD+=(--db_file "$GATE_DB"); fi
     "${CMD[@]}" --out_dir "$OUT/rs_ref" > "$OUT/rs_ref.log" || fail "reference sweep failed"
-    "${CMD[@]}" --out_dir "$OUT/rs_part" --max_emitted 80000 > "$OUT/rs_1.log" || fail "first half failed"
+    "${CMD[@]}" --out_dir "$OUT/rs_part" --max_emitted 120000 > "$OUT/rs_1.log" || fail "first half failed"
     "${CMD[@]}" --out_dir "$OUT/rs_part" --resume > "$OUT/rs_2.log" || fail "resume failed"
     grep -q '^\[resume\] start_row=2' "$OUT/rs_2.log" || fail "the resume did not start inside border row 2"
     grep -q '^\[sweep\] r3' "$OUT/rs_2.log" && fail "the resumed run left its border rows"

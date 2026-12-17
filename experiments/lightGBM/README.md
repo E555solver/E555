@@ -374,10 +374,14 @@ children hold:
 | share of the kept beam with no free piece for the next first cell | 7.1% | 10.7% | 14.7% | 22.7% | 30.4% | 38.2% |
 
 The teacher confirms that not one of them reaches the next row. The model
-learns to push them out. The upstream beamer could drop them with one exact,
-used-aware test, as cheap as the lookahead itself. The next features are the
-mean exact fit over the 14 exposed tops (`fit_mean_log1p`), the hand score and
-its lookahead, and the clue orientation.
+learns to push them out. The next features are the mean exact fit over the 14
+exposed tops (`fit_mean_log1p`), the hand score and its lookahead, and the clue
+orientation.
+
+The upstream beamer and finalizer now drop these children with that exact test,
+at the cost of a few bit tests (PROJECT_E555.md 5.5, "Dead start"). This fork
+stays at base 2b8f2ec. With the test ported, `fit_next_cell1` would never be 0
+on a kept child, so a port means retraining.
 
 ### The arms
 
@@ -422,7 +426,11 @@ Paired, configuration by configuration:
   the hand rank.
 - **The dead-start rule** is the one positive trend: more configurations reach
   row 11 and more best scores are higher. Per hour it is level, because it pays
-  for all 86 features to use one. Built into `child_lookahead` it would be free.
+  for all 86 features to use one. Built into the upstream beamer as an exact
+  test, it costs nothing (PROJECT_E555.md 5.5):
+  - the beam alone reached row 11 on 53% of configurations instead of 39%;
+  - today's route found 28% more stop-row boards an hour, and 58% more at 456
+    or above.
 - **Cost.** The round-0 bundle has 1,435 trees: about 7 µs a child, 13% to 21% of
   a run. A model must beat the hand score by more than that.
 - **Today's route is the bar.** At S = 11 the exhaustive search from row 6 is

@@ -538,6 +538,41 @@ the fan-out of the next B and C windows. A zero factor proves the child cannot
 complete the next row and rejects it (below the stop row). The fan-out ignores
 which pieces are used, so it overcounts, increasingly with depth.
 
+**Dead start.** One part of the gate does look at the used pieces. The next
+row's column-1 cell is the only one whose two colours are fixed before that row
+is chosen: its left by the border, its bottom by the child. A child with no
+unused inner piece for that (left, bottom) pair is rejected, because every A
+record of the next row starts with such a piece. The (left, bottom) bucket holds
+2.7 pieces on average, so the test costs a few bit tests and runs before the
+database probe.
+
+- *How often it fires.* The chance that all of a pair's pieces are already
+  placed grows with depth, roughly as (14r/196)^2.7. On the hand beam at
+  K = 10,000, these children were 7% of the kept beam at row 5, 23% at row 8 and
+  38% at row 10. None of the 431,797 such children in 1.85 M exhaustively
+  labelled ones completed the next row (`experiments/lightGBM`).
+- *Where it applies.* The beamer and the finalizer apply it below the stop row.
+- *The exception.* It is skipped for the row under the stop row with
+  `--incomplete_top`, since that stop row may lack column 1 (B+C partials) or
+  take its break there.
+- *Cost.* The beamer tests it once per A record, B chain and C chain. An A
+  record whose column-1 candidates are all used is dropped before its B and C
+  chains are decoded, so the beam rows run faster with the test than without.
+- *Measured effect.* Against the build without the test: 30 minutes each, the
+  same random borders, K = 10,000, S = 11, `--end_dive 200`, 4 threads.
+
+  | | without | with | paired, better / worse |
+  |---|---|---|---|
+  | configurations per hour, beam alone | 487 | 572 | |
+  | reached row 11, beam alone | 39% | 53% | 45 / 11 |
+  | stop-row boards per hour, beam alone | 899 | 1,472 | 67 / 16 (boards found) |
+  | configurations per hour, `--backtrack_row 6` | 439 | 503 | |
+  | stop-row boards per hour, `--backtrack_row 6` | 80,206 | 102,768 | 169 / 47 (boards found) |
+  | boards >= 456 per hour, `--backtrack_row 6` | 227 | 359 | |
+
+  The best dive per configuration was higher on 40 configurations and lower on
+  16 for the beam alone, and 38 against 14 with `--backtrack_row 6`.
+
 **Closure** (`--lambda_J`, default 1.0). Let `S_c` be the free half-edges of
 inner colour `c` (5.6) and `2A = sum_c S_c`. Every free half-edge must meet
 another of its colour; of the `(2A-1)!!` pairings, `prod_c (S_c - 1)!!` are

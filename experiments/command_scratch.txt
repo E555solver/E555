@@ -101,3 +101,11 @@ bash run_round.sh DB_FILE=$HOME/db/E555_center.db ROUND=w0 LEARN_SEED=1000 LEARN
 # 2026-12-17: LightGBM root selection where the search is no longer cheap: S = 12 from row 7 (labels of the row-7 roots, overnight), then the same two arms.
 bash run_round.sh DB_FILE=$HOME/db/E555_center.db ROUND=w12 STOP_ROW=12 HYBRID_ROW=7 LEARN_SEED=1200 \
   LEARN_TIME=8h ARM_TIME=3h THREADS=32
+
+# 2026-12-17: the beamer's dead-start test at workstation scale: today's route (--backtrack_row 6) for 2 h at 32 threads from the build before the test (d1359cd) and after it, paired on the same borders.
+git worktree add /tmp/e555_old d1359cd && make -C /tmp/e555_old beamer && make beamer
+for v in old new; do b=bin/E555_beamer; [ $v = old ] && b=/tmp/e555_old/bin/E555_beamer
+  $b data/seed_Edge5.txt --random_edges --samples 0 --free_edges --top_bottoms 10 --top_columns 2 --rng_seed 5000 \
+    --clue_center --beam_width 10000 --stop_row 11 --backtrack_row 6 --end_dive 200 --emit_score 450 --wall_time 2h \
+    --threads 32 --db_file $HOME/db/E555_center.db --verbose --print_cmd --out_dir ds_$v > ds_$v.out 2>&1; done
+python3 tests/compare_sweeps.py --labels before,after ds_old.out ds_new.out
