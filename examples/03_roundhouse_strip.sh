@@ -11,8 +11,9 @@
 # seed -- so finishing without a complete board PROVES none exists for this cut,
 # unless a budget stopped it first, which the run says.
 #
-# Emitting nothing is also a result: "REFUTED" means colour alone rules the band
-# out, for any arrangement of the pieces. WIDTH, ROUNDS and ROTATE each change
+# Each input gets one [board] line: DONE with the pieces before -> after, SKIP
+# with the reason the board cannot be cut this way, or DUP. A why="..." on it
+# names the round no strip could complete. WIDTH, ROUNDS and ROTATE each change
 # what gets torn up; the tables are in examples/README.md
 set -euo pipefail
 
@@ -24,7 +25,7 @@ BOARDS=data/board_partial_row12.csv
 OUT_DIR=round_out
 THREADS=8
 ROUNDS=1                # 1, 2 or 3 bands, freed and refilled in turn
-WIDTH=5                 # 2..5 chain length; 0 = narrowest that keeps the board
+WIDTH=4                 # 2..5 chain length; 0 = narrowest that keeps the board
 ROTATE=1                # which side round 1 attacks; -3..3, see the README
 TIES=1                  # boards to emit at the deepest reach
 BREAKS=0                # >0: also emit a complete board bought with mismatches
@@ -68,8 +69,8 @@ if [ -s "$OUT_CSV" ]; then
     echo "A break-free partial scores 480 minus the junctions its EMPTY cells"
     echo "leave open, never a mismatch. Compare it with another partial."
 else
-    echo "Nothing emitted. If the log says REFUTED, that is a PROOF that this"
-    echo "board cannot be refilled this way without breaks: try a different"
-    echo "ROTATE, a larger WIDTH to free more pieces, or BREAKS=N for a"
-    echo "complete board bought with mismatches."
+    echo "Nothing emitted. A SKIP line says why the board cannot be cut this way;"
+    echo "a DONE line with a why=\"...\" names the round that no strip completes,"
+    echo "a PROOF for this cut: try a different ROTATE, a larger WIDTH to free"
+    echo "more pieces, or BREAKS=N for a complete board bought with mismatches."
 fi

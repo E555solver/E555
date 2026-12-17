@@ -107,10 +107,11 @@ ALL_STEPS=(
     "finalizer_top_lock|extra|finalizer|a clean border locks its top rows (--keep_ring: its ring); --backtrack_row and --end_dive reach the solution"
     "roundhouse_synth|core|roundhouse|REGRESSION: rebuilds the solution at strip widths 3 and 5"
     "roundhouse_two_rounds|extra|roundhouse|closes the board in two rounds, rotating between them"
-    "roundhouse_cache|extra|roundhouse|the transition cache agrees with decoding every record"
+    "roundhouse_cache|extra|roundhouse|4 rounds keep the known solution (open start, --keep_base, --trim; the beam alike at 1 and 4 threads); --passes reverses and holds"
     "roundhouse_legal|extra|roundhouse|every emitted board is break-free and frame-legal"
     "roundhouse_cw|extra|roundhouse|--cw mirrors the seed, so the spiral runs the other way round"
-    "roundhouse_hold_band|extra|roundhouse|--hold_band keeps the far half of the final side and searches the near half"
+    "roundhouse_hold_band|extra|roundhouse|--hold_band keeps the far half of the final side and searches the near half (refused with 4 rounds); a search falling short writes its input (--emit_any: its result)"
+    "roundhouse_columns|extra|roundhouse|--columns refills column windows from the bottom: skylines rebuilt to 480, rotated and mirrored, one listed window; --reflow writes every same-score re-tiling once"
     "backtracker_dives|extra|backtracker|greedy dives on the example board, plus an own-output round-trip"
     "backtracker_exhaustive|core|backtracker|exhaustive enumeration identical at 1 and 4 threads"
     "backtracker_stop_band|extra|backtracker|--stop_row/--stop_column emit exact, finalizer-shaped bands"
@@ -134,7 +135,7 @@ ALL_STEPS=(
     "scripts_parse|core|scripts|every shipped script parses, and passes only flags that exist"
     "example_finalizer|extra|finalizer,scripts|examples/02 re-grows the synthetic board"
     "example_roundhouse|extra|roundhouse,scripts|examples/03 refills one strip"
-    "example_bothways|extra|finalizer,roundhouse,scripts|examples/06 runs both chains over one board, ids intact"
+    "example_bothways|extra|finalizer,roundhouse,scripts|examples/06 runs --passes from both directions, ids intact"
     "example_cpsat|extra|cpsat,scripts|examples/04a, scout -> promote -> polish -> close"
     "example_backtracker|extra|backtracker,scripts|examples/05 dives on the example board"
     "example_diver|extra|diver,scripts|examples/10 finishes the row-12 partial into a complete board"
@@ -1856,31 +1857,69 @@ print("ok: %d complete board(s), the known solution among them" % full)
 EOF
 }
 
-# Every prune in the strip search reads a chain record's successor signature.
-# The transition cache decodes each record once when the database is built; with
-# --no_transition_cache the DFS and both oracles decode on the fly instead. The
-# two paths must agree EXACTLY, because a wrong cached successor does not crash
-# -- it silently refutes live branches and the run still reports a clean proof.
-# So the whole emitted set is compared byte for byte, not a summary line.
+# The oracle cache: a later round reuses the sweep of the levels whose walls did
+# not change and memoises the rest by wall colours. A stale or misplaced table
+# does not crash -- it silently prunes live branches. --rounds 4 from the KNOWN
+# SOLUTION is exhaustive and keeps a fixed seam on its final side, so every
+# rotation in both directions must give the complete board back.
 #
-# This replaced the old --selfcheck check, which validated the endpoint oracle
-# against brute-force enumeration inside the binary. That machinery was removed
-# with the rewrite; the depth oracle it grew instead has no in-binary proof yet,
-# and writing one is still open work.
+# Then --passes: pass 1 refills three sides of the row-12 partial, pass 2 turns
+# the spiral round from each pass-1 tie and takes 4 rounds (the shape is
+# complete by then), and the ids carry the tie of each pass.
 step_roundhouse_cache() {
     rh_fixtures
-    for w in 3 5; do
-        bin/E555_roundhouse data/synth_seed.txt "$OUT/rh_rows12.csv" "$OUT/rh_cache_$w.csv" \
-            --rounds 1 --strip_width "$w" --ties 50 > "$OUT/roundhouse_cache_$w.log"
-        bin/E555_roundhouse data/synth_seed.txt "$OUT/rh_rows12.csv" "$OUT/rh_nocache_$w.csv" \
-            --rounds 1 --strip_width "$w" --ties 50 --no_transition_cache \
-            > "$OUT/roundhouse_nocache_$w.log"
-        [ -s "$OUT/rh_cache_$w.csv" ] || \
-            { tail -5 "$OUT/roundhouse_cache_$w.log"; fail "W=$w cached run emitted nothing"; }
-        cmp -s "$OUT/rh_cache_$w.csv" "$OUT/rh_nocache_$w.csv" || \
-            fail "W=$w: the transition cache changed the emitted boards"
+    # 4 rounds keep only the core: round 1 starts open (W=3), on the kept base
+    # (--keep_base), or as a beam that keeps the input's path (--trim 1, W=4;
+    # bare --trim: the first width completes round 4 and the widening stops).
+    for dir in --ccw --cw; do
+        for rot in 0 1 2 3; do
+            for mode in "3" "3 --keep_base" "4 --keep_base --trim 1" "4 --trim"; do
+                tag="${dir#--}${rot}_$(echo "$mode" | tr -d ' -')"
+                log="$OUT/roundhouse_r4_$tag.log"
+                bin/E555_roundhouse data/synth_seed.txt data/synth_solution_480.csv \
+                    "$OUT/rh_r4_$tag.csv" --rounds 4 --strip_width $mode --rotate "$rot" "$dir" > "$log"
+                grep -q "pieces=256->256" "$log" || \
+                    { grep "\[board\]" "$log"; fail "--rounds 4 W=$mode $dir --rotate $rot lost the known solution"; }
+            done
+        done
     done
-    echo "ok: cached and decoded successors agree at W=3 and W=5"
+    grep -q "trim=100 " "$OUT/roundhouse_r4_ccw0_4trim.log" && \
+        grep -q "^\[sum\] --trim widths that found the results: 100:1; widening stopped: complete 1$" \
+            "$OUT/roundhouse_r4_ccw0_4trim.log" || \
+        { grep "\[board\]\|\[sum\] --trim" "$OUT/roundhouse_r4_ccw0_4trim.log"; fail "bare --trim did not stop at width 100 on the solution"; }
+    echo "ok: --rounds 4 keeps the known solution at every rotation, both ways, with --keep_base and --trim"
+    # The beam is the same at any thread count (one board: split over 4).
+    for t in 1 4; do
+        bin/E555_roundhouse data/synth_seed.txt data/synth_solution_480.csv "$OUT/rh_trim$t.csv" \
+            --rounds 4 --strip_width 3 --rotate 1 --trim 3 --threads $t --verbose > "$OUT/roundhouse_trim$t.log"
+        grep -E "^\[trim\]|pieces=" "$OUT/roundhouse_trim$t.log" | sed 's/ ties=.*//; s/ sec=.*//' > "$OUT/roundhouse_trim$t.beam"
+    done
+    grep -q "^\[trim\] .* completions=" "$OUT/roundhouse_trim1.beam" || { cat "$OUT/roundhouse_trim1.log"; fail "--trim --verbose wrote no [trim] line"; }
+    cmp -s "$OUT/roundhouse_trim1.beam" "$OUT/roundhouse_trim4.beam" || \
+        { diff "$OUT/roundhouse_trim1.beam" "$OUT/roundhouse_trim4.beam" | head; fail "--trim differs between 1 and 4 threads"; }
+    echo "ok: --trim 3 keeps the same boards at 1 and 4 threads"
+
+    comp="$OUT/rh_passes.csv"
+    bin/E555_roundhouse data/synth_seed.txt "$OUT/rh_rows12.csv" "$comp" --rounds 3 \
+        --strip_width 4 --rotate -1 --passes 2 --ties 4 > "$OUT/roundhouse_passes.log"
+    grep -qE "\[board\] .*pass=2( branch=[0-9-]+)? status=DONE .*spiral=CW:[A-Z]+>[A-Z]+>TOP W=4 hold=" \
+        "$OUT/roundhouse_passes.log" || \
+        { grep "\[board\]" "$OUT/roundhouse_passes.log"; fail "pass 2 did not hold 3 rounds ending on TOP"; }
+    # Pass 2 starts one search from each of the 4 pass-1 ties (branch=4: the
+    # fourth), and the summary counts the ties found to calibrate --ties.
+    grep -qE "\[board\] .*pass=2 branch=4 status=(DONE|DUP)" "$OUT/roundhouse_passes.log" && \
+        grep -qE "\[sum\] ties per search: found median [0-9]+" "$OUT/roundhouse_passes.log" || \
+        { grep -E "\[board\]|\[sum\]" "$OUT/roundhouse_passes.log"; fail "pass 2 did not search from every pass-1 tie"; }
+    python3 - "$comp" <<'EOF' || exit 1
+import re, sys
+def rows(p): return [[x.strip() for x in l.split(",")] for l in open(p) if l.strip() and not l.startswith("#")]
+got = rows(sys.argv[1])
+assert got, "--passes wrote nothing"
+bad = [r[0] for r in got if not re.fullmatch(r"board_0p[12][sdj][0-9]+(-[0-9]+)*", r[0])]
+assert not bad, "ids without their pass: %s" % bad[:3]
+assert all("999" not in r[-512:-256] and r[1] == "480" for r in got), "a board is not a complete 480"
+print("ok: --passes 2 wrote %d complete board(s), ids %s.." % (len(got), got[0][0]))
+EOF
 }
 
 # --cw mirrors the seed left-right, runs the unchanged right/top/left spiral
@@ -1916,12 +1955,12 @@ EOF
     # The spiral really turned round. --rotate names the side round 1 attacks and
     # keeps it for odd K, so it is rounds 2 and 3 that have to diverge. Nothing is
     # searched here: --start_row is past the end of the one-line CSV. The side
-    # order is the middle field of the banner:
-    #   Search: CCW; TOP > LEFT > BOTTOM; rounds=3; W=3; hold=off; ...
+    # order is read from the header:
+    #   [cfg] pass 1: CCW TOP > LEFT > BOTTOM; rounds=3 rotate=1 W=3 ...
     plan() {
         bin/E555_roundhouse data/synth_seed.txt "$OUT/rh_rows12.csv" "$OUT/rh_plan.csv" \
-            --rounds 3 --strip_width 3 --rotate 1 --start_row 9 "$@" 2>&1 |
-            sed -n 's/^Search: [A-Z]*; \(.*\); rounds=.*/\1/p'
+            --rounds 3 --strip_width 3 --rotate 1 --start_row 9 "$@" > "$OUT/rh_plan.log" 2>&1
+        sed -n 's/^\[cfg\] pass 1: [A-Z]* \(.*\); rounds=.*/\1/p' "$OUT/rh_plan.log"
     }
     [ "$(plan --ccw)" = "TOP > LEFT > BOTTOM" ] || \
         fail "the CCW spiral changed: $(plan --ccw)"
@@ -1939,12 +1978,14 @@ EOF
     # reached -- so the impossible pin yields 253-piece boards with the pinned
     # corner cell empty, not an empty file. The assertion is therefore on the
     # boards: the good pin rebuilds the known solution, the bad pin never
-    # produces a complete board and never seats piece 31 at (0,0).
+    # produces a complete board and never seats piece 31 at (0,0). --emit_any
+    # writes those results; by default the input (the solution) would be
+    # written back in their place.
     for spec in "95:1" "31:0"; do
         pid="${spec%%:*}"; want="${spec##*:}"
         got="$OUT/rh_cw_pin$pid.csv"
         bin/E555_roundhouse data/synth_seed.txt data/synth_solution_480.csv "$got" --cw \
-            --rounds 1 --strip_width 3 --rotate 3 --ties 50 --BL "$pid" \
+            --rounds 1 --strip_width 3 --rotate 3 --ties 50 --BL "$pid" --emit_any \
             > "$OUT/roundhouse_cw_pin$pid.log"
         python3 - "$got" data/synth_solution_480.csv "$pid" "$want" <<'EOF' || exit 1
 import sys
@@ -2046,7 +2087,277 @@ EOF
         > "$OUT/roundhouse_hold_bad.log" 2>&1 && fail "--hold_band --stop_row was accepted"
     grep -q "already fixes the final-side endpoint" "$OUT/roundhouse_hold_bad.log" || \
         { cat "$OUT/roundhouse_hold_bad.log"; fail "the conflicting pair was not explained"; }
-    echo "ok: held levels met, a damaged band falls back and still runs, --stop_row refused"
+    # 4 rounds keep only the core: holding part of the final side, or later
+    # passes (which hold), would fix where round 1 starts again; refused, as
+    # are the 4-round flags without 4 rounds.
+    for bad in "--rounds 4 --hold_band:is for --rounds 1..3" "--rounds 4 --passes 2:with --rounds 4 run one pass" \
+               "--rounds 3 --trim 5:needs --rounds 4" "--rounds 3 --keep_base:needs --rounds 4"; do
+        bin/E555_roundhouse data/synth_seed.txt data/synth_solution_480.csv "$OUT/rh_refused.csv" \
+            ${bad%%:*} > "$OUT/roundhouse_refused.log" 2>&1 && fail "${bad%%:*} was accepted"
+        grep -q -- "${bad#*:}" "$OUT/roundhouse_refused.log" || \
+            { cat "$OUT/roundhouse_refused.log"; fail "${bad%%:*} was refused without its reason"; }
+    done
+    # A top-gap board with clean columns 0..5; two gap pieces get swapped
+    # colours, so the top cannot complete.
+    python3 - data/synth_solution_480.csv data/synth_seed.txt "$OUT/rh_hold4.csv" "$OUT/rh_hold4_seed.txt" <<'EOF' || exit 1
+import sys
+src, seed, dst, dseed = sys.argv[1:5]
+line = [l for l in open(src) if l.strip() and not l.lstrip().startswith(("#", "%"))][0]
+f = [t.strip() for t in line.split(",")]
+pos, rot = [int(x) for x in f[-512:-256]], f[-256:]
+cells = [l.split() for l in open(seed)]
+at = {x: p for p, x in enumerate(pos)}
+for x in (13 * 16 + 9, 14 * 16 + 12):
+    c = cells[at[x]]; c[0], c[1] = c[1], c[0]
+open(dseed, "w").write("".join(" ".join(c) + "\n" for c in cells))
+keep = [x if x // 16 < 12 or x % 16 < 6 else 999 for x in pos]
+open(dst, "w").write("left6, 0, " + ", ".join(map(str, keep)) + ", " + ", ".join(rot) + "\n")
+EOF
+    # The same board with --cw --rotate 0 --rounds 3 puts the gap on round 2,
+    # which cannot complete: the search falls short. By default its input is
+    # written back (tag i); --emit_any writes the shorter result instead.
+    for m in input any; do
+        bin/E555_roundhouse "$OUT/rh_hold4_seed.txt" "$OUT/rh_hold4.csv" "$OUT/rh_short_$m.csv" \
+            --rounds 3 --rotate 0 --cw $([ $m = any ] && echo --emit_any) \
+            > "$OUT/roundhouse_short_$m.log" 2>&1
+    done
+    python3 - "$OUT/rh_hold4.csv" "$OUT/rh_short_input.csv" "$OUT/rh_short_any.csv" <<'EOF' || exit 1
+import sys
+def rows(p):
+    out = []
+    for l in open(p):
+        if not l.strip() or l.lstrip().startswith(("#", "%")): continue
+        f = [t.strip() for t in l.split(",")]
+        out.append((f[0], f[-512:]))
+    return out
+(_, inp), = rows(sys.argv[1])
+(iid, ib), = rows(sys.argv[2])
+(aid, ab), = rows(sys.argv[3])
+n = lambda b: sum(x != "999" for x in b[:256])
+assert iid == "left6_0i" and ib == inp, "a search that fell short did not write its input back: %s" % iid
+assert aid.startswith("left6_0d") and n(ab) < n(inp), "--emit_any did not write the shorter result"
+print("ok: a search that falls short writes its input (%d pieces); --emit_any its result (%d)" % (n(ib), n(ab)))
+EOF
+    echo "ok: held levels met, a damaged band falls back and still runs, --stop_row and the 4-round conflicts refused"
+}
+
+# --columns slides a W-column window across the frame and refills it from the
+# bottom; no column may end lower than it started. Fixtures cut columns of the
+# known solution to uneven heights: the sweep must rebuild a complete 480, and
+# columns that no searched window touched must come back byte-identical -- a
+# board left rotated or mirrored would still score 480, so only that catches
+# a broken map back to the input.
+step_roundhouse_columns() {
+    python3 - data/synth_solution_480.csv "$OUT/rh_cols.csv" "$OUT/rh_cols_rot1.csv" "$OUT/rh_cols_brk.csv" <<'EOF'
+import sys
+src, out0, out1, out2 = sys.argv[1:5]
+line = [l for l in open(src) if l.strip() and not l.lstrip().startswith(("#", "%"))][0]
+f = [t.strip() for t in line.split(",")]
+pos, rot = [int(x) for x in f[-512:-256]], f[-256:]
+def cut(heights, turned):
+    # turned: cut the columns of the frame --rotate 1 sees, i.e. input row c
+    # loses its cells from the left edge up to 15 - height.
+    out = []
+    for x in pos:
+        r, c = divmod(x, 16)
+        col, h = (r, 15 - c) if turned else (c, r)
+        out.append(x if h < heights.get(col, 16) else 999)
+    return out
+def write(dst, boards):
+    with open(dst, "w") as fh:
+        for name, p in boards:
+            fh.write(name + ", 0, " + ", ".join(str(x) for x in p) + ", " + ", ".join(rot) + "\n")
+sky = {4: 9, 5: 12, 6: 7, 11: 13}
+write(out0, [("sky", cut(sky, False)), ("full", pos), ("low", cut({2: 3, 3: 0, 8: 5, 9: 11}, False)),
+             ("mid", cut({6: 8, 7: 8, 8: 8}, False)), ("edge", cut({0: 4, 15: 6}, False)),
+             ("r11", cut({c: 12 for c in range(16)}, False))])
+write(out1, [("sky", cut(sky, True))])
+# hide: columns 4-6 cut to 8, and the piece of (12,5) floats alone on (14,13)
+# (its neighbours cut away), so column 5 stops at 12 without a break.
+hide = cut({4: 8, 5: 8, 6: 8, 12: 14, 13: 13, 14: 14}, False)
+at = {x: p for p, x in enumerate(pos)}
+hide[at[14 * 16 + 13]] = 999
+hide[at[12 * 16 + 5]] = 14 * 16 + 13
+write(out2, [("hide", hide)])
+print("ok: column fixtures written")
+EOF
+    local t
+    for t in 1 4; do
+        bin/E555_roundhouse data/synth_seed.txt "$OUT/rh_cols.csv" "$OUT/rh_cols_t$t.csv" \
+            --columns --threads "$t" > "$OUT/roundhouse_cols_t$t.log"
+    done
+    cmp -s "$OUT/rh_cols_t1.csv" "$OUT/rh_cols_t4.csv" || fail "--columns output differs between 1 and 4 threads"
+    bin/E555_roundhouse data/synth_seed.txt "$OUT/rh_cols.csv" "$OUT/rh_cols_cw.csv" \
+        --columns --cw --num_rows 1 > "$OUT/roundhouse_cols_cw.log"
+    bin/E555_roundhouse data/synth_seed.txt "$OUT/rh_cols_rot1.csv" "$OUT/rh_cols_r1.csv" \
+        --columns --rotate 1 > "$OUT/roundhouse_cols_r1.log"
+    bin/E555_roundhouse data/synth_seed.txt "$OUT/rh_cols.csv" "$OUT/rh_cols_list.csv" \
+        --columns 4 --num_rows 1 > "$OUT/roundhouse_cols_list.log"
+    grep -q "id=sky status=DONE .* windows=1 " "$OUT/roundhouse_cols_list.log" || \
+        { grep "^\[board\]" "$OUT/roundhouse_cols_list.log"; fail "--columns 4 did not search one window"; }
+    # --breaks 1: at most one break per column, on a piece's left or bottom side.
+    for t in 1 4; do
+        bin/E555_roundhouse data/synth_seed.txt "$OUT/rh_cols_brk.csv" "$OUT/rh_cols_brk_t$t.csv" \
+            --columns 4 --breaks 1 --threads "$t" > "$OUT/roundhouse_cols_brk_t$t.log"
+    done
+    cmp -s "$OUT/rh_cols_brk_t1.csv" "$OUT/rh_cols_brk_t4.csv" || fail "--columns --breaks output differs between 1 and 4 threads"
+    bin/E555_roundhouse data/synth_seed.txt "$OUT/rh_cols_brk.csv" "$OUT/rh_cols_brk_0.csv" \
+        --columns 4 > "$OUT/roundhouse_cols_brk_0.log"
+    grep -q "id=hide status=DONE pieces=226->246 (+20) " "$OUT/roundhouse_cols_brk_0.log" || \
+        { grep "^\[board\]" "$OUT/roundhouse_cols_brk_0.log"; fail "the break-free refill of the hide fixture changed"; }
+    grep -q "id=hide status=DONE pieces=226->247 (+21) breaks=0->2 " "$OUT/roundhouse_cols_brk_t1.log" || \
+        { grep "^\[board\]" "$OUT/roundhouse_cols_brk_t1.log"; fail "--breaks 1 did not pass the hidden piece"; }
+    python3 - data/synth_seed.txt "$OUT/rh_cols.csv" "$OUT/rh_cols_t1.csv" "$OUT/rh_cols_cw.csv" \
+              "$OUT/rh_cols_rot1.csv" "$OUT/rh_cols_r1.csv" "$OUT/rh_cols_list.csv" \
+              "$OUT/rh_cols_brk.csv" "$OUT/rh_cols_brk_t1.csv" <<'EOF' || exit 1
+import sys
+seed = [list(map(int, l.split()[-4:])) for l in open(sys.argv[1])
+        if len(l.split()) >= 4 and all(t.lstrip("-").isdigit() for t in l.split()[-4:])]
+def rows(p): return [[x.strip() for x in l.split(",")] for l in open(p) if l.strip() and not l.startswith("#")]
+def cells(r):
+    pos, rot = [int(x) for x in r[-512:-256]], [int(x) for x in r[-256:]]
+    return {pos[p]: (p, rot[p]) for p in range(256) if pos[p] != 999}
+def breaks(g):
+    n = 0
+    for cell, (p, s) in g.items():
+        e = [seed[p][(d + s) % 4] for d in range(4)]          # top right bottom left
+        r, c = divmod(cell, 16)
+        if c < 15 and cell + 1 in g:
+            q, t = g[cell + 1]; n += e[1] != seed[q][(3 + t) % 4]
+        if r < 15 and cell + 16 in g:
+            q, t = g[cell + 16]; n += e[0] != seed[q][(2 + t) % 4]
+    return n
+def same_outside(a, b, keep):
+    return all(a.get(x) == b.get(x) for x in range(256) if (x % 16) in keep)
+inp, t1, cw, inp1, r1, lst = (rows(p) for p in sys.argv[2:8])
+names = [r[0] for r in t1]
+assert names == ["sky_0s23", "full_1s0", "low_2s45", "mid_3s24", "edge_4s22", "r11_5s64"], names
+for a, b in zip(inp, t1):
+    ga, gb = cells(a), cells(b)
+    assert len(gb) == 256 and b[1] == "480" and breaks(gb) == 0, "%s is not a complete 480" % b[0]
+    assert len({p for p, _ in gb.values()}) == 256, "a piece twice in " + b[0]
+assert t1[1][2:] == inp[1][2:], "a complete board must come back unchanged"
+# Windows 2-4 .. 9-11 hold the cut columns of sky: 0-1 and 12-15 are never searched.
+assert same_outside(cells(inp[0]), cells(t1[0]), {0, 1, 12, 13, 14, 15}), "untouched columns moved"
+assert cw[0][1] == "480" and same_outside(cells(inp[0]), cells(cw[0]), {0, 1, 12, 13, 14, 15}), \
+    "--cw: untouched columns moved (a missing un-mirror?)"
+assert r1[0][1] == "480", "--rotate 1 did not rebuild the turned skyline"
+untouched = {x for x in range(256) if x // 16 in (0, 1, 12, 13, 14, 15)}
+a, b = cells(inp1[0]), cells(r1[0])
+assert all(a.get(x) == b.get(x) for x in untouched), "--rotate 1: untouched rows moved (a missing un-rotate?)"
+# --columns 4: only the window 4-6 (cut to 9/12/7 between full columns) is
+# searched; it comes back complete, and column 11 stays cut.
+ga, gl = cells(inp[0]), cells(lst[0])
+assert all(x in gl for x in range(256) if x % 16 in (4, 5, 6)) and breaks(gl) == 0, \
+    "--columns 4 did not complete columns 4-6"
+assert same_outside(ga, gl, set(range(16)) - {4, 5, 6}), "--columns 4 changed a column outside 4-6"
+# --breaks 1: each column owns at most one break (the left and bottom sides of
+# its pieces), and nothing outside columns 4-6 moved.
+hb, ho = cells(rows(sys.argv[8])[0]), cells(rows(sys.argv[9])[0])
+assert same_outside(hb, ho, set(range(16)) - {4, 5, 6}), "--breaks: a column outside 4-6 changed"
+own = [0] * 16
+for cell, (p, s) in ho.items():
+    e = [seed[p][(d + s) % 4] for d in range(4)]          # top right bottom left
+    r, c = divmod(cell, 16)
+    if c > 0 and cell - 1 in ho:
+        q, t = ho[cell - 1]; own[c] += e[3] != seed[q][(1 + t) % 4]
+    if r > 0 and cell - 16 in ho:
+        q, t = ho[cell - 16]; own[c] += e[2] != seed[q][t % 4]
+assert max(own) <= 1 and sum(own) == 2, "--breaks 1: breaks per column %s" % own
+print("ok: --columns rebuilt 6 skylines to 480 (identical at 1 and 4 threads), --cw and --rotate 1 too;"
+      " --columns 4 completed only columns 4-6; --breaks 1 passed a hidden piece with 2 breaks")
+EOF
+    # The row-11 cut is only rebuilt by moving pieces below the start heights.
+    grep -q "id=r11 status=DONE pieces=192->256 (+64) .* moved=[1-9]" "$OUT/roundhouse_cols_t1.log" || \
+        { grep "^\[board\]" "$OUT/roundhouse_cols_t1.log"; fail "the row-11 cut was not rebuilt by reorganising"; }
+    if bin/E555_roundhouse data/synth_seed.txt "$OUT/rh_cols.csv" "$OUT/rh_cols_bad.csv" \
+            --columns --passes 2 > "$OUT/roundhouse_cols_bad.log" 2>&1; then
+        fail "--columns --passes 2 was accepted"
+    fi
+    grep -q "strip-search option" "$OUT/roundhouse_cols_bad.log" || \
+        { cat "$OUT/roundhouse_cols_bad.log"; fail "--columns --passes 2: no refusal message"; }
+    if bin/E555_roundhouse data/synth_seed.txt "$OUT/rh_cols.csv" "$OUT/rh_cols_bad.csv" \
+            --columns 14 > "$OUT/roundhouse_cols_bad14.log" 2>&1; then
+        fail "--columns 14 was accepted at --strip_width 3"
+    fi
+    grep -q "out of 0..13" "$OUT/roundhouse_cols_bad14.log" || \
+        { cat "$OUT/roundhouse_cols_bad14.log"; fail "--columns 14: no range message"; }
+    echo "ok: a strip-search flag and a window past column 13 are refused with --columns"
+    # --reflow: every break-free re-tiling of each window's cells, each board
+    # once. The counts for r12 and r8 (18 and 455 variants) match a brute-force
+    # enumeration of every 3-column window; a 2-column window's variants are
+    # all among them.
+    python3 - data/synth_solution_480.csv "$OUT/rh_reflow.csv" <<'EOF'
+import sys
+line = [l for l in open(sys.argv[1]) if l.strip() and not l.lstrip().startswith(("#", "%"))][0]
+f = [t.strip() for t in line.split(",")]
+pos, rot = [int(x) for x in f[-512:-256]], f[-256:]
+cut = lambda h: [x if x // 16 < h.get(x % 16, 16) else 999 for x in pos]
+with open(sys.argv[2], "w") as fh:
+    for name, h in (("r12", {c: 12 for c in range(16)}), ("sky", {4: 9, 5: 12, 6: 7, 11: 13}),
+                    ("r8", {c: 8 for c in range(16)})):
+        fh.write(name + ", 0, " + ", ".join(map(str, cut(h))) + ", " + ", ".join(rot) + "\n")
+EOF
+    for t in 1 4; do
+        bin/E555_roundhouse data/synth_seed.txt "$OUT/rh_reflow.csv" "$OUT/rh_reflow_t$t.csv" \
+            --reflow --threads "$t" > "$OUT/roundhouse_reflow_t$t.log"
+    done
+    cmp -s "$OUT/rh_reflow_t1.csv" "$OUT/rh_reflow_t4.csv" || fail "--reflow output differs between 1 and 4 threads"
+    bin/E555_roundhouse data/synth_seed.txt "$OUT/rh_reflow.csv" "$OUT/rh_reflow_w2.csv" \
+        --reflow --strip_width 2 > "$OUT/roundhouse_reflow_w2.log"
+    bin/E555_roundhouse data/synth_seed.txt "$OUT/rh_reflow.csv" "$OUT/rh_reflow_ties.csv" \
+        --reflow --ties 2 > "$OUT/roundhouse_reflow_ties.log"
+    bin/E555_roundhouse data/synth_seed.txt "$OUT/rh_reflow.csv" "$OUT/rh_reflow_deep.csv" \
+        --reflow --tie_depth 3 > "$OUT/roundhouse_reflow_deep.log"
+    python3 - data/synth_seed.txt "$OUT/rh_reflow.csv" "$OUT/rh_reflow_t1.csv" "$OUT/rh_reflow_w2.csv" \
+              "$OUT/rh_reflow_ties.csv" "$OUT/rh_reflow_deep.csv" <<'EOF' || exit 1
+import sys
+seed = [list(map(int, l.split()[-4:])) for l in open(sys.argv[1])
+        if len(l.split()) >= 4 and all(t.lstrip("-").isdigit() for t in l.split()[-4:])]
+def rows(p): return [[x.strip() for x in l.split(",")] for l in open(p) if l.strip() and not l.startswith("#")]
+def cells(r):
+    pos, rot = [int(x) for x in r[-512:-256]], [int(x) for x in r[-256:]]
+    return {pos[p]: (p, rot[p]) for p in range(256) if pos[p] != 999}
+def score(g):
+    sc = br = 0
+    for cell, (p, s) in g.items():
+        e = [seed[p][(d + s) % 4] for d in range(4)]          # top right bottom left
+        r, c = divmod(cell, 16)
+        for n, mine, theirs in ((cell + 1, 1, 3), (cell + 16, 0, 2)):
+            if (n == cell + 1 and c == 15) or (n == cell + 16 and r == 15) or n not in g: continue
+            q, t = g[n]
+            if e[mine] == seed[q][(theirs + t) % 4]: sc += 1
+            else: br += 1
+    return sc, br
+inp = {r[0]: cells(r) for r in rows(sys.argv[2])}
+def check(path, cap=None, depth=0):
+    seen, per = set(), {}
+    for r in rows(path):
+        name, tag = r[0].split("_")[0], r[0].split("_")[1]
+        g, gi = cells(r), inp[name]
+        key = tuple(r[-512:])
+        assert key not in seen, "%s: %s written twice" % (path, r[0])
+        seen.add(key)
+        assert set(g) == set(gi) and len({p for p, _ in g.values()}) == len(g), "%s: %s moved cells" % (path, r[0])
+        assert score(g) == (score(gi)[0], 0) and int(r[1]) == score(gi)[0], "%s: %s changed the score" % (path, r[0])
+        per.setdefault(name, []).append(tag)
+        if depth and not tag.endswith("i"):
+            h = {c: max([x // 16 for x in g if x % 16 == c], default=-1) + 1 for c in range(16)}
+            assert any(g[x] != gi[x] and h[x % 16] - 1 - x // 16 >= depth for x in g), \
+                "%s: %s changes nothing %d rows deep" % (path, r[0], depth)
+    for name, tags in per.items():
+        assert tags[0].endswith("i"), "%s: %s does not start with its input" % (path, name)
+        assert cap is None or len(tags) <= cap + 1, "%s: %s has %d rows" % (path, name, len(tags))
+    return seen, {n: len(t) - 1 for n, t in per.items()}
+w3, n3 = check(sys.argv[3])
+assert n3["r12"] == 18 and n3["r8"] == 455, "variants per board changed: %s" % n3
+w2, _ = check(sys.argv[4])
+assert w2 <= w3, "a 2-column variant is missing from the 3-column sweep"
+check(sys.argv[5], cap=2)
+_, nd = check(sys.argv[6], depth=3)
+print("ok: --reflow wrote %s variants (same cells and score, each once, 1 = 4 threads); W=2 within W=3;"
+      " --ties 2 and --tie_depth 3 hold (%s)" % (n3, nd))
+EOF
 }
 
 # The roundhouse only ever places pieces matching on every committed side, so a
@@ -4066,35 +4377,26 @@ step_example_roundhouse() {
     echo "ok: examples/03 refilled one strip, canonical output"
 }
 
-# examples/06 chains two roundhouse passes per board, once each way round, and
-# --hold_band lets the second keep the far half of what the first left. On the
-# synthetic board the first pass of each chain already closes the puzzle, so both
-# chains report 480 and the ids carry every stage: the input's own, the tool's
-# suffix, then the pass that wrote it.
-#
-# Each pass names its own output, so the file is cfg<N>/<pass>/boards.csv and
-# there is nothing to glob for.
+# examples/06 runs the roundhouse with --passes twice, starting each way round.
+# On the synthetic board pass 1 already closes the puzzle, so both chains report
+# 480, and the ids carry the line and the pass that found each board.
 step_example_bothways() {
     rh_fixtures
     bash examples/06_roundhouse_both_ways.sh SEED=data/synth_seed.txt \
         BOARDS="$OUT/rh_rows12.csv" OUT_DIR="$OUT/ex06" \
-        ROUNDS=1 WIDTH=3 ROTATE=1 N_LINES=1 HOLD=1 MAX_WALL=120 \
+        ROUNDS=1 WIDTH=3 ROTATE=1 N_LINES=1 PASSES=2 TIME_LIMIT=120 \
         THREADS=4 > "$OUT/ex06.log" \
         || { tail -5 "$OUT/ex06.log"; fail "examples/06 exited non-zero"; }
     grep -q "a=480 *b=480" "$OUT/ex06.log" || \
         { tail -8 "$OUT/ex06.log"; fail "both chains should reach the known solution"; }
-    comp="$OUT/ex06/cfg0/a1/boards.csv"
+    comp="$OUT/ex06/a.csv"
     [ -s "$comp" ] || { tail -5 "$OUT/ex06.log"; fail "examples/06 emitted nothing"; }
     nf=$(awk -F, '!/^ *[#%]/{print NF; exit}' "$comp")
     [ "$nf" = "514" ] || fail "examples/06 wrote $nf fields, want 514"
     id=$(awk -F, '!/^ *[#%]/{print $1; exit}' "$comp")
-    case "$id" in board_*_a1) ;; *) fail "id lost its provenance: $id" ;; esac
-    # The second pass holds only the far half of its final side, so it always has
-    # a near half to search even when the first pass closed the board. It must
-    # report a board, and the held pieces must survive -- verify_hold_snapshot()
-    # aborts the run if one moves, so reaching a [board] line at all proves it.
-    grep -q "\[board\]" "$OUT/ex06/cfg0/a2/log" || \
-        { tail -5 "$OUT/ex06/cfg0/a2/log"; fail "the held second pass reported nothing"; }
+    case "$id" in board_0p[12]s[0-9]*) ;; *) fail "id lost its provenance: $id" ;; esac
+    grep -q "\[board\] .*pass=2" "$OUT/ex06/a.log" || \
+        { tail -5 "$OUT/ex06/a.log"; fail "the second pass reported nothing"; }
     echo "ok: examples/06 ran both chains to 480, id $id"
 }
 

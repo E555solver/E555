@@ -53,13 +53,22 @@ Stage B  src/B_beam/E555_beamer.c             5-5-5 chain DB + wide beam + colou
                                                --backtrack_row exhaustive tail, each board then extended
                                                column by column (--extend_nodes); --backtrack_unlock_right H,R
                                                leaves a band (right H columns from row R, top) and grows it in layers;
+                                               --sideburns K[,F] instead completes the first and last K columns to
+                                               row 15 (--sideburns_top T: to row T), re-tiling their rows 0..F for
+                                               pieces (one board per open centre);
                                                --emit_hinges writes the search's rows with the most rows above them;
                                                --end_dive/--end_polish finish;
                                                --lambda_reserve keeps Stage A's TOP double-decker reserve for last
                                                boards to 256 pieces (engine: src/C_tail/E555_dive.c)
          src/B_beam/E555_finalizer.c          restart the beam from a partial, locked below a row (reduced DB);
                                                locks clean top rows (--keep_ring: the ring); --backtrack_row, --end_dive
-         src/B_beam/E555_roundhouse.c         rotate 90 deg, grow a W-wide strip; exhaustive, DP oracle
+         src/B_beam/E555_roundhouse.c         rotate 90 deg, grow a W-wide strip; exhaustive, lazy DP oracle;
+                                               --passes re-searches the other way round
+                                               from every tie (LNS); --rounds 4 frees all but a
+                                               centred core; --trim [N] beams its rounds 1..3
+                                               --columns [a,b,..] slides a W-column window (or
+                                               visits the listed ones), refilling it bottom-up
+                                               (no column ends lower)
 Stage C  src/C_tail/E555_topper.py            CP-SAT break minimizer over bands / --holes masks
          src/C_tail/E555_backtracker.c        greedy dives + exhaustive DFS + ratchet + break schedule; --holes auto repair;
                                                --stop_row/--stop_column bands

@@ -672,7 +672,8 @@ configuration (bound the run with `--max_emitted`, checked after each root).
 Nothing past row N is scored or selected, so the output of the search does not
 depend on the thread count.
 
-**Top-row near duplicates** (on by default; `--no_top_dedup` turns it off).
+**Top-row near duplicates** (on by default; `--no_top_dedup` turns it off;
+off under `--sideburns`, 5.10).
 Consecutive stop-row boards of the search usually share all their lower rows
 and differ in a piece or two of the top row. A board whose top row repeats the
 previous board's columns 1..K (`K` = `--backtrack_min_col`, 0 without it) and
@@ -1326,6 +1327,184 @@ none of 98,679 boards completed it from `--backtrack_row 8`, and 60 of 8.5 M
 from row 7; from stop row 10 (76 pieces left) 13% did, and the longest
 extensions reached 60 cells, two whole layers.
 
+**Sideburns (`--sideburns K[,F]`).** An alternative to the column-major
+extension. Every stop-row board gets its first and last K columns completed
+up to row 15 (or row T, `--sideburns_top T`), and the open centre of the top
+rows (rows S+1..15 x columns K..15-K) is left for the dives. S = 11, `--backtrack_row 6`, K = 4, F = 6:
+
+```
+row 15   u  u  u  u  .  .  .  .  .  .  .  .  u  u  u  u     u  upper windows, rows S+1..15: filled
+row 12   u  u  u  u  .  .  .  .  .  .  .  .  u  u  u  u     .  open centre: left for the dives
+row 11   m  m  m  m  c  c  c  c  c  c  c  c  m  m  m  m     m  band rows F+1..S: kept as the
+row  7   m  m  m  m  c  c  c  c  c  c  c  c  m  m  m  m        backtracker built them
+row  6   l  l  l  l  c  c  c  c  c  c  c  c  l  l  l  l     l  lower windows, rows 0..F: re-tiled,
+row  0   l  l  l  l  c  c  c  c  c  c  c  c  l  l  l  l        corners and frame edges included
+                                                             c  core: never moves
+```
+
+- **K** (2..7) is the band width, counted from the frame: the left band is
+  columns 0..K-1, the right band 16-K..15. K = 4 gives 0..3 and 12..15.
+- **F** (-1..N, default N, the backtrack row) is the top of the lower
+  windows: band rows 0..F are re-tiled. -1 re-tiles nothing.
+- **The pool** is one for both bands: every piece off the stop-row board and
+  every piece on a window cell. A piece freed from one band may end up in the
+  other. Any edge may take any frame cell of the bands and any corner any
+  corner cell, in rotations mode too; under `--end_dive` the dives then treat
+  the frame as free. Clue cells keep their clue (the band is built around
+  them), and corners pinned with `--BL..--TR` take only their piece.
+- **Lower windows** are re-tiled exactly: the frame, the core beside them and
+  the kept band row F+1 above them are fixed. A re-tiling mostly swaps a
+  piece, an edge or a corner above all (5 frame colours against 17 inner
+  ones), for an unplaced one with the same colours, which frees it for the
+  top. The band rows F+1..S are not touched: each of their re-tilings is a
+  stop-row board of its own, searched on its own, so the top-row
+  near-duplicate filter (5.9) is off under the flag.
+- **Upper windows** are filled row by row, each row from the centre outward.
+  A memo cuts a row whose tops could not be filled up to row 15 (or T) even
+  if pieces could repeat; the same test, on the whole pool, drops a board
+  before anything else ("dropped at once" in the log). The upper search takes
+  only the lower pieces some re-tiling gives up.
+- **Pairing.** The four windows are searched on their own. A band solution is
+  a lower re-tiling plus an upper filling with no piece in common, a ticket a
+  left plus a right solution with no piece in common, so no piece is used
+  twice. A board whose two bands cannot both be completed writes nothing.
+- **Tickets.** A ticket leaves a centre problem: the open cells, the colours
+  the stop row and the bands show them, and the pieces left over. Each
+  distinct one is written once per configuration (its hash is the board's
+  dedup key), with no cap; a memory ceiling of 65,536 tickets per stop-row
+  board is reported if it is ever hit. Rows keep the beamer's ids.
+- **Open top (`--sideburns_top T`, default 15).** The bands are filled only up
+  to row T (above the stop row); their cells above T are emptied, any piece
+  there goes to the pool, and they are left for the dives with the centre.
+  T = 14 leaves row 15 and its two corners open: the row where nearly every
+  band dies, since all its cells are frame pieces matching an inner colour
+  below and a frame colour beside. The centre problem then also holds the
+  colours the bands' row T shows the open rows above it. A clue cell above T
+  keeps its clue.
+- **Partial tops (`--incomplete_top`).** The tickets still go to row 15, and
+  T (default 14) becomes the partials' row: the upper windows are searched to
+  row T and each filling is then carried on to row 15. A board with a ticket
+  to row 15 writes those; one without writes its tickets to row T to
+  `_partial.csv` (kind `top` in `[sum] partials:`, dived as their own batch
+  under `--end_dive`). No one-break stop rows are searched.
+- **Budget and determinism.** `--extend_nodes` bounds the candidates one board
+  tries (default 10,000,000 under the flag), shared evenly by its four window
+  searches so one too big to enumerate cannot starve the others. The right
+  upper window skips the pieces every left solution holds. Order is fixed, so
+  any thread count writes the same file.
+- Refused with `--backtrack_min_col`, `--cap_top`, `--free_top_clue`,
+  `--backtrack_unlock_right`, `--center_block` and `--lambda_corners`.
+- `[sum] sideburns K,F:` (`K,F to row T:` under `--sideburns_top`) gives the stop-row boards, those dropped at once
+  (by band), the bands completed (left, right, both), the lower re-tilings
+  and pieces released per board, tickets found and written, and the time; a
+  second line gives, per band, how many boards' upper windows reached each
+  row. `--verbose` adds `sb_both=` and `sb_tickets=` to `[dfs]`.
+
+Measured on one `--random_edges` configuration (width 10,000,
+`--backtrack_row 6`, stop row 11, 37,467 stop-row boards, 4 threads, 48 s of
+backtrack). The search costs well under a millisecond per board:
+
+| K, F | dropped at once | both bands | tickets | sideburns time (threads) |
+|---|---|---|---|---|
+| 2, -1 | 21,965 | 10,012 | 10,671 | 1.2 s |
+| 2, 6 | 605 | 10,552 | 10,929 | 2.2 s |
+| 3, -1 | 36,851 | 47 | 4 | 0.6 s |
+| 3, 6 | 2,176 | 76 | 4 | 3.3 s |
+| 4, 6 | 2,720 | 0 | 0 | 17 s |
+| 3, 6, `--sideburns_top 14` | 1,778 | 4,954 | 29,061 | 3.5 s |
+| 4, 6, `--sideburns_top 14` | 2,295 | 332 | 175 | 23 s |
+
+- The lower rows matter most for the quick test: with F = -1 the top usually
+  lacks a corner and edges whose frame colours can close it, even with pieces
+  repeating. But exact re-tilings of the lower windows rarely release more
+  than a piece or two, so the tickets grow little (+2.4% at K = 2).
+- At K = 3 most boards with both bands complete use the same top corner or
+  edge on both sides: 76 boards, 4 tickets. At K = 4 each band completes on
+  about 1 board in 800 here (left 42, right 49) and this one configuration
+  gave no board with both. An 11 h, 20-thread run over 1,862 configurations
+  (K,F = 4,5, `--backtrack_row 5`, `--clue_center`) found 19.7 M stop-row
+  boards: left 29,467, right 28,787, both 137, tickets 0. A band rarely has
+  more than one to three solutions, and the two bands draw on the same 20
+  off-board edges and 2 corners: at K = 3 only 2 of 59 boards with both bands
+  had a left and a right solution sharing no piece (a piece every solution
+  of both bands needs: an edge on 42 of them, an inner piece on 37, a corner
+  on 22). Row 15 is the hard row: the frame colours alone always close; and
+  no row-12 board was found over 37,467 row-11 boards. On the same
+  configuration `--backtrack_min_col 1` (columns 0..1 of the left side only)
+  wrote 18,958 of 34,010 boards.
+- Leaving row 15 open (`--sideburns_top 14`) turns K = 4 from nothing into a
+  ticket per 214 stop-row boards here: rows 12..14 of a band fill on about
+  1 board in 12 (left 3,141, right 3,171), against 1 in 800 to row 15.
+- A prototype that re-tiled each band as one strip from row 0 to row 15
+  (backtracked rows included) completed each band alone on nearly every
+  board at K = 4 but still gave no ticket, at 0.3 s a board.
+- With `--clue_center --clue_corners` (rotations file, stop row 10, 147
+  boards) K = 2 wrote 58 tickets and K = 3 none: the row-13 clues sit in the
+  bands. An independent brute force over the raw stop-row boards found
+  exactly the same centre problems in every tested case (K = 2..3, F = 1..7,
+  with and without clues, `--sideburns_top` 13..15).
+
+**Centre block (`--center_block C[,R]`).** The opposite of the sideburns:
+every stop-row board gets the block of its C centre columns filled above the
+stop row up to row 15, and the two squares beside it, the top corners among
+them, are left for the dives or the tail. The block is columns
+8-ceil(C/2)..7+floor(C/2): C = 8 is columns 4..11, and from stop row 11 it
+leaves two 4 x 4 squares (32 cells).
+
+- **Search.** Exact, from the pieces off the board: rows S+1..15 bottom-up,
+  each left to right, an inner piece inside and a top edge, frame up, on row
+  15 (in rotations mode only an edge the configuration dealt to the top, in
+  its spin); every joint matched. A clue cell in the block keeps its clue.
+  The frame is not re-dealt. A board costs a few microseconds.
+- **Output.** Each complete block leaves an open problem (the pieces left, the
+  colours around the open cells); each distinct one is written once. Under
+  `--incomplete_top` a board without a complete block is written to
+  `_partial.csv` (kind `top`) at its longest run, the deepest prefix of that
+  order (the first found), if the run completes the rows up to R (default 13).
+- **Budget and determinism.** `--extend_nodes` per board (default
+  10,000,000); order is fixed, so any thread count writes the same file. The
+  near-duplicate filter is off. Refused with `--backtrack_min_col`,
+  `--cap_top`, `--free_top_clue`, `--backtrack_unlock_right` and
+  `--sideburns`.
+- `[sum] center_block C` gives the stop-row boards, the longest run's mean,
+  how many blocks filled up to each row, the complete blocks and the
+  partials; `--verbose` adds `cb_full=`, `cb_blocks=` and `top_partials=` to
+  `[dfs]`.
+
+Measured on the 12 configurations of one `--random_edges` run (width 5,000,
+`--backtrack_row 5`, `--clue_center`, 4 threads): boards whose longest run
+places at least N pieces (192 + run from stop row 11, 176 + run from 10).
+
+| stop row, C | stop-row boards | time | >= 208 | >= 212 | >= 214 | 216 | best |
+|---|---|---|---|---|---|---|---|
+| 11, 6 | 126,531 | 12 min | 1,351 | 87 | 4 | 0 | 214 |
+| 11, 7 | | | 645 | 29 | 14 | 3 | 216 |
+| 11, 8 | | | 105 | 20 | 1 | 0 | 214 |
+| 10, 8 | 73.5 M | 14 min | 16,613 | 469 | 18 | 2 | 216 |
+| 10, 9 | | | 12,312 | 209 | 63 | 4 | 216 |
+| 10, 10 | | | 5,898 | 130 | 13 | 1 | 217 |
+
+- From stop row 11 the 8-wide block fills its row 12 on 4.9% of the boards,
+  row 13 on 0.08% and row 14 on none; every cell of it is inner, matched on
+  two sides among 17 colours, from the 42 inner pieces left. A band cell next
+  to the frame matches among 5 frame colours: on the same boards
+  `--sideburns 4,5 --sideburns_top 14` places 216 pieces on 166 boards.
+- Stop row 10 gives 580 times the stop-row boards in about the same time
+  (row 11 is where the backtracker's tree dies), and an 8-wide block over
+  rows 11..14 (32 cells, 56 inner pieces left) fills on 1 board in 4,400.
+  There `--center_block 8,14` writes ~16,500 partials of 208..215 pieces;
+  R = 13 would write 794,000. The block's search takes about a tenth of the run.
+- Complete blocks (the main file), on the same boards: from stop row 10,
+  C = 6 on 45,209 (206 pieces), C = 7 on 384 (211; 620 written in 12 min)
+  and C = 8 on 2 (216); from stop row 11, C = 5 on 20 (212) and C = 6..8 on
+  none. Row 15 is the bottleneck: it takes C top edges in a row from the 22
+  left, and only 7 of the 85,518 boards whose 8-wide block filled rows
+  11..14 found them. Over 60 configurations of two seeds (about a minute
+  each on 4 threads), stop row 10 with C = 8 wrote 11 blocks on 7 boards;
+  stop row 11 with C = 6 wrote none (629,000 stop-row boards).
+- An independent brute force over the raw stop-row boards found the same
+  complete blocks and longest runs (stop row 11, C = 4 and 8).
+
 ### 5.11 Finishing boards: end dives and polish (`--end_dive`, `--end_polish`)
 
 With `--end_dive M` every stop-row board is completed to 256 pieces, allowing
@@ -1618,8 +1797,8 @@ beam. The beam can also rarely differ between identical runs at several threads
 (observed: 1 run in 6 at 4 threads took a different row-7 beam). The
 finalizer's `--no_fanout_sort` gives that up: the in-cell order then follows the
 database build's thread scheduling, so its runs do not repeat. The
-backtracker, the extension and the dives are exact: given the same stop-row
-boards or roots they write the same file at any thread count.
+backtracker, the extension, `--sideburns` and the dives are exact: given the
+same stop-row boards or roots they write the same file at any thread count.
 
 ### 5.16 Options
 
@@ -1637,7 +1816,7 @@ boards or roots they write the same file at any thread count.
 | `--lambda_exhaust_inner F` | 0.15 | the bias, in u_row per weighted face; 0 = off |
 | `--exhaust_check ROW:TOL,ROW:fK,...` or `none` | S-1:6,S:4N (auto1: 8:10,S:4; auto2: 8:14,S:13; `--blackwood`: a ramp, 5.9) | up to 16 entries; below the stop row `ROW:TOL` bounds the worse marked colour's residual, `ROW:fK` the marked faces left; `S:k` lets k marked faces stay at the stop row (`S:0` exact). Given, it replaces every default: rows not listed, the stop row too, get no check. `--verbose` prints the share cut and both measures' percentiles by row |
 | `--blackwood` | off | Blackwood preset (5.9): marks c14 c22, a ramp of faces-left checks (S = 10: `2:f66,3:f49,4:f36,5:f26,6:f18,7:f14,8:f13,9:f11,10:7`); sets `--exhaust_border_color --stop_row 10 --backtrack_min_col 3 --no_top_dedup --end_dive 5000 --end_polish 6000 --parent_cap 16` unless given |
-| `--incomplete_top` | off | also write stop-row boards with two of the three segments (`_partial.csv`) or segment B alone (`_partial_B.csv`); with `--backtrack_row`, stop rows with exactly one break in columns K+1..15 instead (`_partial.csv`, dived as their own batch under `--end_dive`; 5.9), and their extension past column K searched again with one break, every board's under `--end_dive` (5.10); under `--backtrack_unlock_right`, the break anywhere on columns 1..W and the layered extension's second pass (5.9, 5.10); not unlocked without `--backtrack_row` |
+| `--incomplete_top` | off | also write stop-row boards with two of the three segments (`_partial.csv`) or segment B alone (`_partial_B.csv`); with `--backtrack_row`, stop rows with exactly one break in columns K+1..15 instead (`_partial.csv`, dived as their own batch under `--end_dive`; 5.9), and their extension past column K searched again with one break, every board's under `--end_dive` (5.10); under `--backtrack_unlock_right`, the break anywhere on columns 1..W and the layered extension's second pass (5.9, 5.10); under `--sideburns` or `--center_block`, break-free stop-row boards whose top is filled only in part instead (5.10); not unlocked without `--backtrack_row` |
 | `--beam_width K` | 250000 | boards per row |
 | `--stop_row R` | 11 | last row filled, 1..13 |
 | `--backtrack_row N` | off | exhaustive search from row N (5.9) |
@@ -1646,6 +1825,9 @@ boards or roots they write the same file at any thread count.
 | `--cap_top [N]` | 1 | the extension places the top-left border: every row-14 cell it fills is closed above; 0 = off (5.10) |
 | `--backtrack_min_col K` | 0 | write only boards whose extension fills K columns; cuts partial rows whose column 1 cannot reach row 14 (5.10). Under `--backtrack_unlock_right H,R`: band columns left open, 0..H, default H (5.9) |
 | `--no_top_dedup` | -- | keep top-row near duplicates (5.9) |
+| `--sideburns K[,F]` | off | instead of the extension: complete columns 0..K-1 and 16-K..15 (K = 2..7) of every stop-row board up to row 15, re-tiling their rows 0..F (default the backtrack row; -1 = none) for pieces; one board per distinct open centre; `--extend_nodes` is its budget per board (default 10000000), shared by its four window searches; turns the near-duplicate filter off (5.10) |
+| `--sideburns_top T` | 15 | with `--sideburns`: fill the bands only up to row T (above the stop row); their cells above T are left open, their pieces free, for the dives (14: row 15 and its corners open); with `--incomplete_top` the tickets go to row 15 and T (default 14) is the partials' row (5.10) |
+| `--center_block C[,R]` | off | instead of the extension: fill the C centre columns (8-ceil(C/2)..7+floor(C/2), C = 2..14) of every stop-row board up to row 15, row by row; every distinct complete block is written; with `--incomplete_top` a board without one goes to `_partial.csv` at its longest run if that completes row R (default 13); `--extend_nodes` is its budget per board (default 10000000); turns the near-duplicate filter off (5.10) |
 | `--backtrack_unlock_right H[,R]` | 0 | the board is the block rows 0..R-1 whole and rows R..S x columns 0..15-H (H = 2..13; R default N+1, so no beam piece is given back; 0 also gives back the beam rows and the bottom row's band part; above S: off); rows N+1..S are searched over the block's columns and the layered extension grows the band (5.9, 5.10). With `--exhaust_inner_color`: 3x the left columns are drawn, and the marked edges the band keeps count against `S:k`; `--blackwood`'s ramp holds on the beam rows only (stop row 3), and it leaves min_col and the dives alone |
 | `--beam_expand E`, `--beam_expand_row R` | 1, 7 | late width multiplier (1 = none) and its row |
 | `--lambda_J F` | 1.0 | closure weight |
@@ -1951,19 +2133,32 @@ Only edge-terminal chains of length W are needed:
 | 2 | 1.4 k | ~2.3 k | trivial | 85 |
 
 Excluding the retained board shrinks it further (a W = 5 three-round core:
-47.8 M records, ~2 s). No `--db_file` is needed.
+47.8 M records, ~2 s). No `--db_file` is needed. The searches of a later pass
+that start from one search's ties keep nearly the same pieces: one database
+excluding the pieces they all keep is built per such family, and each search
+takes its own by filtering it (the same records; at W = 4, 7 ms against 60 ms
+for a build).
 
 Dropping the no-reuse rule turns a strip into a layered graph (nodes
-`(level, signature)`, arcs database records). One backward sweep gives which
-signatures can still finish the strip and in how many ways (0.4 s per strip at
-W = 5). A branch whose signature is dead is cut by one bitset test, so a live
-branch can only fail by piece reuse; an empty live set proves the band cannot
-be filled by any pieces, reported as `[round] ... status=COLOR_DEAD level=L`.
-`--verbose` prints the live count per level.
+`(level, signature)`, arcs database records), and reachability in it is an
+exact relaxation: a branch whose signature cannot finish the strip is cut by
+one table lookup, so a live branch can only fail by piece reuse. If no start
+chain is live, no pieces at all fill the band (`--verbose`: `[round] ...
+status=COLOR_DEAD`).
+
+The oracle is evaluated lazily: a state is computed when the search first asks
+for it, depth first, and memoised with a generation per level. A later round is
+entered once per completion of the round before, and only the walls of its
+first levels change between entries, so only those levels are invalidated (the
+closure seed is computed against the pieces kept at the start, a sound
+superset). Every database record also caches its successor signature and piece
+ids, so the search decodes only records that pass both. Measured on 671 row-11
+boards (W = 4, 3 rounds, 4 threads): 39 s against 11 min for the eager-sweep
+version, same depths.
 
 - **Earlier sides** of a multi-round run must finish (the next round needs their
   wall), so they use this endpoint oracle.
-- **The final side** has no such obligation: with no `--stop_row/--stop_after`
+- **The final side** has no such obligation: with no `--stop_row`
   it uses a **depth oracle**, the maximum number of further levels reachable
   when pieces may repeat, and cuts a branch only when that upper bound cannot
   tie the deepest board found. The deepest exact prefix is kept.
@@ -1983,7 +2178,7 @@ so each round frees exactly what it will refill:
 | 1 | the right band, `16W` cells | 176 |
 | 2 | + the top band, `W(16-W)` | 121 |
 | 3 | + the left band, `W(16-W)`; all four corners and 54 of 60 border pieces re-searched | 66 |
-| 4 | a centred core, the wall column and a W-piece bottom-right anchor kept; all four sides traversed | -- |
+| 4 | everything but the centred core (rows and columns W..15-W): all four sides re-tiled | 36 |
 
 The last round's strip ends on a border chain closing row 15, so a successful run
 ends on a complete board. `--rounds 1` covering the whole empty region either
@@ -2001,30 +2196,127 @@ returns a complete board or proves none exists for that core and pool.
 frees no new region; it traverses each band the other way, a different search
 over the same cells.
 
-W defaults to 5; `--strip_width 0` picks the narrowest width whose kept region
+**4 rounds** keep only the core, `(16-2W)^2` cells (100 at W = 3), and re-tile
+the ring around it (156 cells at W = 3, 220 at W = 5). In each round's frame:
+
+- **Round 1** fills rows W..15-W beside the core. Its first level, next to
+  the core's corner, has no level below it (that band is round 4's), so it
+  starts **open**: every database record whose left colour is the core's,
+  whatever its bottom colours, that passes the search's filters, tried best
+  closure key first (the beamer's closure term, 5.5: `sum_c log((S_c-1)!!)`
+  over the free half-edges of each colour).
+- **Rounds 2 and 3** start at a corner with a border chain and end at the
+  core's far row.
+- **Round 4**, the final side, fills its whole band from a border chain and
+  closes the corner under round 1's first level. It tries the records that
+  reach deepest first, so the depth bound prunes from the start.
+- Rounds 1 and 2 end open, but the next round has to turn its corner. An end
+  is live only when some border chain and records through the next round's
+  first W-1 levels, walled by that end, reach a live state of that round
+  (piece-blind, memoised per end: the **corner oracle**).
+
+Rounds 1..3 must finish, so the search enumerates all their tilings: on the
+synthetic solution every rotation both ways returns it at W = 3 in about
+0.1 s, but on a real row-11 board at W = 4 round 2 completed ~500,000 times in
+a minute and round 3 never (the pieces run out). `--trim` (7.8) is the way
+past that. `--hold_band` and `--passes` above 1 are refused with 4 rounds.
+
+**`--keep_base`** (4 rounds) also keeps the input's W pieces on frame row 0,
+columns 16-W..15 (W-1 bottom edges and the bottom-right corner), when all are
+placed, seated and matched among themselves (`[board] ... base=kept`, else
+`base=free` and the open start). Round 1 then grows from them at level 1; its
+levels 1..W-1 have no wall (the cells left of them are round 4's) and take any
+inner left colour, and round 4 ends on the W x W block they form with the base,
+matching it exactly. The use: a stop-row-11 beamer board with
+`--backtrack_min_col 3 --cap_top` has a complete 4 x 4 top-left block, so
+`--rotate 2 --strip_width 4 --keep_base` keeps it as the base, and the input
+itself tiles rounds 1..3.
+
+W defaults to 4; `--strip_width 0` picks the narrowest width whose kept region
 is complete and break-free (`16 - rows filled` for a board filled in whole rows).
 The centre cells are inside the core at every width, so a centre clue is
 inherited, never placed.
 
-### 7.3 What it writes
+### 7.3 Output, passes and threads
 
-The search is exhaustive and deterministic. A complete board is a solution; an
-exhausted search is a proof that this core admits no break-free refill of these
-bands, unless a budget (`--max_nodes`, `--time_limit`, `--wall_time`,
-`--max_emitted`) stopped it: each input's `[board]` line reports `status=DONE`,
-`BUDGET` or `TARGET` (`--target_ties` reached).
+The search is exhaustive (rounds 1..3 under `--trim` excepted, 7.8). Each search gets one `[board]` line:
+`status=DONE` (exhausted: a complete board is a solution, otherwise no
+break-free refill of these bands goes further), `BUDGET` (`--time_limit` hit),
+`STOPPED` (`--wall_time`, `--max_emitted` or a signal), `SKIP` with the reason
+the board cannot be cut this way (the kept region, in input coordinates), or
+`DUP` (same kept region, and pass, as a search already made, whose boards are
+written there). It shows `pieces=before->after`, the ties (`ties=` kept,
+`apart=` how many differ by `--tie_depth`, `found=` every board at the deepest
+reach), the spiral, and, when a pass fell short of its start,
+`why="no RIGHT strip completes (round 2 of 3) ..."`. The summary counts
+statuses, skip reasons and the rounds that never completed.
 
-Per input board it writes the deepest board reached (most pieces placed);
-`--ties N` keeps up to N at that depth that differ at least `--tie_depth` levels
-behind the newest placement; `--target_ties N` stops an input once N boards
-reach the endpoint. `--breaks B` then fills the rest of the deepest board
-greedily (the backtracker's stuck dive), with at most B mismatches; measured on
-455-457 boards: 48 freed cells refilled for 27-40 breaks, 160 for 48-52.
+Each search keeps up to `--ties N` of the deepest boards reached (most pieces
+placed). Every board at that depth is counted, and a uniform sample of up to
+1024 (4N above N=256) is kept; from it the first found is picked, then each
+time the board farthest from those picked (most pieces placed differently),
+among those that differ from all of them at least `--tie_depth` chain levels
+behind the newest placement. The summary's `ties per search` line gives the
+median, 90th percentile and maximum of `found` and `apart`, to calibrate N.
+Picking the most different ties instead of the first found doubles the gap
+between the two closest of 4 ties (11.7 pieces moved against 5.9).
+`--breaks B` also writes, per final search, its first board filled greedily
+(the backtracker's stuck dive) with at most B mismatches; measured on 455-457
+boards: 48 freed cells refilled for 27-40 breaks, 160 for 48-52.
 
-Everything goes to the output CSV (replaced at startup), canonical rows with ids
-`<input-id>_<line><tag><n>`: tag `s` solved, `d` deepest, `j` hold-join,
-`f` break-filled. A break-free partial's score is `480 -` the junctions its
-holes leave open, not a measure of damage. `outputs.txt` is written beside it.
+**`--passes N`** (rounds 1..3) is a large-neighbourhood search over the
+border, as a tree: each later pass starts one search from every tie of each
+search of the pass before, reverses the spiral and ends on the same side, with
+the same rounds and `--hold_band`, which keeps what the last pass left in the
+far half of that side and searches the near half up to it. A branch stops
+after two passes without a gain. The final searches' ties are written, up to `ties^N` boards
+per input (a later search that cannot reach its start board writes the start
+board). The standing use: row-11 beamer boards with `--rotate -1 --rounds 3
+--strip_width 4 --passes 2 --ties 20` re-search three sides, pulling pieces
+into the top gap from both directions. Measured while pass 2 still took the
+earlier 4-round shape (a kept wall column and corner anchor) where it could,
+on 474 distinct row-11 boards
+(192 pieces), 4 threads: pass 1 adds 8 pieces on average (+24 at most), pass 2
+brings it to 14.2 in 31 s (1,371 pass-2 searches, 206 of them duplicates;
+2,225 boards written, two thirds at their line's best depth); with
+`--tie_depth 0`, 14.7 in 46 s (41,089 boards). A third and fourth pass from
+one tie each added under 0.1.
+
+Through the distiller at equal budget (one beamer run) the 2,225 boards
+finished at 463, like the raw beamer boards and the old single-line passes,
+but nine of the top ten (the 463 among them) came from a pass-1 tie other than
+the first. The 41,089 boards of `--tie_depth 0` (10 min to distil) also gave
+463, twice. Finished directly with the diver (5,000 dives, 2,000 polish
+rounds), 150 of these beamer boards scored 457.75 on average against 457.09
+for their deepest roundhouse board. That is one beamer run, too few boards to
+judge, and the diver's broken-edge finish is not what the roundhouse aims at:
+extending a board without breaks.
+
+Everything goes to the output CSV (replaced at startup), canonical rows with
+ids `<input-id>_<line><tag><n>`, or
+`<input-id>_<line>p<pass><tag><n1>-<n2>...` with `--passes` (the tie picked in
+each pass): tag `s` solved, `d` deepest, `j` hold-join (a held half met with a
+mismatched seam), `f` break-filled, `i` the input unchanged. A break-free
+partial's score is `480 -` the junctions its holes leave open. `outputs.txt` is
+written beside it.
+
+Every searched board leaves at least one row, so roundhouse calls chain
+without losing boards. A result scoring below its input is not written; a
+board none of whose results reaches its input's score is written as it came
+(`i`). A `DUP` board counts its twin's results, so it is written back only
+when they score below it. A board identical to one already written is not
+written again; `[sum] not written:` counts both kinds. `--emit_any` writes
+every result instead, even below the input, and no input. `SKIP` boards (not
+searched) are not written.
+
+Threads: with at least as many searches in a pass as threads, each thread runs
+its own (its own database and oracles; with as many families as threads, a
+family's searches run on one thread and share its database); with fewer, they
+run one at a time, the database and oracle sweeps use every thread, and round
+1 is cut into subtrees the threads share, with one deepest-board bound. Which
+ties are kept can then depend on thread timing. `--verbose` adds per-round,
+oracle and database lines, a `[result]` line per board and a `[progress]` line
+every minute.
 
 `--clue_center` only verifies (the centre is in the core); `--clue_corners`
 holds the four corner clues, which the rounds do free, by filtering records and
@@ -2047,24 +2339,289 @@ well short of the top. The useful output is the deepest board, for Stage C.
 
 | option | default | meaning |
 |---|---|---|
-| `--rounds N` | 3 | 1..4 bands (7.2) |
-| `--strip_width W` | 5 | 2..5; 0 = narrowest usable |
-| `--rotate K` | 1 | -3..3 quarter-turns before the cut |
-| `--ccw` / `--cw` | `--ccw` | spiral direction |
-| `--hold_band` | off | rounds 1..3: keep the occupied cells in the half of the final side opposite the traversal and search the other half |
-| `--stop_row R`, `--stop_after N` | -- | stop the final side at frame level R, or after N new levels |
+| `--rounds N` | 3 | 1..4 bands; 4 keeps only the centred core (7.2) |
+| `--strip_width W` | 4 | 2..5; 0 = narrowest usable (`--columns`: the window, 1..8, default 3) |
+| `--rotate K` | 1 | -3..3 quarter-turns before the cut (`--columns`: default 0) |
+| `--ccw` / `--cw` | `--ccw` | spiral direction (of pass 1) |
+| `--columns [a,b,..]` | off | slide a W-column window across the frame, refilling it from the bottom; no column ends lower. With a list, only the windows starting at those frame columns, in that order (7.6) |
+| `--reflow [a,b,..]` | off | free the `--columns` windows and write every break-free re-tiling of their cells (same cells, same score), each board once (7.7) |
+| `--hold_band` | off | rounds 1..3: keep the occupied cells in the half of the final side opposite the traversal and search the other half (7.3) |
+| `--keep_base` | off | 4 rounds: also keep round 1's base (frame row 0, columns 16-W..15) when the board has it complete and matched; round 1 grows from it, round 4 ends on it (7.2) |
+| `--trim [N]` | off | 4 rounds: rounds 1..3 as a beam keeping the N best boards per level by closure key, plus the input's own path; round 4 exact from each round-3 completion. Bare `--trim`: widths 100, 300, 1000, .. 100,000 until two add no piece (7.8). Off (or 0) = exhaustive |
+| `--passes N` | 1 | rounds 1..3: passes, alternating direction, each from every tie of the last (7.3) |
+| `--stop_row R` | -- | stop the final side at frame level R (not with `--hold_band` or `--passes` above 1) |
 | `--BL/--BR/--TL/--TR P` | -- | pin a corner piece by its role on the input board |
-| `--ties N`, `--tie_depth N`, `--target_ties N` | 1, 2, 0 | output volume (7.3) |
-| `--breaks B` | 0 | greedy fill with at most B mismatches |
-| `--max_nodes N`, `--time_limit S` | 0, 600 | per input board |
+| `--ties N`, `--tie_depth N` | 1, 2 | most different boards kept per search, and how much they differ (7.3; `--reflow`: variants per input, default all, and the rows below a column's top a change must reach, default 0, 7.7) |
+| `--breaks B` | 0 | greedy fill with at most B mismatches (`--columns`: each column may hold B breaks, on its pieces' left or bottom sides, 7.6) |
+| `--time_limit S` | 600 | seconds per search (`--columns`: per window, default 10; `--reflow`: per window, default none) |
 | `--wall_time S`, `--max_emitted N` | 0, 0 | per run |
+| `--emit_any` | off | write each search's results even when they score below its input (default: such results are dropped and the input is written back, tag `i`, 7.3) |
 | `--clue_center`, `--clue_corners` | off | 7.3 |
-| `--no_transition_cache` | cache on | decode successors on the fly (debug; must give identical output, checked by the gate) |
 | `--start_row N`, `--num_rows N` | 0, 0 = all | input window |
-| `--shard_count N`, `--shard_index I` | 1, 0 | every N-th row of the window, for parallel processes (use different outputs) |
-| `--threads N`, `--verbose`, `--print_cmd` | all, off, off | threads for database and oracle work; the DFS is serial |
+| `--threads N`, `--verbose`, `--print_cmd` | all, off, off | 7.3 |
+
+### 7.6 `--columns` -- sliding column windows
+
+```
+bin/E555_roundhouse seed.txt boards.csv output.csv --columns [a,b,..] [--strip_width W] [--rotate K] [--cw]
+```
+
+A separate mode on the same frame. A window of W columns (default 3) slides
+across the frame one column at a time (windows at columns 0..16-W). Each
+window is freed from frame row 0 up, border cells included, and refilled from
+the bottom by exhaustive backtracking with the freed pieces and every piece not
+on the board. A column's height is its filled cells contiguous from row 0. The
+columns of a window end at their own heights, but none may end lower than it
+started: the cells below the start heights must all be refilled, break-free,
+and only those above may stay empty. The refill with the most pieces, then the
+tallest columns from left to right (the first found among equals), replaces the
+window only when it places more pieces than were freed; otherwise the window
+stays as it was. Each window sees the windows before it, and a window whose
+columns are all complete is skipped. A piece above a gap in its column, and a
+clue piece on its cell under `--clue_center`/`--clue_corners`, stays where it
+is and the refill must match it; an empty clue cell takes only its clue piece.
+
+A list after `--columns` searches only the windows starting at those frame
+columns (each 0..16-W), in the order given; a repeat searches a window again
+after the ones before it have changed. The numbers are frame columns, as in the
+`[window] cols=` lines: at `--rotate 0 --ccw` the input's columns, otherwise
+counted from the edge where the full sweep starts (table below). For example,
+beamer boards written with `--backtrack_min_col 3` have columns 0..3 complete:
+`--columns 3,4` searches columns 3-5, then 4-6, two chances at columns 4 and 5.
+
+The search goes row by row from the bottom. The cells below the start heights
+try their own pieces first, so the first refill found is the original plus
+whatever grows on it. The bound is a relaxed reach per column: how high it
+could grow from its current top colour if pieces could repeat and only the
+cells already on the board constrained it. A branch that cannot beat the best
+refill, or that has a column unable to regain its start height, is cut. A
+window that runs out of `--time_limit` (default 10 s per window here) keeps the
+best refill found. Next to a complete column with no wall beside it over many
+rows the refills cannot be exhausted, and those windows run to the limit.
+
+| `--rotate` | `--ccw`: columns grow from, sweep starts at | `--cw` |
+|---|---|---|
+| 0 (default) | bottom, left | bottom, right |
+| 1 | right, bottom | left, bottom |
+| 2 | top, right | top, left |
+| 3 or -1 | left, top | right, top |
+
+One board per input is written, rows in input order, ids
+`<input-id>_<line><tag><gain>`: tag `s` complete, `c` otherwise, and the
+pieces added (`c0` is the input unchanged). The output does not depend on the
+thread count unless a window hits `--time_limit` or `--wall_time`. Each board
+gets one `[board]` line: `pieces=a->b (+d)`, the windows searched, improved,
+out of time and skipped as complete, and `moved=`, the pieces placed again
+below a window's start heights (mostly ones the previous, overlapping window
+had just placed). `--verbose` adds a `[window]` line per searched window
+(heights before and after, nodes, seconds). An input with a break, a piece
+seated against the frame wrongly or a misplaced clue is reported `SKIP` with
+the cell and not written. For another sweep, run it again on its output, for
+example with another `--rotate`. The strip-search flags (`--rounds --passes
+--ties --tie_depth --hold_band --keep_base --trim --stop_row` and the corner
+pins) are refused.
+
+**`--breaks N` with `--columns`** lets each frame column hold N breaks (N = 1:
+at most 16 per board). A joint belongs to the column of the piece whose left
+or bottom side it is, so a column's budget is its own; the joint on a window's
+right side belongs to the column right of it. An input may then carry breaks,
+and a column already holding N or more gains none. Each window is searched
+twice within its `--time_limit`: first without new breaks (as without the
+flag), then with them, starting from that refill so it is only replaced by a
+better one. The best refill is the most pieces, then the fewest breaks, then
+the tallest columns from the left; the pieces that break a side are tried
+after those that match. The reach bound counts mismatches too. `[board]`
+lines add `breaks=a->b` and the summary the breaks per board. The ownership
+follows the frame: a board swept again at another `--rotate` may start with
+two breaks in a column, which it keeps but does not add to.
+
+Measured with `--breaks 1` on the same 671 boards (4 threads, 10 s per window):
+
+| `--rotate` | pieces added: mean (max) | breaks per board: mean (max) | score: mean (max) | windows at the limit | wall |
+|---|---|---|---|---|---|
+| 0, no breaks | +39.9 (45) | 0 | 414.3 (424) | 0 | 0 s |
+| 0 | +53.4 (58) | 13.9 (16) | 438.0 (449) | 0 | 2m30s |
+| 2, no breaks | +45.4 (50) | 0 | 424.0 (435) | 0 | 1 s |
+| 2 | +56.6 (60) | 13.8 (16) | 442.7 (451) | 86 of 9394 | 34 min |
+
+- Every board scores higher than its break-free sweep, and the output does
+  not depend on the thread count when no window hits the limit.
+- A build without the break layers of the bound wrote the same boards. An
+  independent enumeration with the ownership rule found the same best refill
+  (pieces, breaks, heights) for the first window of 114 cut boards (one- and
+  two-column windows, most of them needing breaks).
+- Breaks do not make a better start for a dive: the diver finished these
+  boards 7 to 8 points below the inputs, as without breaks.
+
+Measured on the 671 row-11 beamer boards of the real puzzle (192 pieces, the
+centre clue on), 4 threads, defaults otherwise. Every output was checked
+outside the tool: break-free, legal against the frame, no piece twice, no
+column lower.
+
+| `--rotate` | pieces added: mean (max) | windows searched, at the limit | wall |
+|---|---|---|---|
+| 0 | +39.9 (45) | 9394, 0 | 0 s |
+| 1 | +29.5 (43) | 2684, 90 | 4m34s |
+| 2 | +45.4 (50) | 9394, 0 | 1 s |
+| 3 | +41.2 (46) | 2684, 121 | 5m34s |
+
+Heights count from frame row 0, so the rotation decides which edge the columns
+hang from, whether the input's pieces lie below the start heights (freed and
+refilled) or above a gap (fixed), and where the holes left over end up:
+
+- **Rotation 0:** the columns hang from the bottom edge. Each window frees its
+  36 input pieces, must put rows 0..11 back, and grows up into rows 12..15.
+  Trying the original pieces first keeps the core almost as it was (0.7 input
+  pieces move per board). The holes collect at the top border, which a column
+  reaches only when it is full: rows 12 and 15 end 73% and 52% filled.
+- **Rotation 2:** the columns hang from the empty top edge. Every input piece
+  is above the gap and stays fixed, so this is a pure fill of the band. The
+  top border row goes in first and ends 95% filled. The holes collect at the
+  seam with row 11, where a cell must match all four sides: row 12 ends 42%
+  filled.
+- **Rotations 1 and 3** run along rows. Rotation 1 starts at row 10, so its
+  first windows rebuild the complete rows 10 and 11 (these are the windows at
+  the limit), and it reaches the top border row last (27% filled). Rotation 3
+  starts at the top and builds rows 13..15 as a block hanging off the left
+  edge (98% filled), so row 12 then has to match both row 11 and row 13 (3%
+  filled).
+- At every rotation the cells fill best where the sweep starts, because the
+  pieces that fit best get used up first.
+
+- `--cw` is within 0.8 of `--ccw` at every rotation.
+- At rotations 1 and 3 the complete rows 0..11 become complete frame columns,
+  so only the windows at the empty band are searched.
+- The bound is exact: a build without it wrote the same boards at rotations 0
+  and 2, 66 to 700 times slower. An independent plain enumeration found the
+  same best refill for the first window of 293 cut boards (complete columns
+  cut to random heights, some with floating pieces).
+- The limit hardly matters here. On 100 of the boards, `--time_limit 0.1`
+  gives the same gain as 10 (rotation 1: +28.9 against +28.7; rotation 3:
+  +41.1 against +41.5), in 4 s instead of minutes.
+- Wider windows gain a little more (rotation 2, 100 boards: W=1 +41.6, W=3
+  +45.4, W=5 +46.3, W=8 +46.7), but from W=6 windows start hitting the limit.
+- A second sweep in the same direction adds nothing; one at rotation 0 after
+  rotation 2 adds +1.8.
+- The fill is not a good start for a dive. The diver (`--end_dive 5000
+  --end_polish 2000`) finished the swept boards 7 to 8 points below the
+  inputs, lower on almost every board (rotation 2: 451.0 against 457.9 on
+  average). Packing the most pieces break-free leaves the top with the pieces
+  that fit worst.
 
 ---
+
+### 7.7 `--reflow` -- every re-tiling of a column window
+
+```
+bin/E555_roundhouse seed.txt boards.csv output.csv --reflow [a,b,..] [--strip_width W] [--rotate K] [--cw] [--ties N] [--tie_depth D]
+```
+
+A third mode on the `--columns` frame, for multiplying boards rather than
+growing them: the same windows (W = 3, `--rotate 0`, the same list syntax and
+direction table) are freed the same way, and every **exact** re-tiling of the
+freed cells is written. Every cell below a column's start height takes a piece,
+break-free, from the window's own pieces and every piece off the board; the
+cells above stay as they are. A variant therefore covers the same cells with
+the same score, and brings pieces from off the board into the grown region (or
+reshuffles its own). An input with a break is `SKIP`ped.
+
+- **Each board once.** A variant's changed cells span frame columns m..M; it
+  belongs to the first window of the sweep (or list) that covers m..M, the
+  only one that writes it. Any covering window finds the same board, so this
+  loses nothing, and the search cuts a branch as soon as the columns that
+  would set it apart from an earlier window are all placed unchanged. A
+  board reached from two inputs is written for the first.
+- **Output.** Rows in input order: the input itself (`<id>_<line>i`), then
+  its variants `<id>_<line>r<c0>_<n>` (window start c0, n-th kept by that
+  window).
+- **`--ties N`** writes at most N variants per input, the windows in turn
+  (each one's first, then each one's second, ..); each window stops after N.
+  Without it, every variant is written.
+- **`--tie_depth D`** (default 0 here) keeps only the variants that change a
+  cell at least D rows below the top of its column: 0 counts a swap in the
+  stop row alone.
+- **Limits.** `--time_limit` is per window and off by default: a window along
+  an open side (an empty column beside full ones, as `--rotate 1` gives on a
+  stop-row board) has astronomically many re-tilings, so bound those runs with
+  `--time_limit`, `--ties` or `--max_emitted`. A window out of time keeps what
+  it found (`BUDGET`). The variants wait in a temporary file per thread beside
+  the output (removed at once, about 0.8 KB each), so memory stays flat.
+- **Reporting.** `[board]` gives the windows searched, those out of time,
+  the variants found and kept; `--verbose` adds a `[window]` line per window.
+  The output does not depend on the thread count unless a window runs out of
+  time. `--breaks`, `--emit_any` and the strip flags other than `--ties` and
+  `--tie_depth` are refused.
+
+### 7.8 `--trim` -- a beam through rounds 1..3
+
+With 4 rounds the exhaustive search must enumerate every tiling of rounds
+1..3 before round 4 sees one, and from W = 4 up it thrashes there (7.2).
+`--trim N` runs rounds 1..3 as a beam instead:
+
+- **Layers.** Each layer places one more level on every board it keeps. The
+  children come from the exact search itself (one level of `strip_dfs`, or
+  the round's start: open start, border chains), so every filter, the oracles
+  and the round changes apply unchanged.
+- **Selection.** Children with the same future are merged: the same pieces
+  placed, round, level and end signature, and the same colours still facing a
+  later round (round 1's open bottoms, the previous round's end while it walls
+  this one). The N with the best closure key (7.2) stay, ties by push order,
+  plus the node that so far repeats the input's own pieces. So when the input
+  tiles rounds 1..3 (a `--keep_base` board), round 4 is searched from it.
+- **Round 4** runs exactly from each round-3 completion, best key first,
+  sharing the depth bound and the tie pool. A beam that dies before writes its
+  deepest dead ends. One that runs out of time writes its deepest layer.
+- **Determinism.** A layer's children are merged in node order, so the beam
+  is the same at any thread count. Round 4's ties depend on timing, as in the
+  exhaustive search.
+- **Cost.** Linear in N, plus the start layers. Round 1's open start and each
+  corner add every live start to the pool: at W = 5 that is about 5 M open
+  starts per beam (~4 s) and about 5,000 corner chains per kept board.
+
+**Bare `--trim` (auto width)** runs beams of width 100, 300, 1000, 3000, ..
+up to 100,000 in turn, and stops when:
+- two widths in a row add no piece (`flat`);
+- a beam dropped nothing, so it was exact (`exact`);
+- round 4 completed (`complete`);
+- `--time_limit` ran out (`time`);
+- or 100,000 was done (`widest`).
+
+A later width keeps only boards deeper than the best so far, so the result
+and its ties come from the width that reached it. The `[board]` line gives
+that width (`trim=1000`). The summary counts, over all searches, the widths
+that found the results and why the widening stopped:
+`[sum] --trim widths that found the results: 100:6 300:1 1000:1; widening
+stopped: flat 8`. `--verbose` adds one line per width: N, where the beam
+ended (`completions=` handed to round 4, or `died_at=roundR/levelL`), the
+boards pushed, the best pieces so far (`(no gain)` when it did not grow),
+seconds, and the stop reason on the last.
+
+**Measured** (8 real boards: beamer `--stop_row 10 --center_block 10,12`,
+198..203 pieces; `--rotate 2 --clue_center`, 4 threads, one search each;
+times per search include the W-wide database, ~10 s at W = 5):
+
+| W | exhaustive | `--trim 1000` | bare `--trim` |
+|---|---|---|---|
+| 3 | 156.2 avg, < 0.1 s; round 1 or 2 never completes | 154.8 avg | 156.2 avg; stops `exact` on 7 of 8 boards (the beam was the exhaustive search) |
+| 4 | 187.5 avg in 20 s (`BUDGET`); round 3 never completes | 170.5 avg in ~0.5 s; round 3 never | 177.5 avg; every width dies in round 3 |
+| 5 | 197.2 avg in 20 s (`BUDGET`); round 3 never completes | 195.4 avg in ~13 s; rounds 1..3 complete on all 8 | 196.0 avg in 22..163 s; found at width 100 (6 boards), 300, 1000; all stop `flat` |
+
+Choosing N:
+- **W = 3:** no trim. The exhaustive search ends in well under a second, and
+  bare `--trim` stops `exact` anyway.
+- **W = 4:** rounds 1..3 did not complete with either method on these boards,
+  and the exhaustive search, bounded by `--time_limit`, went deeper (its
+  depth-first dives reach further into round 3 than any beam).
+- **W = 5:** use bare `--trim`, or `--trim 300` for a fixed cost of ~6 s per
+  search plus its database. Every width from 100 up completes rounds 1..3.
+  Wider beams added pieces on 2 of 8 boards (300 on one, 1000 on another) and
+  nothing beyond 1000. Round 4, 80 cells exact, is what limits the result.
+- A larger N pays when `--verbose` shows `died_at=` moving deeper as N grows.
+  When a width already reaches round 4 (`completions=`), widen only while
+  the `[trim]` lines still gain pieces.
+
+`--trim` is not exhaustive. It can miss a tiling the exhaustive search finds,
+and the closure key is a weak guide where the pieces run out.
 
 ## 8. The whirlpool -- re-growing from every side
 
