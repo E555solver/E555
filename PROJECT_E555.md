@@ -2244,8 +2244,9 @@ inner left colour, and round 4 ends on the W x W block they form with the base,
 matching it exactly. The use: a stop-row-11 beamer board with
 `--backtrack_min_col 3 --cap_top` has a complete 4 x 4 top-left block, so
 `--rotate 2 --strip_width 4 --keep_base` keeps it as the base, and the input
-itself tiles rounds 1..3. Since round 4 grows from both ends, the open start
-does slightly better on these boards (7.8).
+itself tiles rounds 1..3. It is faster than the open start and keeps the
+input's corner block; the open start, with round 4 grown from both ends,
+gains a level on a few boards (7.8).
 
 W defaults to 4; `--strip_width 0` picks the narrowest width whose kept region
 is complete and break-free (`16 - rows filled` for a board filled in whole rows).
@@ -2687,15 +2688,20 @@ Choosing N:
   (best 216 -> 220), none at W = 5. `--one_end` gives the same pieces as
   before on every board.
 - Without it, round 4 rebuilds the corner block from the far end: every
-  board gains, and the open start beats the kept base.
+  board gains over the one-ended open start. Board by board against the kept
+  base, it is better on 7 of 89 (one level each) and worse on none, but takes
+  2 to 2.4 times as long, and 30 of 89 results replace the input's corner
+  block with other pieces at the same count.
 - A wider core: W = 5 on stop-row-11 boards (width 1000) goes from 194.2 to
   208.4 (best 216), against 209.2 in.
 - With `--rounds 3 --rotate -1` on the 42 W = 4 results, the final side is
   round 4's open band. One-ended, every board lost pieces (212.8 -> 200.1);
   two-ended, none did (213.1, 3 gained).
 
-On these boards use bare `--trim`, without `--keep_base` (it was needed only
-while round 4 grew from one end).
+On these boards use bare `--trim` with `--keep_base`: it is faster (round 1
+starts from the base's one signature, not from every record beside the core)
+and keeps the input's corner block. The open start is an occasional extra
+try, for a level on a few boards.
 
 `--trim` is not exhaustive. It can miss a tiling the exhaustive search finds,
 and the closure key is a weak guide where the pieces run out.
