@@ -60,8 +60,8 @@ def path(node, names, x, out):
     while "leaf_value" not in node:
         f = node["split_feature"]
         go_left = float(x[f]) <= node["threshold"]
-        out.append("  %s = %.6g %s %.6g -> %s" % (names[f], x[f], "<=" if go_left else ">", node["threshold"],
-                                                  "yes" if go_left else "no"))
+        out.append("  is %s <= %.6g?  it is %.6g: %s" % (names[f], node["threshold"], x[f],
+                                                       "yes, left" if go_left else "no, right"))
         node = node["left_child"] if go_left else node["right_child"]
     out.append("  leaf: %+.4f" % node["leaf_value"])
 

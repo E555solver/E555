@@ -30,11 +30,13 @@ WHAT IS LEARNED (see README.md, "What the model learns")
 
   and the coefficients are chosen on held-out configurations to maximise what
   the beam actually does with a score: keep the best `width` children of each
-  pool. The objective is the share of the pool's ALIVE children (F > 0) the
-  kept set captures plus the share of its depth gain (2^D - 1, dense where
+  pool. The objective is the share of the shortlist's ALIVE children (F > 0)
+  the kept set captures plus the share of its depth gain (2^D - 1, dense where
   alive children are rare), both estimated from the stratified sample with its
-  inclusion weights. The search is a coordinate ascent over each term's
-  coefficient, on terms scaled to unit spread within pools.
+  inclusion weights. The shortlist (--model_rerank x width by the hand score)
+  holds every child a rerank can move; the tail beyond it is not counted.
+  The search is a coordinate ascent over each term's coefficient, on terms
+  scaled to unit spread within pools.
 
   The board model is a fourth booster, l2 on the fast-dive score of a stop-row
   board (both the beam's own dived boards and the teacher's).
@@ -137,10 +139,12 @@ def pool_keys(nodes):
 
 
 def selection_recall(nodes, score, value, rerank=4.0, rows=None, idx=None):
-    """Per row: the share of the pools' `value` mass (weighted by the sample's
-    inclusion weights) that keeping each pool's best `width` children by `score`
-    captures. Only binding pools (kept > width) count. The model may only lift
-    children of the shortlist (pos < rerank x width); the rest follow in their
+    """Per row: the share of the shortlist's `value` mass (weighted by the
+    sample's inclusion weights) that keeping each pool's best `width` children
+    by `score` captures. Only binding pools (kept > width) count. The model may
+    only lift children of the shortlist (pos < rerank x width), so that is the
+    mass it is judged on: the tail beyond it is the same for every score, and
+    its huge sample weights would only add noise. The rest follow in their
     original order, as in the beamer. Returns {row: (captured, total, pools)}
     and per-pool arrays for the bootstrap."""
     if idx is None:
@@ -171,7 +175,7 @@ def selection_recall(nodes, score, value, rerank=4.0, rows=None, idx=None):
         cw = np.cumsum(w[o]) - w[o]
         sel = np.zeros(len(ii), bool)
         sel[o[cw < width]] = True
-        cap, tot = float((w * v)[sel].sum()), float((w * v).sum())
+        cap, tot = float((w * v)[sel].sum()), float((w * v)[elig | sel].sum())
         c = out.setdefault(row, [0.0, 0.0, 0])
         c[0] += cap; c[1] += tot; c[2] += 1
         per_pool.append((row, int(nodes.group[ii[0]]), cap, tot))
@@ -329,7 +333,8 @@ def main():
     ap.add_argument("--trees", type=int, default=600, help="boosting rounds at most (default 600)")
     ap.add_argument("--leaves", type=int, default=31)
     ap.add_argument("--min_leaf", type=int, default=100)
-    ap.add_argument("--lr", type=float, default=0.05)
+    ap.add_argument("--lr", type=float, default=0.1,
+                    help="learning rate (default 0.1: half the trees of 0.05 at the same recall, so half the cost a child)")
     ap.add_argument("--patience", type=int, default=50, help="early stopping rounds")
     ap.add_argument("--monotone", action="store_true", help="physics-direction monotone constraints")
     ap.add_argument("--rerank", type=float, default=4.0, help="the beamer's --model_rerank (shortlist)")
@@ -574,7 +579,8 @@ def write_report(args, m, binding_rows, nodes, alive, D, part):
         k = nodes["row"] == r
         L.append("| %d | %d | %.2f%% | %.2f |" % (r, k.sum(), 100 * alive[k].mean(), D[k].mean()))
     L.append("\n## The decision: keep the best `width` of each binding pool\n")
-    L.append("Share of the pool's alive children kept (inclusion-weighted), test configurations. "
+    L.append("Share of the shortlist's alive children kept (inclusion-weighted; the shortlist is the best "
+             "--model_rerank x width by the hand score, the only children a rerank can move), test configurations. "
              "`hand` is the beamer's score, `glm` a logistic re-weighting of its parts, "
              "`F`/`D`/`Q`/`R` one booster alone, `shared` the one blend fitted over all rows, `blend` the "
              "bundle (the shared blend, or a row's own where it earned one). Below the rows: the same over all "

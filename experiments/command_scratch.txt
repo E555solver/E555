@@ -94,11 +94,10 @@ bin/E555_roundhouse data/seed_Edge5.txt beam_cb10/beam_completions_random_10_par
   --rounds 4 --strip_width 5 --rotate 2 --trim --clue_center --ties 4 --time_limit 300 --threads 20 --print_cmd \
   > rh_cb10_w5.out 2>&1
 
-# 2026-12-16: LightGBM beam (experiments/lightGBM), round 0 on the workstation: the hand beam labels rows 5..10 overnight (exhaustive teacher + fast dives), then trains and runs the hand, model, board and backtrack arms 2 h each on fresh borders (read runs/w0/model/report.md, then runs/w0/compare.txt).
+# 2026-12-17: LightGBM root selection (experiments/lightGBM) at S = 11: label the row-6 candidates of today's route (hand beam to row 6, exhaustive search above) for 4 h, train, then 2 h each of the hybrid and of the hybrid with the model choosing its 20,000 roots (read runs/w0/model/report.md, then runs/w0/compare.txt).
 cd experiments/lightGBM && make && pip install -r train/requirements.txt
-bash run_round.sh DB_FILE=$HOME/db/E555_center.db ROUND=w0 LEARN_SEED=1000 LEARN_TIME=10h \
-  ARM_TIME=2h ARMS="hand model board hybrid" THREADS=32
+bash run_round.sh DB_FILE=$HOME/db/E555_center.db ROUND=w0 LEARN_SEED=1000 LEARN_TIME=4h ARM_TIME=2h THREADS=32
 
-# 2026-12-16: LightGBM beam, DAgger round 1: model w0's beam visits new states, the teacher labels them, the model retrains on both rounds, and the arms run again on the same arm borders.
-bash run_round.sh DB_FILE=$HOME/db/E555_center.db ROUND=w1 LEARN_SEED=1100 MODEL=runs/w0/model/bundle.txt \
-  LEARN_DIRS="runs/w0/learn runs/w1/learn" LEARN_TIME=10h ARM_TIME=2h ARMS="hand model board hybrid" THREADS=32
+# 2026-12-17: LightGBM root selection where the search is no longer cheap: S = 12 from row 7 (labels of the row-7 roots, overnight), then the same two arms.
+bash run_round.sh DB_FILE=$HOME/db/E555_center.db ROUND=w12 STOP_ROW=12 HYBRID_ROW=7 LEARN_SEED=1200 \
+  LEARN_TIME=8h ARM_TIME=3h THREADS=32

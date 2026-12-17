@@ -505,35 +505,46 @@ typedef struct {
 static LgChild *g_lg_kids = NULL;
 static uint32_t g_lg_kids_cap = 0;
 
-/* Choose up to L of the row's kept children: half from the positions the beam
-   would keep (0..width), half from the rest, uniformly within each stratum,
-   from the configuration's own stream. A stratum smaller than its quota is
-   taken whole and its unused quota goes to the other. weight = stratum size /
-   children drawn from it, so a weighted sum over the sample estimates the sum
-   over the pool. */
+/* Choose up to L of the row's kept children in three strata, uniformly within
+   each, from the configuration's own stream:
+     0  the positions the beam would keep by the hand score   [0, width)      3/8 of L
+     1  the rest of the --model_rerank shortlist              [width, R x width)  3/8
+     2  the tail, which no rerank can lift                    [R x width, kept)   1/4
+   The model's whole decision lives in strata 0 and 1, so they get the sample
+   and its weights stay small; the tail is there for the boosters to see what
+   lies beyond. A stratum smaller than its quota is taken whole and its unused
+   quota passes to the next one (then back to the first). weight = stratum size
+   / children drawn from it, so a weighted sum over the sample estimates the sum
+   over the pool. R = --model_rerank (4 by default; 0 = no shortlist: two strata). */
 static uint32_t lg_sample(uint32_t kept, uint32_t width, int row, LgChild *out) {
     const uint32_t L = lg_learn_L(row);
-    const uint32_t top_n = kept < width ? kept : width, rest_n = kept - top_n;
-    uint32_t q_top = rest_n ? L / 2 : L, q_rest = L - q_top;
-    if (q_top > top_n)  { q_rest += q_top - top_n; q_top = top_n; }
-    if (q_rest > rest_n) { q_top += q_rest - rest_n; q_rest = rest_n; if (q_top > top_n) q_top = top_n; }
-    RNG r = rng_for(g_lg_cfg_hash ^ LG_SALT_SAMPLE, (uint32_t)row, 0x1EA2u, 7u);
+    const double R = g_lg_rerank > 1.0 ? g_lg_rerank : 1.0;
+    uint64_t b1 = width < kept ? width : kept;
+    uint64_t b2 = (uint64_t)ceil(R * (double)width);
+    if (b2 > kept) b2 = kept;
+    const uint32_t lo[3] = { 0, (uint32_t)b1, (uint32_t)b2 };
+    const uint32_t size[3] = { (uint32_t)b1, (uint32_t)(b2 - b1), (uint32_t)(kept - b2) };
+    uint32_t q[3] = { 3 * L / 8, 3 * L / 8, 0 };
+    q[2] = L - q[0] - q[1];
+    for (int pass = 0; pass < 2; pass++)              /* move unused quota on, then around */
+        for (int st = 0; st < 3; st++)
+            if (q[st] > size[st]) { q[(st + 1) % 3] += q[st] - size[st]; q[st] = size[st]; }
+    RNG r = rng_for(g_lg_cfg_hash ^ LG_SALT_SAMPLE, (uint32_t)row, 0x1EA3u, 7u);
     uint32_t n = 0;
-    for (int st = 0; st < 2; st++) {
-        const uint32_t base = st ? top_n : 0, size = st ? rest_n : top_n, q = st ? q_rest : q_top;
-        if (!q) continue;
+    for (int st = 0; st < 3; st++) {
+        if (!q[st]) continue;
         const uint32_t first = n;
-        if (q >= size) for (uint32_t i = 0; i < size; i++) out[n++].pos = base + i;
+        if (q[st] >= size[st]) for (uint32_t i = 0; i < size[st]; i++) out[n++].pos = lo[st] + i;
         else
-            while (n - first < q) {               /* rejection: q is small, size is not */
-                const uint32_t p = base + rng_uniform(&r, size);
+            while (n - first < q[st]) {           /* rejection: q is small, size is not */
+                const uint32_t p = lo[st] + rng_uniform(&r, size[st]);
                 bool dup = false;
                 for (uint32_t j = first; j < n && !dup; j++) dup = out[j].pos == p;
                 if (!dup) out[n++].pos = p;
             }
         for (uint32_t j = first; j < n; j++) {
             out[j].stratum = (uint32_t)st;
-            out[j].weight = (float)size / (float)(n - first);
+            out[j].weight = (float)size[st] / (float)(n - first);
         }
     }
     return n;
@@ -762,20 +773,30 @@ static void lg_config_begin(uint64_t cfg_hash) {
     }
 }
 
-/* After the row's pool is deduplicated and ranked: rerank it (--model), then
-   label a sample of it (--learn_dir). Neither changes how many children the
-   row keeps. bt_row: this is the --backtrack_row row, whose selection keeps
-   --backtrack_row_factor x width roots. */
-static void lg_row(BeamCtx *ctx, const BeamEntry *beam, int row, uint32_t kept, uint64_t pool_n,
-                   bool bt_row, double deadline) {
-    const uint64_t width = (bt_row ? (uint64_t)g_bt_factor : 1u) * beam_eff_K(row);
+/* --model on a row: rerank the shortlist, if the row is in the model's rows,
+   binds, and the bundle gives it a term. */
+static void lg_row_rerank(BeamCtx *ctx, const BeamEntry *beam, int row, uint32_t kept, uint64_t width) {
     if (g_lg_rerank_on && lg_in(row, g_lg_model_lo, g_lg_model_hi) && kept > width
         && lgb_bundle_row_active(&g_lg_node.b, row)) {
         uint64_t M = g_lg_rerank > 0.0 ? (uint64_t)ceil(g_lg_rerank * (double)width) : kept;
         if (M > kept) M = kept;
         lg_rerank(ctx, beam, row, (uint32_t)M);
     }
-    if (!g_lg_fn || !lg_in(row, g_lg_learn_lo, g_lg_learn_hi) || (uint32_t)row >= g_stop_row) return;
+}
+
+/* After the row's pool is deduplicated and ranked: label a sample of it
+   (--learn_dir), then rerank it (--model). Labelling comes first so that a
+   record's `pos` and `hand` are always the hand score's rank and value, in
+   every round, whichever beam is running. Neither step changes how many
+   children the row keeps. bt_row: this is the --backtrack_row row, whose
+   selection keeps --backtrack_row_factor x width roots. */
+static void lg_row(BeamCtx *ctx, const BeamEntry *beam, int row, uint32_t kept, uint64_t pool_n,
+                   bool bt_row, double deadline) {
+    const uint64_t width = (bt_row ? (uint64_t)g_bt_factor : 1u) * beam_eff_K(row);
+    if (!g_lg_fn || !lg_in(row, g_lg_learn_lo, g_lg_learn_hi) || (uint32_t)row >= g_stop_row) {
+        lg_row_rerank(ctx, beam, row, kept, width);
+        return;
+    }
     if (g_lg_kids_cap < g_lg_learn_Lmax) {
         free(g_lg_kids);
         g_lg_kids = xmalloc((size_t)g_lg_learn_Lmax * sizeof *g_lg_kids);
@@ -798,6 +819,7 @@ static void lg_row(BeamCtx *ctx, const BeamEntry *beam, int row, uint32_t kept, 
                g_config_id_str, row, n, kept, w32, alive, found, nodes, cens, dt);
         fflush(stdout);
     }
+    lg_row_rerank(ctx, beam, row, kept, width);
 }
 
 /* Before the stop row is emitted: with --model_board, emit (and so dive) the
@@ -942,6 +964,9 @@ static void lg_init(int argc, char **argv) {
         if (g_lg_learn_m > LG_MAX_M) fatal("--learn_dives is at most %d", LG_MAX_M);
         if (g_lg_learn_lo < 0) { g_lg_learn_lo = S - 1 < 5 ? 1 : 5; g_lg_learn_hi = S - 1; }
         if (g_lg_learn_hi >= S) g_lg_learn_hi = S - 1;
+        /* Above --backtrack_row the exhaustive search runs, not the beam: no pool to sample. */
+        if (g_backtrack_row && g_lg_learn_hi > (int)g_backtrack_row) g_lg_learn_hi = (int)g_backtrack_row;
+        if (g_lg_learn_lo > g_lg_learn_hi) fatal("--learn_rows: no beam row in %d..%d", g_lg_learn_lo, g_lg_learn_hi);
         if (mkdir(g_lg_learn_dir, 0777) != 0 && errno != EEXIST)
             fatal("--learn_dir %s: %s", g_lg_learn_dir, strerror(errno));
         char p[1200];
@@ -963,8 +988,11 @@ static void lg_init(int argc, char **argv) {
         }
         FILE *mf = fopen(p, "w");
         if (!mf) fatal("--learn_dir: cannot write %s", p);
-        fprintf(mf, "{\n  \"format\": 1,\n  \"feature_version\": %d,\n  \"feature_hash\": \"%016llx\",\n",
-                LG_FEATURE_VERSION, (unsigned long long)g_lg_hash);
+        /* format 2: three sample strata around the --model_rerank shortlist
+           (format 1 had two: the kept top and everything else). */
+        fprintf(mf, "{\n  \"format\": 2,\n  \"sample_shortlist\": %g,\n  \"feature_version\": %d,\n"
+                "  \"feature_hash\": \"%016llx\",\n",
+                g_lg_rerank > 1.0 ? g_lg_rerank : 1.0, LG_FEATURE_VERSION, (unsigned long long)g_lg_hash);
         fprintf(mf, "  \"feature_count\": %d,\n  \"learn_dives\": %u,\n  \"stop_row\": %d,\n  \"end_dive\": %u,\n",
                 LG_NF, g_lg_learn_m, S, g_end_dive);
         fprintf(mf, "  \"learn_rows\": [%d, %d],\n  \"learn_per_row\": [", g_lg_learn_lo, g_lg_learn_hi);
