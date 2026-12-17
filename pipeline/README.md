@@ -17,7 +17,7 @@ settings here will make far more sense afterwards.
 | `run_farm.py` | the same idea with a different chain, and boards that graduate: built, endered once, then deeply endered into `elite.csv` and never searched again | days |
 | `run_cycles.sh` | fresh boards in parallel cycles: a beam that only grows row-11 partials over many border configurations (no end dives), then the distiller on them; every cycle's best boards collect in `best.csv`. The route that made the 464s of `data/best_464.csv` (rows 4-8) | 25 min a cycle on 4 threads, as many slots as the cores allow |
 | `run_halo.sh` | boards to row 12 with the top-right quadrant open (`--backtrack_unlock_right 3,8`), perfect and one-break (`--incomplete_top`), each completed by diver dives; the best few of each round polished a few seconds | hours |
-| `run_anneal_finalize.sh` | being tried: annealed double-decker frames, each grown by the finalizer from each of its four sides (rows 0-1 locked), every board finished by diver dives with its top rows lifted | ~9 min an iteration on 4 threads |
+| `run_anneal_finalize.sh` | being tried: a record hunt without the chain database. Annealed double-decker frames give rows 0-1 from each of their four sides, the finalizer grows every turn to row 11 with every edge above free, a cheap dive screen picks the best tenth for the expensive finish | ~25 min an iteration on 4 threads |
 | `topper_sweep.sh` | one plan of topper passes over a slice of a board file | minutes |
 | `slurm_wrapper.sh` | runs any of the above as a batch job | -- |
 
@@ -30,7 +30,7 @@ bash pipeline/run_whirlpool_jewels.sh DB_FILE=E555.db   # jewels for an hour, al
 bash pipeline/run_board_farm.sh MAX_HOURS=48        # the farm, two days
 python3 pipeline/run_farm.py DB=/tmp/E555.db THREADS=10   # the graduating farm
 bash pipeline/run_halo.sh TOTAL_TIME=4h             # the halo loop, four hours
-bash pipeline/run_anneal_finalize.sh ITERATIONS=10  # double-decker frames grown from four sides, ten iterations
+bash pipeline/run_anneal_finalize.sh TOTAL_TIME=2d  # annealed bottoms to row 11, screened, the best finished; two days
 bash pipeline/run_cycles.sh TOTAL_TIME=1d DB_FILE=/data/E555.db   # cycles on every core, a day
 bash pipeline/run_cycles.sh INPUT=partials.csv.gz RUN_DIR=elite_out THREADS=$(nproc)   # distil one big file of partials
 ```
@@ -632,34 +632,53 @@ The frontier ratchet (`FILL=ratchet`) on 12 of the same boards, the halo lifted:
   boards), the dives 15-35 s, unlifted mean 454.0-454.1 against 450.3-452.1
   lifted.
 
-## Frames grown from four sides: `run_anneal_finalize.sh`
+## Annealed bottoms, screened: `run_anneal_finalize.sh`
 
 Being tried. A loop of iterations, until `ITERATIONS` are done or `TOTAL_TIME`
-is spent; no chain database file is needed.
+is spent; no chain database file is needed. It is built to find rare high
+boards: row-11 boards are cheap, so it makes many, ranks them with a cheap dive
+and spends the expensive finish only on the best.
 
 | step | tool | what it does |
 |---|---|---|
-| A | `E555_edge_annealer.py --double_decker ALL` | only when the frame pool runs low: `ANNEAL_RESTARTS` (12) borders, each with a witness board, the frame plus the second ring (rows 0,1,14,15 and columns 0,1,14,15) |
-| S | `E555_sort_rotations.py`, `E555_diver` | the best `KEEP` (half) by `Score_dd` dived (`SEL_DIVES`, `SEL_POLISH`) and queued in `pool.csv`, best dive first; the witness itself is queued, not the dived board |
-| F | `E555_rotate.py`, `E555_finalizer --free_top` | the `FRAMES` (3) witnesses at the head of the pool, each at 0/90/180/270 degrees: rows 0..`FIN_FROM` (1) locked, the rest freed, a beam `FIN_WIDTH` (100000) wide to `FIN_BACKTRACK` (5), exhaustive over every root to `FIN_STOP` (11); centre clue in frames `CLUE_ORIENT` (0,3); unsorted database (`NO_SORT`) |
-| D | `E555_diver --holes top:LIFT` | every stop-row board finished: its top `LIFT` (5) rows lifted, then `DIVES` dives and `DIVE_POLISH` polish rounds |
-| P | `E555_diver --reopen auto` | the `POLISH_TOP` (4) best of the iteration re-dived `POLISH_TIME` (15) s each, never worse |
-| R | `E555_rank.py` | everything into `best.csv` (`BEST_KEEP`); one above `RECORD` (465) is announced |
+| A | `E555_edge_annealer.py --double_decker ALL` | `FRAMES` frames (half the threads, at least 4), each with a witness board: the frame plus the second ring, every edge matched; each witness turned 0/90/180/270 degrees |
+| F | `E555_rotate.py`, `E555_finalizer --free_edges` | every turn: rows 0-1 locked, every edge above freed; `COLUMNS` (24) left columns sampled, `COLUMN_TIME` (2) s each: a beam `WIDTH` (20000) wide to row `BACKTRACK` (5), then every board a root of the exhaustive search to `STOP` (11); at most `PER_TURN` (200) boards a turn |
+| S | `E555_diver` | every row-11 board dived `SCREEN_DIVES` (2000) times |
+| D | `E555_diver` | the best `FINISH_PCT` (10) % by screen score: `DIVES` (100000) dives and `DIVE_POLISH` (200000) polish rounds fill rows 12-15 |
+| | `E555_rank.py` | everything into `best.csv` (`BEST_KEEP`); one above `RECORD` (465) is announced |
 
 A finished board is named `<witness>_t<degrees>_<n>`. `RUN_DIR`
-(`anneal_finalize_out`) holds `best.csv`, `finished.csv.gz` and `stop.csv.gz`
-(every finished and every stop-row board), `pool.csv`, `witnesses.csv`,
-`borders.csv`, `run.log` (one line per iteration: stage times, stop-row boards
-per turn, dived mean and best, polished best) and `logs/`. A rerun with the
-same `RUN_DIR` goes on with its iteration count and pool.
+(`anneal_finalize_out`) holds `best.csv`, `finished.csv.gz` (every finished
+board), `witnesses.csv`, `run.log` (one line per iteration: stage times,
+boards, the finished mean and the counts of the three best scores) and
+`logs/`. A rerun with the same `RUN_DIR` goes on with its iteration count; a
+new iteration starts only when the time left covers the last one.
 
-Measured (2 h, 4 threads, `RNG_SEED=100`): 13 iterations, ~2300 stop-row boards
-an hour (100 to 650 an iteration, depending on the frames), F 350-480 s of each
-iteration, A ~75 s every second iteration; finished boards average 458.2, the
-best of an iteration 461-462 after D and 461-463 after P; best 463, with 11
-boards at 462 or more. Lifting 5 top rows in D beats the column extension
-(`--stop_row`) by about one edge on average; clue orientations 1 and 2 give
-about 6 times fewer boards per second.
+Why this shape (4 threads; the same 16 frame turns where compared):
+
+- Holding more of the annealer's frame finishes lower. After dives: its top
+  rows 14-15 locked, 454.7-455.6 a board (and far fewer boards reach row 10);
+  its sides kept in their annealed order, 457.3-458.3; only rows 0-1 kept,
+  every edge above free, 459.1.
+- A board's score is set by its rows up to the stop row: CP-SAT on the open
+  rows found nothing the dives had missed. Row-11 boards finish about one edge
+  higher than row-10 boards; row 12 was out of reach in a minute per turn.
+- Neither `Score_dd`, nor dives of the witness, nor a turn's first boards
+  predict which frame or turn finishes best, so every turn is searched and the
+  screen picks the boards.
+- On 640 row-11 boards, the 2000-dive screen ranks them for the finish with
+  Spearman 0.42; finishing its top 10 % caught 10 of the 21 boards at 461 or
+  more for 15 % of the cost of finishing all. Of the finish budgets 30k/60k,
+  100k/200k and 300k/600k, the middle one gives the most 461s and 462s per hour.
+- `E555_diver --reopen top:5` (rows 11-15 re-dived, never worse) gains half an
+  edge on boards finished with 10k dives, but on the 96 best boards of a run
+  finished with 100k it improved one, by one edge: the finish leaves nothing
+  for it.
+
+Measured (2 h, 4 threads, `RNG_SEED=100`): 6 iterations of about 19 min
+(A 30 s, F 6-7 min, S 2 min, D 9-10 min), each 3200 row-11 boards and 320
+finished, mean 459.6. Distinct boards in `best.csv`: 2 at 463, 26 at 462, 243 at
+461. CP-SAT on rows 11-15 of the five best (300 s each) improved none.
 
 ## The topper sweep
 

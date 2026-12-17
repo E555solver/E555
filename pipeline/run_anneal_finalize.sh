@@ -1,53 +1,46 @@
 #!/bin/bash
-# run_anneal_finalize.sh -- anneal double-decker frames, grow each with the
-# finalizer from every one of its four sides, finish every board with diver
-# dives and polish the best. Repeat for ITERATIONS iterations or until
-# TOTAL_TIME is spent.
+# run_anneal_finalize.sh -- hunt for rare high boards: annealed bottom rows, the
+# finalizer to row STOP from each of a frame's four sides, a cheap screen of every
+# board, the expensive finish for the best few.
+# Repeat for ITERATIONS iterations or until TOTAL_TIME is spent. No chain database.
 #
 #   bash pipeline/run_anneal_finalize.sh
-#   bash pipeline/run_anneal_finalize.sh ITERATIONS=10 TOTAL_TIME=4h
-#   bash pipeline/run_anneal_finalize.sh FRAMES=2 FIN_WIDTH=200000
+#   bash pipeline/run_anneal_finalize.sh TOTAL_TIME=2d RUN_DIR=af_run
+#   bash pipeline/run_anneal_finalize.sh FRAMES=16 PER_TURN=400 FINISH_PCT=5
 #
 # One iteration:
-#   A  Only when the frame pool holds fewer than FRAMES witnesses: Stage A,
-#      E555_edge_annealer.py --double_decker ALL, ANNEAL_RESTARTS restarts.
-#      Each restart writes a border and a WITNESS board: the frame plus the
-#      second ring (rows 0,1,14,15 and columns 0,1,14,15), every edge matched.
-#   S  Then the KEEP best of them by Score_dd are dived by E555_diver
-#      (SEL_DIVES, SEL_POLISH) and queued in the pool, best dive first (ties:
-#      the higher Score_dd). The dive only orders: the witness itself is queued.
-#   F  E555_finalizer on the FRAMES witnesses at the head of the pool, each
-#      turned 0, 90, 180 and 270 degrees, so each of its two-tall sides is the
-#      bottom once: rows 0..FIN_FROM locked, everything above freed (--free_top:
-#      a locked top row 14 starves the search), a beam FIN_WIDTH wide to
-#      FIN_BACKTRACK, then the exhaustive search over every root to FIN_STOP.
-#      The centre clue is held in the frames CLUE_ORIENT. The reduced database
-#      is rebuilt per turn, unsorted (NO_SORT): ~11 s instead of ~45 s.
-#   D  E555_diver finishes every stop-row board: the top LIFT rows are lifted
-#      first (the frame cells the finalizer placed above the stop row, and the
-#      stop row itself), so the dives also choose those frame pieces, then
-#      DIVES dives and DIVE_POLISH polish rounds.
-#   P  The POLISH_TOP best boards of the iteration are re-dived POLISH_TIME
-#      seconds each (E555_diver --reopen auto, never worse).
-#   R  Every finished board joins best.csv (BEST_KEEP best, repeats dropped);
-#      one above RECORD is announced.
+#   A  E555_edge_annealer.py --double_decker ALL anneals FRAMES frames. Each
+#      witness board holds the frame plus the second ring, every edge matched;
+#      turned 0, 90, 180 and 270 degrees, each of its four two-row sides is rows
+#      0-1 once.
+#   F  E555_finalizer on all 4 x FRAMES turns: rows 0-1 locked, every edge above
+#      freed (--free_edges), COLUMNS left columns sampled per turn, each searched
+#      COLUMN_TIME s: a beam WIDTH wide to row BACKTRACK, then every one of its
+#      boards a root of the exhaustive search to row STOP; at most PER_TURN boards
+#      per turn. Most of a turn is the reduced database's build, so many boards
+#      per turn cost little.
+#   S  E555_diver screens every row-STOP board with SCREEN_DIVES dives.
+#   D  The best FINISH_PCT % by screen score are finished: DIVES dives and
+#      DIVE_POLISH polish rounds fill rows STOP+1..15. The searched rows stay.
+#   Every finished board joins best.csv (BEST_KEEP best, repeats dropped); one
+#   above RECORD is announced.
+#
+# Why this shape (what held more of the frame, the screen, the finish budget):
+# the measurements are in pipeline/README.md. A new iteration starts only when
+# the time left covers the last one.
 #
 # Ids: <witness id>_t<degrees>_<n>: the witness turned that many degrees
-# clockwise before the finalizer grew it, its n-th stop-row board.
+# clockwise before the finalizer grew it, the turn's n-th row-STOP board.
 #
 # What RUN_DIR holds afterwards:
 #   best.csv            the BEST_KEEP best finished boards
 #   finished.csv.gz     every finished board (KEEP_ALL=1); zcat it for the tools
-#   stop.csv.gz         every stop-row board, unfinished (KEEP_ALL=1)
-#   pool.csv            the witnesses queued for the next iterations
 #   witnesses.csv       every witness grown, as annealed
-#   borders.csv         every annealed border (Stage A rows)
 #   run.log             one line per iteration
 #   logs/               each iteration's tool logs, gzipped (KEEP_LOGS=1)
 # A rerun with the same RUN_DIR carries on with its iteration count and files.
 # Ctrl-C is safe: the running tool stops cleanly and the run ends.
-# NEEDS a few GB of RAM for the finalizer's reduced database (no chain
-# database file), bash 4.4+.
+# NEEDS a few GB of RAM for the finalizer's reduced database, bash 4.4+.
 set -uo pipefail        # not -e: an iteration that fails must not kill the run
 
 # ---- settings: edit here, or pass NAME=value on the command line ------------
@@ -61,44 +54,32 @@ TOTAL_TIME=1h           # the whole loop: seconds, or 90m, 4h, 2d
 RNG_SEED=0              # 0 = a fresh seed every iteration; S = S, S+1, ...
 
 # A. frames (E555_edge_annealer.py --double_decker ALL)
-ANNEAL_RESTARTS=12      # borders (and witnesses) per iteration
-ANNEAL_STEPS=40000      # steps per restart: half classic, then the double decker
+FRAMES=                 # frames annealed per iteration, each giving 4 turns; empty = half the
+                        # threads, at least 4 (the annealer runs one frame per thread)
+ANNEAL_STEPS=40000      # steps per frame: half classic, then the double decker
 
-# S. selection
-KEEP=                   # the best KEEP by Score_dd are dived and queued in the frame pool,
-                        # best dive first; empty = half the restarts
-SEL_DIVES=20000         # E555_diver --end_dive   } per witness
-SEL_POLISH=20000        #            --end_polish }
-FRAMES=3                # witnesses grown per iteration, taken from the head of the pool;
-                        # Stage A runs again only when the pool holds fewer
+# F. growth (E555_finalizer --free_edges)
+WIDTH=20000             # --beam_width
+BACKTRACK=5             # --backtrack_row: exhaustive from this row to STOP, every board a root
+STOP=11                 # --stop_row
+COLUMNS=24              # --top_columns: left columns sampled per turn
+COLUMN_TIME=2           # --time_limit: seconds per column
+PER_TURN=200            # --max_per_line: row-STOP boards per turn at most
+CLUE_ORIENT=0           # --clue_orient: the centre clue's frames, searched in turn (0..3);
+                        # a turn that fills PER_TURN in the first never reaches the next
 
-# F. growth (E555_finalizer)
-FIN_FROM=1              # --finalize_from: rows 0..FIN_FROM locked
-FIN_STOP=11             # --stop_row
-FIN_WIDTH=100000        # --beam_width
-FIN_BACKTRACK=5         # --backtrack_row: exhaustive from this row to FIN_STOP
-FIN_FACTOR=0            # --backtrack_row_factor: 0 = every row-FIN_BACKTRACK board a root
-FIN_TIME=60             # --time_limit: seconds per turn and clue orientation
-CLUE_ORIENT=0,3         # --clue_orient: the centre clue's frames searched (0..3, or auto =
-                        # all four); 0 and 3, the clue in column 7, give ~6x the boards
-                        # per second of 1 and 2
-NO_SORT=1               # 1 = --no_fanout_sort
-FIN_EXTRA=              # more finalizer flags
+# S. screen (E555_diver)
+SCREEN_DIVES=2000       # --end_dive per row-STOP board, no polish
 
-# D. finish (E555_diver --holes top:LIFT)
-LIFT=5                  # rows lifted from the top before the dives: the frame cells the
-                        # finalizer placed above the stop row, and the stop row itself
-DIVES=10000             # --end_dive   } per stop-row board
-DIVE_POLISH=20000       # --end_polish }
+# D. finish (E555_diver)
+FINISH_PCT=10           # the best FINISH_PCT % by screen score are finished
+DIVES=100000            # --end_dive   } per board
+DIVE_POLISH=200000      # --end_polish }
 
-# P. polish (E555_diver --reopen auto)
-POLISH_TOP=4            # boards polished per iteration, the best first; 0 = none
-POLISH_TIME=15          # seconds per board
-
-# R. results
+# results
 RECORD=465              # a board above this is announced
-BEST_KEEP=200           # boards in best.csv
-KEEP_ALL=1              # 1 = append every board to RUN_DIR/finished.csv.gz and stop.csv.gz
+BEST_KEEP=500           # boards in best.csv
+KEEP_ALL=1              # 1 = append every finished board to RUN_DIR/finished.csv.gz
 KEEP_LOGS=1             # 1 = keep each iteration's logs, gzipped, in RUN_DIR/logs
 # -----------------------------------------------------------------------------
 for arg in "$@"; do
@@ -123,21 +104,22 @@ secs() {
         *) echo "${BASH_REMATCH[1]}" ;;
     esac
 }
-: "${KEEP:=$(( (ANNEAL_RESTARTS + 1) / 2 ))}"
 TOTAL_S=$(secs TOTAL_TIME) || exit 1
-for v in THREADS ITERATIONS RNG_SEED ANNEAL_RESTARTS ANNEAL_STEPS KEEP SEL_DIVES SEL_POLISH FRAMES FIN_FROM \
-         FIN_STOP FIN_WIDTH FIN_BACKTRACK FIN_FACTOR FIN_TIME NO_SORT LIFT DIVES DIVE_POLISH POLISH_TOP POLISH_TIME \
-         RECORD BEST_KEEP KEEP_ALL KEEP_LOGS; do
+[[ $THREADS =~ ^[0-9]+$ ]] || die "THREADS must be a whole number (got: $THREADS)"
+: "${FRAMES:=$(( THREADS / 2 > 4 ? THREADS / 2 : 4 ))}"
+for v in THREADS ITERATIONS RNG_SEED FRAMES ANNEAL_STEPS WIDTH BACKTRACK STOP COLUMNS COLUMN_TIME PER_TURN \
+         SCREEN_DIVES FINISH_PCT DIVES DIVE_POLISH RECORD BEST_KEEP KEEP_ALL KEEP_LOGS; do
     [[ ${!v} =~ ^[0-9]+$ ]] || die "$v must be a whole number (got: ${!v})"
 done
-for v in THREADS ANNEAL_RESTARTS KEEP SEL_DIVES FRAMES FIN_WIDTH FIN_TIME DIVES BEST_KEEP; do
+for v in THREADS FRAMES ANNEAL_STEPS WIDTH COLUMNS COLUMN_TIME PER_TURN SCREEN_DIVES FINISH_PCT DIVES \
+         BEST_KEEP; do
     [ "${!v}" -ge 1 ] || die "$v must be at least 1"
 done
-[ "$KEEP" -le "$ANNEAL_RESTARTS" ] || die "KEEP=$KEEP is more than ANNEAL_RESTARTS=$ANNEAL_RESTARTS"
-[ "$FRAMES" -le "$KEEP" ] || die "FRAMES=$FRAMES is more than KEEP=$KEEP"
-[ "$FIN_FROM" -le "$FIN_BACKTRACK" ] && [ "$FIN_BACKTRACK" -lt "$FIN_STOP" ] && [ "$FIN_STOP" -le 13 ] ||
-    die "need FIN_FROM <= FIN_BACKTRACK < FIN_STOP <= 13 (got $FIN_FROM, $FIN_BACKTRACK, $FIN_STOP)"
-for v in NO_SORT KEEP_ALL KEEP_LOGS; do [ "${!v}" -le 1 ] || die "$v must be 0 or 1"; done
+[ "$FINISH_PCT" -le 100 ] || die "FINISH_PCT must be at most 100"
+[ "$BACKTRACK" -ge 2 ] && [ "$BACKTRACK" -lt "$STOP" ] && [ "$STOP" -le 13 ] ||
+    die "need 2 <= BACKTRACK < STOP <= 13 (got $BACKTRACK, $STOP)"
+[[ $CLUE_ORIENT =~ ^[0-3](,[0-3])*$ ]] || die "CLUE_ORIENT must list frames 0..3, e.g. 0 or 0,3 (got: $CLUE_ORIENT)"
+for v in KEEP_ALL KEEP_LOGS; do [ "${!v}" -le 1 ] || die "$v must be 0 or 1"; done
 
 case "$RUN_DIR" in /*) ;; *) RUN_DIR="$PWD/$RUN_DIR" ;; esac
 cd "$REPO" || die "REPO=$REPO does not exist"
@@ -150,9 +132,7 @@ mkdir -p "$RUN_DIR/logs" || die "cannot create RUN_DIR=$RUN_DIR"
 BEST=$RUN_DIR/best.csv
 LOG=$RUN_DIR/run.log
 ALL_GZ=$RUN_DIR/finished.csv.gz
-STOP_GZ=$RUN_DIR/stop.csv.gz
-POOL=$RUN_DIR/pool.csv
-touch "$BEST" "$LOG" "$POOL" "$RUN_DIR/witnesses.csv" "$RUN_DIR/borders.csv"
+touch "$BEST" "$LOG" "$RUN_DIR/witnesses.csv"
 # The iteration count goes on from the last run in this RUN_DIR.
 ITER=$(sed -n 's/^iteration \([0-9][0-9]*\) .*/\1/p' "$LOG" | tail -1)
 ITER=${ITER:-0}
@@ -160,14 +140,19 @@ rm -rf "$RUN_DIR"/iter_*        # an iteration a previous run was killed in
 
 hms()   { local s=$1; if [ "$s" -ge 3600 ]; then printf '%dh%02dm' $((s/3600)) $((s%3600/60))
           elif [ "$s" -ge 60 ]; then printf '%dm%02ds' $((s/60)) $((s%60)); else printf '%ds' "$s"; fi; }
-count() { if [ -s "$1" ]; then python3 tools/E555_rank.py "$1" --count; else echo 0; fi; }
+# data FILE -- FILE's board lines, comments and blank lines dropped
+data()  { [ -s "$1" ] && sed -E '/^[[:space:]]*([#%]|$)/d' "$1"; }
+count() { local n; n=$(data "$1" | wc -l); echo "${n:-0}"; }
+# scores FILE -- FILE's score column (field 2), one per line
+scores() { data "$1" | cut -d, -f2 | tr -d ' \t\r'; }
 # best FILE -- the best score in FILE; - for none
-best()  { local v=; [ "$(count "$1")" -eq 0 ] ||
-              v=$(python3 tools/E555_rank.py "$1" --seed_file "$SEED" --sort score --field score); echo "${v:--}"; }
-# mean FILE -- the mean score of FILE's boards, one decimal; - for none
-mean()  { local v=; [ "$(count "$1")" -eq 0 ] ||
-              v=$(python3 tools/E555_rank.py "$1" --seed_file "$SEED" --csv 2>/dev/null |
-                  awk -F, 'NR > 1 { s += $4; n++ } END { if (n) printf "%.1f", s / n }'); echo "${v:--}"; }
+best()  { local v; v=$(scores "$1" | sort -n | tail -1); echo "${v:--}"; }
+# mean FILE -- the mean score in FILE, one decimal; - for none
+mean()  { local v; v=$(scores "$1" | awk '{ s += $1; n++ } END { if (n) printf "%.1f", s / n }'); echo "${v:--}"; }
+# tally FILE -- "462:1 461:4 460:20": the counts of FILE's three best scores
+tally() { scores "$1" | sort -nr | uniq -c | head -3 | awk '{ printf "%s%s:%s", (NR > 1 ? " " : ""), $2, $1 }'; }
+# by_score FILE -- FILE's boards, best screen or dive score first (stable)
+by_score() { data "$1" | sort -t, -k2,2nr -s; }
 # merge OUT FILE... -- rebuild OUT from itself and the FILEs that hold boards,
 # best first, one row per distinct board, at most BEST_KEEP
 merge() {
@@ -178,17 +163,13 @@ merge() {
         --quiet --out "$out.tmp" > /dev/null 2> "$RUN_DIR/rank.log" && mv "$out.tmp" "$out" ||
         echo "[warn] $(basename "$out") not rebuilt: $(tail -1 "$RUN_DIR/rank.log")"
 }
-# pick IDS FILE -- the rows of board FILE whose ids are listed in IDS, in IDS's order
-pick()  { awk -F, 'NR == FNR { want[$1] = NR; n = NR; next } /^[[:space:]]*[#%]/ { next }
-                   { k = $1; gsub(/[[:space:]]/, "", k) } (k in want) { row[want[k]] = $0 }
-                   END { for (i = 1; i <= n; i++) if (i in row) print row[i] }' "$1" "$2"; }
-# data FILE -- FILE's board lines, comments and blank lines dropped
-data()  { sed -E '/^[[:space:]]*([#%]|$)/d' "$1"; }
 
-STOP=0
-trap 'STOP=1' INT TERM
+STOP_RUN=0
+trap 'STOP_RUN=1' INT TERM
 DEADLINE=$(( SECONDS + TOTAL_S ))
 left() { echo $(( DEADLINE - SECONDS )); }
+# budget -- seconds a tool may run: what is left, less a margin to wrap up
+budget() { local l; l=$(left); echo $(( l > 120 ? l - 60 : 60 )); }
 
 # run_tool SECS CMD... -- run CMD and return its status; SECS > 0 sends it
 # SIGTERM after SECS seconds. CMD runs in the background and is waited for, so
@@ -212,83 +193,58 @@ run_tool() {
     return "$rc"
 }
 
-read -r -a FIN_MORE <<< "$FIN_EXTRA"
-SORT_ARG=(); [ "$NO_SORT" = 0 ] || SORT_ARG=(--no_fanout_sort)
-ANNEAL=(--double_decker ALL --restarts "$ANNEAL_RESTARTS" --steps "$ANNEAL_STEPS" --threads "$THREADS")
-SELECT=(--end_dive "$SEL_DIVES" --end_polish "$SEL_POLISH" --emit_score 0 --threads "$THREADS" --print_cmd)
-FIN=(--finalize_from "$FIN_FROM" --stop_row "$FIN_STOP" --free_top --clue_center --beam_width "$FIN_WIDTH"
-     --backtrack_row "$FIN_BACKTRACK" --backtrack_row_factor "$FIN_FACTOR" --time_limit "$FIN_TIME"
-     --clue_orient "$CLUE_ORIENT"
-     "${SORT_ARG[@]}" --threads "$THREADS" --print_cmd "${FIN_MORE[@]}")
-FINISH=(--holes "top:$LIFT" --end_dive "$DIVES" --end_polish "$DIVE_POLISH" --emit_score 0
-        --threads "$THREADS" --print_cmd)
-POLISH=(--reopen auto --copies 4 --end_dive 1000 --end_polish 10000 --rounds 1000000
-        --emit_score 0 --threads "$THREADS" --print_cmd)
+ANNEAL=(--double_decker ALL --restarts "$FRAMES" --steps "$ANNEAL_STEPS" --threads "$THREADS")
+FIN=(--finalize_from 1 --free_edges --stop_row "$STOP" --clue_center --clue_orient "$CLUE_ORIENT"
+     --beam_width "$WIDTH" --backtrack_row "$BACKTRACK" --backtrack_row_factor 0 --no_fanout_sort
+     --top_columns "$COLUMNS" --time_limit "$COLUMN_TIME" --max_per_line "$PER_TURN"
+     --threads "$THREADS" --print_cmd)
+SCREEN=(--end_dive "$SCREEN_DIVES" --emit_score 0 --threads "$THREADS" --print_cmd)
+FINISH=(--end_dive "$DIVES" --end_polish "$DIVE_POLISH" --emit_score 0 --threads "$THREADS" --print_cmd)
 
 LIMIT="$(hms "$TOTAL_S")"; [ "$ITERATIONS" = 0 ] || LIMIT="$ITERATIONS iterations or $LIMIT"
 echo "[af] $RUN_DIR: $THREADS threads, $LIMIT"
-echo "[af] A+S: when the pool runs low, $ANNEAL_RESTARTS double-decker borders x $ANNEAL_STEPS steps; the best" \
-     "$KEEP by Score_dd dived and queued; $FRAMES frame(s) an iteration"
-echo "[af] F: each frame at 0/90/180/270 degrees, rows 0..$FIN_FROM locked, width $FIN_WIDTH, exhaustive from" \
-     "row $FIN_BACKTRACK to $FIN_STOP, $FIN_TIME s per turn and orientation, centre clue in frames" \
-     "$CLUE_ORIENT${FIN_EXTRA:+, $FIN_EXTRA}"
-echo "[af] D: every board's top $LIFT rows lifted and dived ($DIVES + $DIVE_POLISH); P: the best $POLISH_TOP re-dived" \
-     "$POLISH_TIME s each"
+echo "[af] A: $FRAMES double-decker frames x $ANNEAL_STEPS steps an iteration, each turned four ways"
+echo "[af] F: rows 0-1 locked, every edge above free; $COLUMNS columns x $COLUMN_TIME s per turn, width $WIDTH," \
+     "exhaustive from row $BACKTRACK to $STOP, at most $PER_TURN boards per turn, centre clue frames $CLUE_ORIENT"
+echo "[af] S: $SCREEN_DIVES screening dives per board; D: the best $FINISH_PCT % finished ($DIVES + $DIVE_POLISH)"
 [ "$ITER" -eq 0 ] || echo "[af] going on from iteration $ITER: best.csv best $(best "$BEST")"
 echo "[af] $(date '+%F %T') start, $LIMIT" >> "$LOG"
 
-DONE=0; FAILS=0
-while [ "$STOP" = 0 ] && [ "$(left)" -ge 60 ] && { [ "$ITERATIONS" = 0 ] || [ "$DONE" -lt "$ITERATIONS" ]; }; do
-    ITER=$(( ITER + 1 ))
+DONE=0; FAILS=0; LAST=120     # LAST: the last iteration's length in seconds
+while [ "$STOP_RUN" = 0 ] && [ "$(left)" -ge "$LAST" ] &&
+      { [ "$ITERATIONS" = 0 ] || [ "$DONE" -lt "$ITERATIONS" ]; }; do
+    ITER=$(( ITER + 1 )); T_IT=$SECONDS
     D=$RUN_DIR/iter_$ITER
     rm -rf "$D"; mkdir -p "$D"
     if [ "$RNG_SEED" = 0 ]; then RS=$(( ((RANDOM << 15) | RANDOM) + 1 ))
     else RS=$(( RNG_SEED + ITER - 1 )); fi
     TAG="iteration $ITER seed $RS"
-    fail() {    # fail WHY -- end this iteration
+    keep_logs() {   # keep_logs PREFIX -- gzip this iteration's logs into RUN_DIR/logs
+        local f
+        [ "$KEEP_LOGS" = 1 ] || return 0
+        for f in "$D"/*.log; do [ -s "$f" ] && gzip -c "$f" > "$RUN_DIR/logs/iter_${ITER}_$1$(basename "$f").gz"; done
+    }
+    fail() {        # fail WHY -- end this iteration
         FAILS=$(( FAILS + 1 ))
         echo "[af] $TAG: $1"
         echo "iteration $ITER seed $RS failed: $1" >> "$LOG"
-        for f in "$D"/*.log; do [ -s "$f" ] && gzip -c "$f" > "$RUN_DIR/logs/iter_${ITER}_FAILED_$(basename "$f").gz"; done
+        keep_logs FAILED_
         rm -rf "$D"
     }
 
-    # -- A + S: refill the frame pool when it holds fewer than FRAMES witnesses:
-    #    anneal, keep the KEEP best by Score_dd, dive them, queue them best dive
-    #    first (the rank's sort is stable, so ties keep the Score_dd order)
-    T0=$SECONDS; TA=0; SEL=
-    if [ "$(count "$POOL")" -lt "$FRAMES" ]; then
-        run_tool 0 python3 src/A_border/E555_edge_annealer.py "$SEED" --out "$D/borders.csv" \
-            --decker_out "$D/witnesses_all.csv" "${ANNEAL[@]}" --rng_seed "$RS" > "$D/anneal.log" 2>&1
-        RC=$?
-        [ "$STOP" = 0 ] || { rm -rf "$D"; break; }
-        if [ "$RC" != 0 ] || [ ! -s "$D/witnesses_all.csv" ]; then
-            fail "the annealer wrote no witness (exit $RC)"
-            [ "$FAILS" -lt 3 ] || { echo "[af] three iterations failed in a row: stopping"; break; }
-            continue
-        fi
-        cat "$D/borders.csv" >> "$RUN_DIR/borders.csv"
-        TA=$(( SECONDS - T0 )); T0=$SECONDS
-        python3 tools/E555_sort_rotations.py "$D/borders.csv" --sort score_dd --top "$KEEP" \
-            -o "$D/sorted.csv" >> "$D/anneal.log" 2>&1
-        grep -o 'Board=[^ ]*' "$D/sorted.csv" | cut -d= -f2 > "$D/names.txt"
-        pick "$D/names.txt" "$D/witnesses_all.csv" > "$D/witnesses.csv"
-        [ "$(count "$D/witnesses.csv")" -gt 0 ] || { fail "no witness of the kept borders found"; continue; }
-        run_tool 0 bin/E555_diver "$SEED" "$D/witnesses.csv" "$D/dived.csv" "${SELECT[@]}" --rng_seed "$RS" \
-            > "$D/select.log" 2>&1
-        rm -f "$D/dived.csv.outputs.txt"
-        [ "$STOP" = 0 ] || { rm -rf "$D"; break; }
-        [ "$(count "$D/dived.csv")" -gt 0 ] || { fail "the selection dives wrote nothing"; continue; }
-        python3 tools/E555_rank.py "$D/dived.csv" --seed_file "$SEED" --sort score --quiet --out "$D/ranked.csv" > /dev/null
-        data "$D/ranked.csv" | cut -d, -f1 | tr -d ' \t\r' > "$D/order.txt"
-        pick "$D/order.txt" "$D/witnesses.csv" >> "$POOL"
-        SEL="refill $(data "$D/ranked.csv" | cut -d, -f1,2 | tr -d ' ' | tr '\n' ' ')| "
+    # -- A: anneal the frames, turn each witness four ways
+    T0=$SECONDS
+    run_tool 0 python3 src/A_border/E555_edge_annealer.py "$SEED" --out "$D/borders.csv" \
+        --decker_out "$D/witnesses.csv" "${ANNEAL[@]}" --rng_seed "$RS" > "$D/anneal.log" 2>&1
+    RC=$?
+    [ "$STOP_RUN" = 0 ] || { rm -rf "$D"; break; }
+    NW=$(count "$D/witnesses.csv")
+    if [ "$RC" != 0 ] || [ "$NW" -eq 0 ]; then
+        fail "the annealer wrote no witness (exit $RC)"
+        [ "$FAILS" -lt 3 ] || { echo "[af] three iterations failed in a row: stopping"; break; }
+        continue
     fi
-    TS=$(( SECONDS - T0 ))
-    # the FRAMES at the head of the pool, each turned four ways
-    data "$POOL" | head -n "$FRAMES" > "$D/chosen.csv"
-    data "$POOL" | tail -n +$(( FRAMES + 1 )) > "$D/pool.tmp"; mv "$D/pool.tmp" "$POOL"
-    cat "$D/chosen.csv" >> "$RUN_DIR/witnesses.csv"
+    data "$D/witnesses.csv" >> "$RUN_DIR/witnesses.csv"
     : > "$D/fin_in.csv"; : > "$D/lines.txt"
     while IFS= read -r row; do
         echo "$row" > "$D/w.csv"
@@ -297,85 +253,72 @@ while [ "$STOP" = 0 ] && [ "$(left)" -ge 60 ] && { [ "$ITERATIONS" = 0 ] || [ "$
             python3 tools/E555_rotate.py "$D/w.csv" "$t" --out "$D/turn.csv" --seed_file "$SEED" >> "$D/rotate.log" 2>&1 &&
                 data "$D/turn.csv" >> "$D/fin_in.csv" && echo "${w}_t$(( t * 90 ))" >> "$D/lines.txt"
         done
-    done < "$D/chosen.csv"
+    done < <(data "$D/witnesses.csv")
     NL=$(count "$D/fin_in.csv")
     [ "$NL" -gt 0 ] || { fail "turning the witnesses failed (rotate.log)"; continue; }
+    TA=$(( SECONDS - T0 ))
 
-    # -- F: every turn of every chosen frame, one line each
+    # -- F: grow every turn to row STOP. stop.csv: the boards, named
+    #    <witness>_t<degrees>_<n>; the finalizer's id p<line>... gives the input line
     T0=$SECONDS
-    run_tool $(( $(left) > 60 ? $(left) - 30 : 30 )) bin/E555_finalizer "$SEED" "$D/fin_in.csv" "${FIN[@]}" \
-        --wall_time $(( $(left) > 90 ? $(left) - 60 : 30 )) --rng_seed "$RS" --out_dir "$D/fin" \
-        > "$D/finalize.log" 2>&1
-    # stop.csv: the stop-row boards, named <witness>_t<degrees>_<n>; the
-    # finalizer's id p<line>... gives the input line, hence frame and turn
+    run_tool "$(budget)" bin/E555_finalizer "$SEED" "$D/fin_in.csv" "${FIN[@]}" --wall_time "$(budget)" \
+        --rng_seed "$RS" --out_dir "$D/fin" > "$D/finalize.log" 2>&1
     : > "$D/stop.csv"
     if [ -s "$D/fin/outputs.txt" ]; then
         while read -r f; do
             case "$f" in *.csv) ;; *) continue ;; esac
-            [ -s "$f" ] && data "$f" | awk -F, -v OFS=, 'NR == FNR { name[NR - 1] = $0; next }
+            data "$f" | awk -F, -v OFS=, 'NR == FNR { name[NR - 1] = $0; next }
                 { id = $1; gsub(/[[:space:]]/, "", id); line = id; sub(/^p/, "", line); sub(/[^0-9].*/, "", line)
                   $1 = name[line] "_" (++n[line]); print }' "$D/lines.txt" - >> "$D/stop.csv"
         done < "$D/fin/outputs.txt"
     fi
     rm -rf "$D/fin"
     NS=$(count "$D/stop.csv")
-    PER=$(cut -d, -f1 "$D/stop.csv" | sed 's/_[0-9]*$//' | sort | uniq -c | awk '{ printf " %s:%s", $2, $1 }')
     TF=$(( SECONDS - T0 ))
-    [ "$STOP" = 0 ] || { rm -rf "$D"; break; }
+    [ "$STOP_RUN" = 0 ] || { rm -rf "$D"; break; }
+    [ "$NS" -gt 0 ] || { fail "no turn reached row $STOP (finalize.log)"; continue; }
 
-    # -- D: extend and dive every stop-row board
-    T0=$SECONDS; NF=0
-    if [ "$NS" -gt 0 ]; then
-        run_tool $(( $(left) > 60 ? $(left) - 30 : 30 )) bin/E555_diver "$SEED" "$D/stop.csv" "$D/finished.csv" \
-            "${FINISH[@]}" --rng_seed "$RS" > "$D/finish.log" 2>&1
-        rm -f "$D/finished.csv.outputs.txt"
-        NF=$(count "$D/finished.csv")
-    fi
+    # -- S: screen every board; D: finish the best FINISH_PCT %
+    T0=$SECONDS
+    run_tool "$(budget)" bin/E555_diver "$SEED" "$D/stop.csv" "$D/screened.csv" "${SCREEN[@]}" --rng_seed "$RS" \
+        > "$D/screen.log" 2>&1
+    rm -f "$D/screened.csv.outputs.txt"
+    [ "$STOP_RUN" = 0 ] || { rm -rf "$D"; break; }
+    NSC=$(count "$D/screened.csv")
+    [ "$NSC" -gt 0 ] || { fail "the screen wrote nothing (screen.log)"; continue; }
+    NK=$(( (NSC * FINISH_PCT + 99) / 100 ))
+    by_score "$D/screened.csv" | head -n "$NK" | cut -d, -f1 | tr -d ' \t\r' > "$D/finish.ids"
+    # the screened boards are dived ones: finish the row-STOP boards they came from
+    awk -F, 'NR == FNR { want[$1]; next } { k = $1; gsub(/[[:space:]]/, "", k) } (k in want)' \
+        "$D/finish.ids" "$D/stop.csv" > "$D/finish_in.csv"
+    TS=$(( SECONDS - T0 )); T0=$SECONDS
+    run_tool "$(budget)" bin/E555_diver "$SEED" "$D/finish_in.csv" "$D/finished.csv" "${FINISH[@]}" --rng_seed "$RS" \
+        > "$D/finish.log" 2>&1
+    rm -f "$D/finished.csv.outputs.txt"
+    NF=$(count "$D/finished.csv")
     TD=$(( SECONDS - T0 ))
+    [ "$STOP_RUN" = 0 ] || { merge "$BEST" "$D/finished.csv"; rm -rf "$D"; break; }
+    [ "$NF" -gt 0 ] || { fail "the finish wrote nothing (finish.log)"; continue; }
 
-    # -- P: polish the best few, each on its own clock; never worse
-    T0=$SECONDS; : > "$D/polished.csv"; NP=0
-    if [ "$NF" -gt 0 ]; then
-        python3 tools/E555_rank.py "$D/finished.csv" --seed_file "$SEED" --sort score --unique --quiet \
-            --out "$D/ranked_f.csv" > /dev/null
-        NP=$(( $(count "$D/ranked_f.csv") < POLISH_TOP ? $(count "$D/ranked_f.csv") : POLISH_TOP ))
-        for (( i = 0; i < NP; i++ )); do
-            rm -f "$D/one.csv"
-            if [ "$STOP" = 0 ] && [ "$(left)" -gt $(( POLISH_TIME + 30 )) ]; then
-                run_tool $(( POLISH_TIME + 60 )) bin/E555_diver "$SEED" "$D/ranked_f.csv" "$D/one.csv" \
-                    --start_row "$i" --num_rows 1 "${POLISH[@]}" --wall_time "$POLISH_TIME" --rng_seed "$RS" \
-                    >> "$D/polish.log" 2>&1
-            fi
-            if [ "$(count "$D/one.csv")" -gt 0 ]; then data "$D/one.csv" >> "$D/polished.csv"
-            else data "$D/ranked_f.csv" | sed -n "$(( i + 1 ))p" >> "$D/polished.csv"; fi
-        done
-    fi
-    TP=$(( SECONDS - T0 ))
-
-    # -- R: best.csv
-    [ "$KEEP_ALL" = 0 ] || [ "$NF" -eq 0 ] || data "$D/finished.csv" | gzip -c >> "$ALL_GZ"
-    [ "$KEEP_ALL" = 0 ] || [ "$NS" -eq 0 ] || gzip -c "$D/stop.csv" >> "$STOP_GZ"
-    FB=$(best "$D/finished.csv"); PB=$(best "$D/polished.csv"); FM=$(mean "$D/finished.csv")
-    merge "$BEST" "$D/finished.csv" "$D/polished.csv"
-    IB=$FB; [ "$PB" = - ] || { [ "$IB" != - ] && [ "$IB" -ge "$PB" ]; } || IB=$PB
+    # -- results
+    [ "$KEEP_ALL" = 0 ] || data "$D/finished.csv" | gzip -c >> "$ALL_GZ"
+    merge "$BEST" "$D/finished.csv"
+    IB=$(best "$D/finished.csv")
     [ "$IB" = - ] || [ "$IB" -le "$RECORD" ] ||
         echo "[af] *** $TAG: a board scores $IB, above RECORD=$RECORD ($BEST) ***"
-    FAILS=0; DONE=$(( DONE + 1 ))
-    echo "[af] $TAG | A ${TA}s S ${TS}s F ${TF}s D ${TD}s P ${TP}s | ${SEL}" \
-         "$NS stop-row boards ($NL turns:${PER:- none}) | dived mean $FM best $FB | polished $PB |" \
-         "best.csv $(best "$BEST") | $(hms $(( $(left) > 0 ? $(left) : 0 ))) left"
-    echo "iteration $ITER seed $RS turns=$NL stop=$NS mean=$FM best=$FB polished=$PB time=$TA/$TS/$TF/$TD/$TP" \
-         "per=${PER# } best_all=$(best "$BEST") $(date '+%F %T')" >> "$LOG"
-    if [ "$KEEP_LOGS" = 1 ]; then
-        for f in "$D"/anneal.log "$D"/select.log "$D"/finalize.log "$D"/finish.log "$D"/polish.log; do
-            [ -s "$f" ] && gzip -c "$f" > "$RUN_DIR/logs/iter_${ITER}_$(basename "$f").gz"
-        done
-    fi
+    FAILS=0; DONE=$(( DONE + 1 )); LAST=$(( SECONDS - T_IT ))
+    echo "[af] $TAG | A ${TA}s F ${TF}s S ${TS}s D ${TD}s | $NL turns, $NS row-$STOP boards, $NF finished:" \
+         "mean $(mean "$D/finished.csv"), best $(tally "$D/finished.csv") | best.csv $(best "$BEST") |" \
+         "$(hms $(( $(left) > 0 ? $(left) : 0 ))) left"
+    echo "iteration $ITER seed $RS turns=$NL stop=$NS finished=$NF mean=$(mean "$D/finished.csv")" \
+         "best=$(tally "$D/finished.csv" | tr ' ' ,) time=$TA/$TF/$TS/$TD best_all=$(best "$BEST")" \
+         "$(date '+%F %T')" >> "$LOG"
+    keep_logs ""
     rm -rf "$D"
 done
 
 echo
-[ "$STOP" = 1 ] && echo "[af] interrupted."
+[ "$STOP_RUN" = 1 ] && echo "[af] interrupted."
 echo "[af] $DONE iteration(s); best.csv $(count "$BEST") board(s), best $(best "$BEST")"
 echo "[af] $(date '+%F %T') end, $DONE iterations, best $(best "$BEST")" >> "$LOG"
 if [ "$(count "$BEST")" -gt 0 ]; then

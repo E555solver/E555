@@ -36,11 +36,6 @@ bin/E555_beamer data/seed_Edge5.txt --random_edges --samples 0 --exhaust_border_
   --db_file E555_clue3.db --out_dir beam_out_s12_b5_bw --verbose --print_cmd \
   > beamer_s12_b5_bw_f20.out 2>&1
 
-# 2026-12-03 -- first trial of the anneal-finalize loop: double-decker frames, the best-diving one grown by the finalizer from its four sides (~2.5 min an iteration on 4 threads).
-bash pipeline/run_anneal_finalize.sh ITERATIONS=10 RUN_DIR=af_trial > af_trial.out 2>&1
-
-# 2026-12-03 -- anneal-finalize loop, final version: 3 frames an iteration, each grown from its four sides, every board finished by lifted-top dives (~9 min an iteration, best 463 in 2 h on 4 threads).
-bash pipeline/run_anneal_finalize.sh TOTAL_TIME=8h RUN_DIR=af_run > af_run.out 2>&1
 # 2026-12-04 -- roundhouse LNS on row-11 beamer boards: two passes, the second re-searching from each of the 20 most different first-pass ties (474 boards: +14.2 break-free pieces on average in 31 s on 4 threads; the "ties per search" summary line tells whether --ties 20 is enough).
 bin/E555_roundhouse data/seed_Edge5.txt beam_out/beam_completions_random_11.csv rh_p2.csv \
   --rotate -1 --rounds 3 --strip_width 4 --passes 2 --ties 20 --clue_center \
@@ -98,3 +93,6 @@ bin/E555_beamer data/seed_Edge5.txt --random_edges --samples 0 --exhaust_border_
 bin/E555_roundhouse data/seed_Edge5.txt beam_cb10/beam_completions_random_10_partial.csv rh_cb10_w5.csv \
   --rounds 4 --strip_width 5 --rotate 2 --trim --clue_center --ties 4 --time_limit 300 --threads 20 --print_cmd \
   > rh_cb10_w5.out 2>&1
+
+# 2026-12-17 -- anneal-finalize record hunt: annealed bottoms grown to row 11 with every edge free, 2000-dive screen, the best tenth finished (~20 min an iteration on 4 threads; it takes half as many frames as THREADS).
+bash pipeline/run_anneal_finalize.sh TOTAL_TIME=2d RUN_DIR=af_hunt > af_hunt.out 2>&1
