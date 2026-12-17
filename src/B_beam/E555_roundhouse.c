@@ -32,9 +32,10 @@
  *   last band and closes the corner under round 1's first level.  Rounds 1 and
  *   2 end only where the next round can get past its corner (corner oracle),
  *   and round 4 tries the deepest-reaching records first.
- *   A final side that ends on a closing corner or on the kept base also grows
- *   back from that far end wherever the search from its start stops (far_run;
- *   --one_end: not); the depth bound adds what the far end can place.
+ *   A final side that ends on a closing corner also grows back from it, from
+ *   every node of the search from its start (far_run; --one_end: not); the
+ *   depth bound adds what the far end can place. With --keep_base, round 4
+ *   first lifts the W x W block over the base and searches it again.
  *
  * Direction
  *   --ccw is the native traversal. --cw mirrors seed and board, runs the same
@@ -226,6 +227,7 @@ typedef struct {
     int pos[NUM_PIECES], rot[NUM_PIECES];
     uint16_t order[NUM_PIECES];
     int placed;
+    int far_from;                       /* order of the first far-end piece, 0 = none */
 } Snap;
 
 /* A board in the user's orientation, compact, for the per-board pool. */
@@ -446,8 +448,13 @@ typedef struct Rh {
     size_t    ord_cap, ord_per;
     /* the final side's far end (far_run) */
     int       far_floor, far_depth, far_best, far_lim, far_pieces;
-    bool      far_meet, far_measure;
-    uint32_t  far_fsig;
+    bool      far_measure;
+    /* --keep_base with both ends: round 4 lifts the W x W block (the base and
+       round 1's levels 1..W-1) and searches it again from the corner */
+    bool      lift;
+    int       order_shift, far_from;    /* placement numbers past a lifted block; the far end's first */
+    Oriented  lift_grid[MAX_W][MAX_W];
+    uint16_t  lift_order[MAX_W][MAX_W];
     /* --trim */
     uint64_t  zob;                      /* Zobrist hash of the placed set */
     BoardState cut;                     /* the board the search starts from */
@@ -1521,6 +1528,7 @@ static void snapshot(Snap *s) {
             s->order[pid] = RH->order[r][c];
             s->placed++;
         }
+    s->far_from = RH->far_pieces ? RH->far_from : 0;
 }
 
 /* The newest placement of a board: ties are compared behind it. */
@@ -1530,15 +1538,23 @@ static int snap_newest(const Snap *s) {
     return n;
 }
 
-/* Two ties are apart when they differ somewhere behind the last --tie_depth
-   chain levels of either: last-level variants are not. */
+/* Is a piece placed `o`-th behind the frontier: not among the last --tie_depth
+   chain levels placed, nor, with a far end, among the last levels placed from
+   the start (the levels on both sides of the gap)? */
+static inline bool behind_frontier(const Snap *s, int o, int newest, long sep) {
+    if (o > newest - sep) return false;
+    if (s->far_from && o < s->far_from && o >= s->far_from - sep) return false;
+    return true;
+}
+
+/* Two ties are apart when they differ somewhere behind the frontier of either:
+   variants of the levels last placed are not. */
 static bool ties_apart(const Snap *a, int newest_a, const Snap *b, int newest_b) {
     long sep = (long)g_tie_depth * RH->W;
-    long cut_a = newest_a - sep, cut_b = newest_b - sep;
     for (int p = 0; p < NUM_PIECES; p++) {
         if (a->pos[p] == b->pos[p] && a->rot[p] == b->rot[p]) continue;
-        if ((a->pos[p] != 999 && a->order[p] <= cut_a) ||
-            (b->pos[p] != 999 && b->order[p] <= cut_b)) return true;
+        if ((a->pos[p] != 999 && behind_frontier(a, a->order[p], newest_a, sep)) ||
+            (b->pos[p] != 999 && behind_frontier(b, b->order[p], newest_b, sep))) return true;
     }
     return false;
 }
@@ -1694,7 +1710,7 @@ static uint16_t level_place(int level, const uint16_t pid[], const uint8_t spin[
         RH->grid[level][c] = rh_oriented(pid[k], spin[k]);
         if (RH->track_S) s_join(level, c, &RH->grid[level][c], -2);
         RH->has[level][c] = true;
-        RH->order[level][c] = (uint16_t)(RH->n_placed - RH->base_kept + 1);
+        RH->order[level][c] = (uint16_t)(RH->n_placed - RH->base_kept + 1 + RH->order_shift);
         take_piece(pid[k]);
         added |= (uint16_t)(1u << k);
     }
@@ -1799,7 +1815,7 @@ static inline int final_levels(const RoundState *rd, int level, int reach) {
     return t < left ? t : left;
 }
 
-static void far_run(int round, int leaf, uint32_t fsig, bool measure);
+static void far_run(int round, int leaf, bool measure);
 
 /* Decode one surviving record, apply the clue guards and parity, place it and
    go one level up. True when it was placed. */
@@ -1933,22 +1949,20 @@ static void strip_dfs(int round, int level, uint32_t sig) {
         for (int wall = w0; wall <= w1 && !rh->stop_now; wall++)
             if (color_is_inner(wall)) advanced |= dfs_cell(round, level, sig, wall);
     }
-    if (!advanced) {
-        offer_board();
-        if (rd->both) far_run(round, level, sig, false);
-    }
+    if (!advanced) offer_board();
+    if (rd->both) far_run(round, level, false);
 }
 
 /* -- The final side's far end ------------------------------------------------ */
-/* A final side that ends on a corner closure or on a fixed suffix (--keep_base)
- * is also grown from that end, level by level towards its start, wherever the
- * search from the start stops: the pieces of both ends count. The far end
- * leaves at least one level empty between them, unless its last level matches
- * the start's top exactly (the side is then complete). The database is keyed
- * by a level's bottom signature; a reverse index lists its records by wall and
- * top signature. The forward search's bound adds the most levels the far end
- * can place (far_cap, measured once per strip entry with the pieces free
- * then), so the search stays exact. */
+/* A final side that ends on a corner closure is also grown from that corner,
+ * level by level towards its start, from every node of the search from its
+ * start (after that node's subtree): the pieces of both ends count. The far
+ * end leaves at least the node's next level empty, so every board has one
+ * split, the first empty level, and is offered once; complete sides come from
+ * the start alone. The database is keyed by a level's bottom signature; a
+ * reverse index lists its records by wall and top signature. The forward
+ * search's bound adds the most levels the far end can place (far_cap, measured
+ * once per strip entry with the pieces free then), so the search stays exact. */
 
 static void rv_build(RhDb *d) {
     const uint64_t nk = d->ncell;
@@ -2006,13 +2020,13 @@ static inline uint64_t rv_cell(const RhDb *d, uint32_t w, uint32_t g) {
 }
 
 /* Place level L from the far end: the records whose top shows s, down to the
-   floor, or one level lower when that level matches the start's top. */
+   floor. */
 static void far_dfs(int round, int L, uint32_t s) {
     Rh *const rh = RH;
     const RoundState *const rd = &rh->rd[round];
     const RhDb *const d = rh->db;
     const int W = clamp_w(rh->W);
-    const int lowest = rh->far_floor - (rh->far_meet ? 1 : 0);
+    const int lowest = rh->far_floor;
     bool advanced = false;
     if (L >= lowest && !budget_spent()) {
         const int more = L - lowest + 1;
@@ -2033,7 +2047,6 @@ static void far_dfs(int round, int L, uint32_t s) {
                 if (clash) continue;
                 const uint64_t fi = rv_cell(d, w, g);
                 const uint32_t b = (uint32_t)(fi % d->nsig);
-                if (L < rh->far_floor && b != rh->far_fsig) continue;
                 uint8_t bot[MAX_W]; sig_bottoms_w(W, b, bot);
                 uint16_t pids[MAX_W]; uint8_t spins[MAX_W];
                 if (!record_level(d->cells[fi], g - d->rec_off[fi], wall, bot, L, pids, spins)) continue;
@@ -2051,10 +2064,10 @@ static void far_dfs(int round, int L, uint32_t s) {
     if (!advanced && !rh->far_measure && rh->far_pieces > 0) offer_board();
 }
 
-/* Grow the final side from its far end, the search from its start having
-   stopped at level `leaf` under top signature fsig (leaf 0: nothing placed from
-   the start). measure: only find the most levels it can place (far_best). */
-static void far_run(int round, int leaf, uint32_t fsig, bool measure) {
+/* Grow the final side from its far end, above level `leaf`, the first level the
+   search from its start has not placed (0: none placed). measure: only find the
+   most levels it can place (far_best). */
+static void far_run(int round, int leaf, bool measure) {
     Rh *const rh = RH;
     RoundState *const rd = &rh->rd[round];
     const int W = chain_w();
@@ -2062,14 +2075,9 @@ static void far_run(int round, int leaf, uint32_t fsig, bool measure) {
     rv_ensure(rh->db);
     /* measuring: down to the first level the start places, pieces free now */
     rh->far_floor = measure ? (rd->start_level > 1 ? rd->start_level : 1) : leaf + 1;
-    rh->far_meet = !measure && leaf >= 1;
-    rh->far_fsig = fsig;
     rh->far_measure = measure; rh->far_depth = 0; rh->far_best = 0;
-    rh->far_lim = rd->top_level - rh->far_floor + 1 + (rd->close_top ? 1 : 0) + (rh->far_meet ? 1 : 0);
-    if (!rd->close_top) {
-        far_dfs(round, rd->top_level, rd->end_sig);
-        return;
-    }
+    rh->far_from = rh->n_placed - rh->base_kept + 1 + rh->order_shift;
+    rh->far_lim = rd->top_level - rh->far_floor + 2;
     /* the corner first: the closure chains, as try_close() places them */
     const int row = rd->top_level + 1;
     for (size_t i = 0; i < rd->close_n && !rh->stop_now; i++) {
@@ -2089,6 +2097,7 @@ static void far_run(int round, int leaf, uint32_t fsig, bool measure) {
         if (clash) continue;
         const uint16_t added = level_place(row, cl->pid, cl->spin);
         const int n = __builtin_popcount(added);
+        if (!measure && cannot_help(rh->n_placed + n + (rd->top_level - leaf) * W)) continue;
         rh->far_pieces += n; rh->far_depth++;
         if (rh->far_depth > rh->far_best) rh->far_best = rh->far_depth;
         far_dfs(round, row - 1, cl->sig);
@@ -2178,13 +2187,13 @@ static bool strip_geometry4(int round) {
         rd->corner_tail = 1;
     } else if (round == 4) {
         last = PUZZLE_SIDE - 1;
-        if (RH->base_ok) {
+        if (RH->base_ok && !RH->lift) {
             for (int r = hi + 1; r < PUZZLE_SIDE; r++) if (level_occupancy(r) != W) return false;
             rd->suffix_n = W;
             last = hi;
         }
         if (g_stop_level >= 0 && g_stop_level < last) last = g_stop_level;
-        else if (RH->base_ok) {
+        else if (RH->base_ok && !RH->lift) {
             if (!fixed_level_signature(hi + 1, true, &rd->end_sig)) return false;
             rd->end_fixed = true;
         }
@@ -2344,6 +2353,7 @@ static void strip_search(int round, size_t alive) {
         strip_dfs(round, 1, bc->sig);
         level_remove(0, added);
     }
+    if (rd->both) far_run(round, 0, false);
 }
 
 static void split_round1(size_t alive);
@@ -2371,7 +2381,42 @@ static int strip_ready(int round) {
     return READY_OK;
 }
 
+static void do_strip_in(int round);
+
+/* The W x W block of the kept base and round 1's first W-1 levels: in round
+   4's frame its last W levels (the corner block). Lifted for round 4, put back
+   after it. */
+static void block_lift(bool lift) {
+    Rh *const rh = RH;
+    const int W = chain_w();
+    for (int i = 0; i < W; i++) {
+        const int r = PUZZLE_SIDE - W + i;
+        if (lift) {
+            uint16_t all = 0;
+            for (int k = 0; k < W; k++) {
+                rh->lift_grid[i][k] = rh->grid[r][PUZZLE_SIDE - W + k];
+                rh->lift_order[i][k] = rh->order[r][PUZZLE_SIDE - W + k];
+                if (rh->has[r][PUZZLE_SIDE - W + k]) all |= (uint16_t)(1u << k);
+            }
+            level_remove(r, all);
+        } else {
+            uint16_t pid[MAX_W]; uint8_t spin[MAX_W];
+            for (int k = 0; k < W; k++) { pid[k] = rh->lift_grid[i][k].piece_id; spin[k] = rh->lift_grid[i][k].rotation; }
+            level_place(r, pid, spin);
+            for (int k = 0; k < W; k++) rh->order[r][PUZZLE_SIDE - W + k] = rh->lift_order[i][k];
+        }
+    }
+}
+
 static void do_strip(int round) {
+    const bool lift = RH->lift && round == RH->rounds;
+    const int W = chain_w();
+    if (lift) { block_lift(true); RH->order_shift = W * W; }
+    do_strip_in(round);
+    if (lift) { RH->order_shift = 0; block_lift(false); }
+}
+
+static void do_strip_in(int round) {
     RoundState *rd = &RH->rd[round];
     bool log = g_verbose && RH->verbose_seen[round]++ == 0;
     const char *side = side_text(g_reverse, RH->rotate, round);
@@ -2424,9 +2469,9 @@ static void do_strip(int round) {
             return;
         }
     } else if (rd->depth_oracle) {
-        rd->both = !o_one_end && round == RH->rounds && (rd->close_top || rd->end_fixed) && !rd->relaxed_hold;
+        rd->both = !o_one_end && round == RH->rounds && rd->close_top && !rd->relaxed_hold;
         rd->far_cap = 0;
-        if (rd->both) { far_run(round, 0, 0, true); rd->far_cap = RH->far_best; }
+        if (rd->both) { far_run(round, 0, true); rd->far_cap = RH->far_best; }
         int reach0 = 0;
         if (rd->start_kind == START_PREFIX) {
             reach0 = lz_reach(rd, rd->start_level, rd->start_sig);
@@ -2448,7 +2493,7 @@ static void do_strip(int round) {
                        RH->line_id, round, side, RH->n_placed);
             note_refuted(round, 0, "no start chain");
             offer_board();
-            if (rd->both) far_run(round, 0, 0, false);
+            if (rd->both) far_run(round, 0, false);
             return;
         }
     } else {
@@ -3423,6 +3468,11 @@ static bool load_and_cut(uint32_t line, const char *input_id,
         for (int c = 0; c < PUZZLE_SIDE; c++)
             if (rh->has[r][c]) { used_set(rh->placed, rh->grid[r][c].piece_id); rh->n_placed++; }
     memcpy(rh->base_used, rh->placed, sizeof rh->base_used);
+    /* round 4 lifts the base: its pieces count as free for the database and
+       the closure seed */
+    rh->lift = rh->base_ok && !o_one_end && g_stop_level < 0;
+    if (rh->lift)
+        for (int c = PUZZLE_SIDE - rh->W; c < PUZZLE_SIDE; c++) used_clear(rh->base_used, rh->grid[0][c].piece_id);
     rh->base_kept = rh->n_placed;
     for (int pid = 0; pid < NUM_PIECES; pid++) {
         if (used_test(rh->placed, (uint16_t)pid)) continue;
@@ -3855,7 +3905,7 @@ static void run_job_pass(Job *j) {
 
     /* The database: every piece but the kept ones, reused while that set holds. */
     uint64_t ex[4];
-    memcpy(ex, rh->placed, sizeof ex);
+    memcpy(ex, rh->base_used, sizeof ex);
     /* A later pass's searches from one search's results (a family) keep nearly
        the same pieces: one database excluding the pieces they all keep is
        built per family and thread, and each search filters it. */
@@ -5418,11 +5468,13 @@ static const char *k_usage =
 "                         side and search the near half up to it\n"
 "  --keep_base            4 rounds: also keep the W pieces at the bottom of\n"
 "                         round 1's strip (W-1 edges and the corner) when they\n"
-"                         are all there and matched; round 1 grows from them\n"
-"                         and round 4 ends on them (else the board starts open)\n"
+"                         are all there and matched; round 1 grows from them,\n"
+"                         round 4 lifts the W x W block they end in and searches\n"
+"                         it again from the corner (--one_end, --stop_row: ends\n"
+"                         on it; else the board starts open)\n"
 "  --one_end              grow the final side from its start only (default:\n"
-"                         where it stops, also back from its far end, the\n"
-"                         closing corner or the kept base; both ends count)\n"
+"                         from every node, also back from its closing corner;\n"
+"                         the pieces of both ends count)\n"
 "  --stop_row R           end the final side at frame level R (0..15)\n"
 "  --BL/--BR/--TL/--TR P  pin an input-board corner piece\n"
 "\n"
@@ -5788,9 +5840,9 @@ int main(int argc, char **argv) {
                    o_keep_base ? " (and round 1's base where the board has it)" : "",
                    o_keep_base ? " (or on the base)" : "");
         if (!o_one_end && !o_hold_band && g_stop_level < 0)
-            printf("[cfg] final side: grown from its start and, wherever that stops, back from its far "
-                   "end (the closing corner%s); the pieces of both ends count\n",
-                   o_keep_base ? ", or the base" : "");
+            printf("[cfg] final side: grown from its start and, from every node, back from its closing "
+                   "corner%s; the pieces of both ends count\n",
+                   o_keep_base ? " (round 4 lifts the base block and searches it again)" : "");
         if (o_trim == TRIM_AUTO)
             printf("[cfg] trim=auto: rounds 1..3 are beams of width %d, %d, %d, .. %d by closure key, "
                    "with the input's path, round 4 exact from each round-3 completion; the widths "

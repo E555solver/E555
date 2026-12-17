@@ -107,7 +107,7 @@ ALL_STEPS=(
     "finalizer_top_lock|extra|finalizer|a clean border locks its top rows (--keep_ring: its ring); --backtrack_row and --end_dive reach the solution"
     "roundhouse_synth|core|roundhouse|REGRESSION: rebuilds the solution at strip widths 3 and 5"
     "roundhouse_two_rounds|extra|roundhouse|closes the board in two rounds, rotating between them"
-    "roundhouse_cache|extra|roundhouse|4 rounds keep the known solution (open start, --keep_base, --trim; the beam alike at 1 and 4 threads); --passes reverses and holds"
+    "roundhouse_cache|extra|roundhouse|4 rounds keep the known solution (open start, --keep_base, --trim; the beam alike at 1 and 4 threads); --keep_base reopens the block in round 4; --passes reverses and holds"
     "roundhouse_legal|extra|roundhouse|every emitted board is break-free and frame-legal; the final side grows back from its far end (--one_end: not)"
     "roundhouse_cw|extra|roundhouse|--cw mirrors the seed, so the spiral runs the other way round"
     "roundhouse_hold_band|extra|roundhouse|--hold_band keeps the far half of the final side and searches the near half (refused with 4 rounds); a search falling short writes its input (--emit_any: its result)"
@@ -1888,6 +1888,17 @@ step_roundhouse_cache() {
             "$OUT/roundhouse_r4_ccw0_4trim.log" || \
         { grep "\[board\]\|\[sum\] --trim" "$OUT/roundhouse_r4_ccw0_4trim.log"; fail "bare --trim did not stop at width 100 on the solution"; }
     echo "ok: --rounds 4 keeps the known solution at every rotation, both ways, with --keep_base and --trim"
+    # --keep_base: round 4 lifts the base block and closes the corner again
+    # (levels 0..15); --one_end keeps the block and ends on it.
+    for e in "" --one_end; do
+        bin/E555_roundhouse data/synth_seed.txt data/synth_solution_480.csv "$OUT/rh_lift$e.csv" --rounds 4 \
+            --strip_width 3 --keep_base --verbose --threads 1 $e > "$OUT/roundhouse_lift$e.log"
+    done
+    grep -q "^\[round\] .* n=4 .* levels=0..15 start=border suffix=0 closure=1 " "$OUT/roundhouse_lift.log" && \
+        grep -q "^\[round\] .* n=4 .* levels=0..12 start=border suffix=3 closure=0 " "$OUT/roundhouse_lift--one_end.log" && \
+        grep -q "pieces=256->256 " "$OUT/roundhouse_lift.log" || \
+        { grep -h "\[round\].* n=4\|\[board\]" "$OUT"/roundhouse_lift*.log; fail "--keep_base: round 4 did not search the base block again (or --one_end did)"; }
+    echo "ok: --keep_base round 4 searches the base block again from its corner; --one_end ends on it"
     # The beam is the same at any thread count (one board: split over 4).
     for t in 1 4; do
         bin/E555_roundhouse data/synth_seed.txt data/synth_solution_480.csv "$OUT/rh_trim$t.csv" \
