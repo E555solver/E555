@@ -1,7 +1,7 @@
 /*
  * E555_beamer_lightGBM.c -- experiments/lightGBM: the Stage B beamer with a
  * LightGBM value model. A verbatim copy of src/B_beam/E555_beamer.c at commit
- * 2b8f2ec plus the calls marked LGBM, which reach lgbm_hooks.c (features, the
+ * 280f5b3 plus the calls marked LGBM, which reach lgbm_hooks.c (features, the
  * teacher that labels training data, the reranking and the board triage) and
  * lgbm_model.c (the LightGBM text-model reader). Every upstream flag, log line,
  * output file and comment below is unchanged; with the new flags off the
@@ -2129,6 +2129,10 @@ static void init_clue_tables(void) {
             fatal("clue table: entries 1,2 must be the row-2 corners");
         if (g_clue[o][3].row != 13 || g_clue[o][4].row != 13)
             fatal("clue table: entries 3,4 must sit on row 13");
+        /* The lookahead's dead-start test counts reserved clue pieces as used
+           when it fills column 1 (dead_start_checked). */
+        for (int k = 0; k < CLUE_N; k++)
+            if (g_clue[o][k].col == 1) fatal("clue table: entry %d sits in column 1", k);
         /* The first row at which o demands anything is the PUSH-DOWN row, one
            below its lowest clue -- that is where a board commits, not the clue's
            own row. Corners put it at row 1, the center at 6 or 7. */
@@ -2473,8 +2477,29 @@ static inline float score_stop(const BeamEntry *t, int row) {
     return (float)s;
 }
 
+/* Does the lookahead apply the dead-start test (lb_any_free on the next row's
+   column-1 cell) to a child of `row`? That cell's left colour is the left
+   border's, fixed for the configuration, and its bottom is the child's column-1
+   top, so before row+1 is chosen it already needs an unused inner piece with
+   exactly those two colours: every A record of the next row starts with one.
+   When none is left, the next row has no child -- an exact death that the
+   chain counts cannot see, since they ignore which pieces are used. Measured on
+   the hand beam at K = 10,000 (1.85 M children labelled by exhaustive search):
+   7% of the kept beam at row 5, 23% at row 8, 38% at row 10, and not one of
+   them completed the next row.
+
+   Exact for every row below the stop row. The one exception is the row under
+   the stop row with --incomplete_top: the stop row may then be a B+C partial
+   (try_BC, no column 1) or take its one break at column 1 (bt_may_break). No
+   clue sits in column 1 (init_clue_tables asserts it); reserved clue pieces
+   count as used, which is right, since each is bound to its own cell. */
+static inline bool dead_start_checked(int row) {
+    return (uint32_t)row + 1 < g_stop_row || !g_incomplete_top;
+}
+
 /* Full scoring for a child that already exists: the same gate as
-   child_lookahead, read off the materialized frontier instead of the chunks. */
+   child_lookahead plus try_A's dead-start test, read off the materialized
+   frontier instead of the chunks. */
 static bool score_child(const BeamEntry *t, int row, float *out) {
     const uint8_t *rt = t->rtop;
     for (int c = 1; c <= EDGE_LEN; c++) if (!color_is_inner(rt[c])) return false;
@@ -2482,6 +2507,7 @@ static bool score_child(const BeamEntry *t, int row, float *out) {
 
     int la = g_cur_left->right[row + 1];
     if (!color_is_inner(la)) return false;
+    if (dead_start_checked(row) && !lb_any_free(la, rt[1], t->used)) return false;
     const Cell *cA = g_db[INNER_IDX(la)][INNER_IDX(rt[1])][INNER_IDX(rt[2])]
                          [INNER_IDX(rt[3])][INNER_IDX(rt[4])][rt[5]];
     if (!cA) return false;
@@ -2505,7 +2531,12 @@ static bool score_child(const BeamEntry *t, int row, float *out) {
  *
  * The three counts the score needs come back with it, so the caller does not
  * repeat the lookups -- one g_db probe into a 261 MB pointer array plus two
- * g_fanout probes, which are the expensive part of scoring a child. */
+ * g_fanout probes, which are the expensive part of scoring a child.
+ *
+ * score_child's one used-aware test, the dead start (dead_start_checked), is
+ * not here: it depends only on the A chain's first top and on the pieces used,
+ * so try_A applies it once per A record, B chain and C chain instead of once
+ * per scored candidate. */
 static inline bool child_lookahead(const uint16_t ci[EDGE_LEN], uint8_t rterm, int row,
                                    uint32_t *nA_out, uint64_t *fB_out, uint64_t *fC_out) {
     uint8_t tp[PUZZLE_SIDE];
@@ -3111,6 +3142,25 @@ static void try_A(Expand *e, BeamCtx *ctx, uint32_t j, Scratch *sc) {
     }
     if (!cB) return;                    /* stop-row-only fall-through ends above */
 
+    /* The dead start (dead_start_checked), hoisted out of the per-child gate.
+       The next row's column-1 cell needs an unused inner piece with the left
+       border's colour on its left and this A chain's first top as its bottom.
+       Those candidates (2.7 on average) are known here, before any B or C: an
+       A record with none free has no child that can start the next row, a B
+       chain that takes the last one has none either, and each C chain then
+       costs four bit clears. The children rejected are exactly score_child's;
+       testing each scored candidate instead cost 8-9% of the beam's time. */
+    uint64_t need1[4] = { 0, 0, 0, 0 };
+    const int L1 = g_cur_left->right[e->row + 1], B1 = g_cat[ciA[0]].top;
+    const bool ds_on = dead_start_checked(e->row) && color_is_inner(L1) && color_is_inner(B1);
+    if (ds_on) {
+        for (int k = 0; k < g_lb_count[L1][B1]; k++) {
+            const uint16_t pid = LBSTEP_PID(g_lb_step[L1][B1][k]);
+            if (!used_test(forbidA, pid)) used_set(need1, pid);
+        }
+        if (!(need1[0] | need1[1] | need1[2] | need1[3])) return;
+    }
+
     /* Beam row, two regimes.
 
        BEAM AT CAPACITY -- up to B_TRY conflict-free B chains, and with
@@ -3184,6 +3234,9 @@ static void try_A(Expand *e, BeamCtx *ctx, uint32_t j, Scratch *sc) {
                              [INNER_IDX(rt[13])][INNER_IDX(rt[14])][rt[15]];
         if (!cC) continue;
         uint64_t maskB[4]; mask_of_chain(ciB, CHAIN_LEN, maskB);
+        const uint64_t need1B[4] = { need1[0] & ~maskB[0], need1[1] & ~maskB[1],
+                                     need1[2] & ~maskB[2], need1[3] & ~maskB[3] };
+        if (ds_on && !(need1B[0] | need1B[1] | need1B[2] | need1B[3])) continue;
         uint64_t forbidB[4] = { forbidA[0]|maskB[0], forbidA[1]|maskB[1],
                                 forbidA[2]|maskB[2], forbidA[3]|maskB[3] };
         memcpy(&mv.ci[CHAIN_LEN], ciB, CHAIN_LEN * sizeof(uint16_t));  /* B is fixed here */
@@ -3213,6 +3266,11 @@ static void try_A(Expand *e, BeamCtx *ctx, uint32_t j, Scratch *sc) {
             if (!pick_segC(cC, jc, rt + 11, forbidB, ciC, la_C, &rterm)) continue;
             memcpy(&mv.ci[2*CHAIN_LEN], ciC, (CHAIN_LEN-1) * sizeof(uint16_t));
             mv.rterm = rterm;
+            if (ds_on) {                        /* does C take the last free column-1 piece? */
+                uint64_t n1[4] = { need1B[0], need1B[1], need1B[2], need1B[3] };
+                for (int i = 0; i < CHAIN_LEN - 1; i++) used_clear(n1, g_cat[ciC[i]].piece_id);
+                if (!(n1[0] | n1[1] | n1[2] | n1[3])) continue;
+            }
             /* Lookahead first: an exact one-row death costs nothing to find here,
                where it used to cost a board copy, commit_row and a parity scan. */
             uint32_t nA; uint64_t fB, fC;

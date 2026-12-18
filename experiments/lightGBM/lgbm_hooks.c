@@ -228,9 +228,11 @@ static inline int lg_pop4(const uint64_t a[4], const uint64_t b[4]) {
          + __builtin_popcountll(a[2] & b[2]) + __builtin_popcountll(a[3] & b[3]);
 }
 
-/* score_child's lookahead on a built board: the next row's segment-A cell and
-   the two fan-outs, or false when the next row is provably dead (or there is
-   no next inner row). */
+/* score_child's chain-count lookahead on a built board: the next row's
+   segment-A cell and the two fan-outs, or false when the next row is provably
+   dead by colours (or there is no next inner row). score_child's dead-start
+   test is left out on purpose: the feature fit_next_cell1 carries it, and
+   la_ok keeps the meaning it had when the feature set was defined. */
 static bool lg_lookahead(const BeamEntry *t, int row, uint32_t *nA, uint64_t *fB, uint64_t *fC) {
     if (row + 1 > EDGE_LEN) return false;
     const uint8_t *rt = t->rtop;

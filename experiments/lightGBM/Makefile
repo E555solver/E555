@@ -39,7 +39,7 @@ ARCHFLAGS ?= $(ARCHFLAGS_$(ARCH))
 
 B    := ../../src/B_beam
 C    := ../../src/C_tail
-BASE := 2b8f2ec
+BASE := 280f5b3
 
 CFLAGS = -Wall -Wextra $(OPT) $(ARCHFLAGS) -fopenmp -I$(B)
 LDLIBS = -lm

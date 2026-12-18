@@ -274,7 +274,7 @@ bash check.sh DB_FILE=/data/E555_center.db THREADS=4      # ~10 min on 4 cores, 
 The script checks, in order, and stops at the first failure:
 
 1. Build: the fork and the upstream reference compile without a warning.
-2. **Identity**: with no new flag, the fork's CSV is byte-identical to upstream's (`git show 2b8f2ec:src/B_beam/E555_beamer.c`, built against the current shared sources).
+2. **Identity**: with no new flag, the fork's CSV is byte-identical to upstream's (`git show 280f5b3:src/B_beam/E555_beamer.c`, built against the current shared sources).
 3. **Learn-neutral**: `--learn_dir` leaves the CSV identical, and the logs read back.
 4. A smoke training run.
 5. **Parity**: C and Python raw scores agree within 1e-5. They usually agree exactly.
@@ -290,8 +290,9 @@ thread count, like the upstream beam.
 ## Results so far
 
 *One 4-core container: two label rounds (90 and 45 minutes) and eight arms of
-30 minutes.* The runs that settle the size of the gain belong on a workstation
-(`experiments/command_scratch.txt`, 2026-12-17).
+30 minutes, all at base 2b8f2ec, before the dead-start test: every "hand" and
+"hybrid" arm below is the beamer without it.* The runs that settle the size of
+the gain belong on a workstation (`experiments/command_scratch.txt`, 2026-12-17).
 
 **In one paragraph.**
 
@@ -379,9 +380,12 @@ exposed tops (`fit_mean_log1p`), the hand score and its lookahead, and the clue
 orientation.
 
 The upstream beamer and finalizer now drop these children with that exact test,
-at the cost of a few bit tests (PROJECT_E555.md 5.5, "Dead start"). This fork
-stays at base 2b8f2ec. With the test ported, `fit_next_cell1` would never be 0
-on a kept child, so a port means retraining.
+at the cost of a few bit tests (PROJECT_E555.md 5.5, "Dead start"), and this
+fork has it too (base 280f5b3). So `fit_next_cell1` is never 0 on a child in
+the pool any more, and the models below, trained on pools that still held these
+children, are out of date: train a new round on fresh labels. Old labels stay
+true (they describe the puzzle), but their pools and sample weights describe
+the beam before the test.
 
 ### The arms
 
@@ -513,8 +517,9 @@ The rows56 arm was stopped once it was clearly worse.
 
 ## Keeping the fork in step with upstream
 
-The fork is `src/B_beam/E555_beamer.c` at commit **2b8f2ec** (the Makefile's
-`BASE`), changed only in these places, each marked `/* LGBM */`:
+The fork is `src/B_beam/E555_beamer.c` at commit **280f5b3** (the Makefile's
+`BASE`; the dead-start test was ported from 2b8f2ec this way), changed only in
+these places, each marked `/* LGBM */`:
 
 - `#include "lgbm_hooks.h"` and `#include "lgbm_hooks.c"`;
 - two lines in the backtracker: the teacher's node cap in `bt_cell`, and the
@@ -527,7 +532,7 @@ The fork is `src/B_beam/E555_beamer.c` at commit **2b8f2ec** (the Makefile's
 
 To follow upstream:
 
-1. Take `git diff 2b8f2ec -- src/B_beam/E555_beamer.c`.
+1. Take `git diff 280f5b3 -- src/B_beam/E555_beamer.c`.
 2. Apply it to `E555_beamer_lightGBM.c`.
 3. Set `BASE` to the new commit.
 4. Run `check.sh`.
