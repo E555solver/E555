@@ -475,9 +475,14 @@ static void fin_init_clue_tables(void) {
     for (int o = 0; o < 4; o++)
         for (int k = 0; k < CLUE_N; k++)
             g_clue_ci[o][k] = fin_cat_index_of(g_clue[o][k].piece, g_clue[o][k].spin);
-    for (int o = 0; o < 4; o++)
+    for (int o = 0; o < 4; o++) {
         if (g_clue[o][3].row != 13 || g_clue[o][4].row != 13)
             fatal("clue table: entries 3,4 must sit on row 13 (the reserve-and-attach pair)");
+        /* score_child's dead-start test counts reserved clue pieces as used when
+           it fills column 1. */
+        for (int k = 0; k < CLUE_N; k++)
+            if (g_clue[o][k].col == 1) fatal("clue table: entry %d sits in column 1", k);
+    }
 }
 
 /* The orientation this input line committed to: the one satisfying the most
@@ -1328,6 +1333,15 @@ static inline float score_stop(const BeamEntry *t, int row) {
     return (float)s;
 }
 
+/* The beamer's dead-start test (its dead_start_checked has the full story):
+   the next row's column-1 cell has its left colour from the border and its
+   bottom from the child, so a child with no unused inner piece for that pair
+   has no next row. Exact below the stop row; skipped for the row under it with
+   --incomplete_top, whose stop row may lack column 1 or break there. */
+static inline bool dead_start_checked(int row) {
+    return (uint32_t)row + 1 < g_stop_row || !g_incomplete_top;
+}
+
 static bool score_child(const BeamEntry *t, int row, float *out) {
     const uint8_t *rt = t->rtop;
     for (int c = 1; c <= EDGE_LEN; c++) if (!color_is_inner(rt[c])) return false;
@@ -1335,6 +1349,7 @@ static bool score_child(const BeamEntry *t, int row, float *out) {
 
     int la = g_cur_left->right[row + 1];
     if (!color_is_inner(la)) return false;
+    if (dead_start_checked(row) && !lb_any_free(la, rt[1], t->used)) return false;
     const Cell *cA = g_db[INNER_IDX(la)][INNER_IDX(rt[1])][INNER_IDX(rt[2])]
                          [INNER_IDX(rt[3])][INNER_IDX(rt[4])][rt[5]];
     if (!cA) return false;

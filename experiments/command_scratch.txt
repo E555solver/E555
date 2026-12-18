@@ -106,3 +106,11 @@ bin/E555_roundhouse data/seed_Edge5.txt beam_kb11/beam_completions_random_11.csv
 # 2026-12-16: optional extra try on the same stop-row-11 boards: the open start (no --keep_base), now that round 4 also grows back from its far corner, gains a level on a few boards (2 of 42) but takes twice as long and may replace the input's corner block; --keep_base stays the main run.
 bin/E555_roundhouse data/seed_Edge5.txt beam_kb11/beam_completions_random_11.csv rh_open11.csv --rounds 4 --strip_width 4 \
   --rotate 2 --trim --clue_center --threads 20 --print_cmd > rh_open11.out 2>&1
+
+# 2026-12-17: the beamer's dead-start test at workstation scale: today's route (--backtrack_row 6) for 2 h at 32 threads from the build before the test (4edf161) and after it, paired on the same borders.
+git worktree add /tmp/e555_old 4edf161 && make -C /tmp/e555_old beamer && make beamer
+for v in old new; do b=bin/E555_beamer; [ $v = old ] && b=/tmp/e555_old/bin/E555_beamer
+  $b data/seed_Edge5.txt --random_edges --samples 0 --free_edges --top_bottoms 10 --top_columns 2 --rng_seed 5000 \
+    --clue_center --beam_width 10000 --stop_row 11 --backtrack_row 6 --end_dive 200 --emit_score 450 --wall_time 2h \
+    --threads 32 --db_file $HOME/db/E555_center.db --verbose --print_cmd --out_dir ds_$v > ds_$v.out 2>&1; done
+python3 tests/compare_sweeps.py --labels before,after ds_old.out ds_new.out
