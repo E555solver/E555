@@ -4,6 +4,11 @@
 # board, the expensive finish for the best few.
 # Repeat for ITERATIONS iterations or until TOTAL_TIME is spent. No chain database.
 #
+# PROBABLY A DEAD END: barely annealed frames finish just as well, and
+# run_cycles.sh, the same screen-then-finish idea on the chain database's beam,
+# did better on 4 cores (pipeline/README.md, this runner's section). For record
+# hunting use run_cycles.sh; this one only helps where the database won't fit.
+#
 #   bash pipeline/run_anneal_finalize.sh
 #   bash pipeline/run_anneal_finalize.sh TOTAL_TIME=2d RUN_DIR=af_run
 #   bash pipeline/run_anneal_finalize.sh FRAMES=16 PER_TURN=400 FINISH_PCT=5

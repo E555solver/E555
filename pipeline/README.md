@@ -17,7 +17,7 @@ settings here will make far more sense afterwards.
 | `run_farm.py` | the same idea with a different chain, and boards that graduate: built, endered once, then deeply endered into `elite.csv` and never searched again | days |
 | `run_cycles.sh` | fresh boards in parallel cycles: a beam that only grows row-11 partials over many border configurations (no end dives), then the distiller on them; every cycle's best boards collect in `best.csv`. The route that made the 464s of `data/best_464.csv` (rows 4-8) | 25 min a cycle on 4 threads, as many slots as the cores allow |
 | `run_halo.sh` | boards to row 12 with the top-right quadrant open (`--backtrack_unlock_right 3,8`), perfect and one-break (`--incomplete_top`), each completed by diver dives; the best few of each round polished a few seconds | hours |
-| `run_anneal_finalize.sh` | being tried: a record hunt without the chain database. Annealed double-decker frames give rows 0-1 from each of their four sides, the finalizer grows every turn to row 11 with every edge above free, a cheap dive screen picks the best tenth for the expensive finish | ~25 min an iteration on 4 threads |
+| `run_anneal_finalize.sh` | probably a dead end (see its section; use `run_cycles.sh`): a record hunt without the chain database. Annealed double-decker frames give rows 0-1 from each of their four sides, the finalizer grows every turn to row 11 with every edge above free, a cheap dive screen picks the best tenth for the expensive finish | ~25 min an iteration on 4 threads |
 | `topper_sweep.sh` | one plan of topper passes over a slice of a board file | minutes |
 | `slurm_wrapper.sh` | runs any of the above as a batch job | -- |
 
@@ -679,6 +679,18 @@ Measured (2 h, 4 threads, `RNG_SEED=100`): 6 iterations of about 19 min
 (A 30 s, F 6-7 min, S 2 min, D 9-10 min), each 3200 row-11 boards and 320
 finished, mean 459.6. Distinct boards in `best.csv`: 2 at 463, 26 at 462, 243 at
 461. CP-SAT on rows 11-15 of the five best (300 s each) improved none.
+
+**Probably a dead end.** Frames annealed 1000 steps instead of 40000 (`Score_dd`
+about 14.9 instead of 16.1) finished the same: on seeds 100-101, 480 boards at
+mean 459.6, 12.5 % at 461 or more, 1.25 % at 462 or more, against 459.6, 12.5 %
+and 1.4 % from the annealed frames. So the annealing buys nothing here: its frames
+only supply valid two-row strips. `run_cycles.sh` does the same thing (cheap
+row-11 boards, a screen, a finish for the best) with the chain database's beam on
+random borders, and its recorded cycles on 4 cores did better: a best of 464 in 4
+of 40 cycles and 463 in 26, against 463 in 2 of 6 iterations here and never 464
+(different machines, and `run_cycles.sh` adds a probe stage). This runner's only
+advantage is that it needs no chain database; for record hunting, run
+`run_cycles.sh`.
 
 ## The topper sweep
 

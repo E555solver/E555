@@ -93,6 +93,3 @@ bin/E555_beamer data/seed_Edge5.txt --random_edges --samples 0 --exhaust_border_
 bin/E555_roundhouse data/seed_Edge5.txt beam_cb10/beam_completions_random_10_partial.csv rh_cb10_w5.csv \
   --rounds 4 --strip_width 5 --rotate 2 --trim --clue_center --ties 4 --time_limit 300 --threads 20 --print_cmd \
   > rh_cb10_w5.out 2>&1
-
-# 2026-12-17 -- anneal-finalize record hunt: annealed bottoms grown to row 11 with every edge free, 2000-dive screen, the best tenth finished (~20 min an iteration on 4 threads; it takes half as many frames as THREADS).
-bash pipeline/run_anneal_finalize.sh TOTAL_TIME=2d RUN_DIR=af_hunt > af_hunt.out 2>&1
