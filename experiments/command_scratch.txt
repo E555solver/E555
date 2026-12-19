@@ -114,3 +114,12 @@ for v in old new; do b=bin/E555_beamer; [ $v = old ] && b=/tmp/e555_old/bin/E555
     --clue_center --beam_width 10000 --stop_row 11 --backtrack_row 6 --end_dive 200 --emit_score 450 --wall_time 2h \
     --threads 32 --db_file $HOME/db/E555_center.db --verbose --print_cmd --out_dir ds_$v > ds_$v.out 2>&1; done
 python3 tests/compare_sweeps.py --labels before,after ds_old.out ds_new.out
+
+# 2026-12-19: the roots ranked without the Mahalanobis term (the new default) against --root_with_Maha, your J3 M2, today's route, 1 h each at 32 threads on the same borders (Mahalanobis 0 at the roots was not run in the container; J1 M-0.25 there gave +16-22% row-11 boards).
+make beamer
+for v in off on; do x=""; [ $v = on ] && x=--root_with_Maha
+  bin/E555_beamer data/seed_Edge5.txt --random_edges --samples 0 --free_edges --top_bottoms 10 --top_columns 2 \
+    --rng_seed 5000 --clue_center --beam_width 10000 --lambda_J 3 --lambda_Mahalanobis 2 $x --stop_row 11 \
+    --backtrack_row 6 --end_dive 200 --emit_score 450 --wall_time 1h --threads 32 --db_file $HOME/db/E555_center.db \
+    --verbose --print_cmd --out_dir rm_$v > rm_$v.out 2>&1; done
+python3 tests/compare_sweeps.py --labels with_Maha,without rm_on.out rm_off.out

@@ -143,6 +143,9 @@ static uint32_t g_backtrack_row   = 0;
    M x (row width) boards are the roots; 0 = every row-N candidate, expanded
    as a stop row and kept raw (the behaviour before the flag). */
 static uint32_t g_bt_factor       = 2;
+/* --root_with_Maha: the roots that factor selects are ranked with the
+   Mahalanobis correction too (maha_scores); by default it is left out there. */
+static bool     g_root_maha       = false;
 /* --extend_nodes N: every board the backtracker completes at --stop_row is
    extended by an exhaustive column-major search over rows stop+1..14, cols
    1..14, of at most N nodes, and written from its deepest zero-break prefix
@@ -2038,6 +2041,24 @@ static inline double closure_raw(const BeamEntry *t) {
     return 0.5 * conc + dem;
 }
 
+/* Does the Mahalanobis correction score the candidates of `row`? Not when they
+ * are the backtracker's roots, chosen by --backtrack_row_factor M > 0, unless
+ * --root_with_Maha. The term buys room late in the beam at the price of room in
+ * the next rows: a beam row pays that for the rows it still has to choose, but
+ * above the roots every row is searched exhaustively, and the next rows' room is
+ * what the search turns into boards. Measured on the route of 3.1 (stop row 11,
+ * backtrack row 6, 4 threads, 156-174 paired configurations): ranking the roots
+ * with --lambda_J 1 --lambda_Mahalanobis -0.25 instead of the beam's weights
+ * found more stop-row boards on 121 of 156 configurations under J1 M1 and on 147
+ * of 174 under J3 M2 (+16% and +22% at row 11, best dive better 40:22 and
+ * 49:24, 7% more time each). Offline, on children labelled by exhaustive
+ * search, 0 kept about three quarters of that gain; 0 is what this applies,
+ * with the row's own J. Row N then takes no d2n samples: no beam row reads them. */
+static inline bool maha_scores(int row) {
+    return g_lambda_maha != 0.0
+        && (g_root_maha || !g_backtrack_row || g_bt_factor == 0 || (uint32_t)row != g_backtrack_row);
+}
+
 /* The colour part of the score: closure, plus a small piece-structure correction.
  *
  *     lambda_J * C(t)  +  lambda_Mahalanobis * (d2n - mu_r) / sigma_r
@@ -2050,9 +2071,10 @@ static inline double closure_raw(const BeamEntry *t) {
  * part that knows half-edges arrive four at a time on indivisible pieces --
  * has a spread of only ~0.29 nats at the recommended weight.
  *
- * Both terms are always live. A model is chosen by zeroing a weight, which is
- * why there is no --score_model any more: --lambda_Mahalanobis 0 is closure
- * alone, --lambda_J 0 is Mahalanobis alone.
+ * Both terms are always live (but for the roots' ranking, maha_scores). A
+ * model is chosen by zeroing a weight, which is why there is no --score_model
+ * any more: --lambda_Mahalanobis 0 is closure alone, --lambda_J 0 is
+ * Mahalanobis alone.
  *
  * The d2n sample is taken for EVERY scored candidate, whether or not the
  * correction can be normalised yet -- that is what gives the next row its
@@ -2065,7 +2087,7 @@ static inline double closure_raw(const BeamEntry *t) {
  * colour whose demand is already covered -- they pull against each other.) */
 static inline double color_term(const BeamEntry *t, int row) {
     double s = g_lambda_J * closure_raw(t);
-    if (g_lambda_maha != 0.0) {
+    if (maha_scores(row)) {
         double d2n = maha_d2n(t, row);
         maha_acc(d2n);
         double mean = 0.0, sd = 0.0;
@@ -2481,8 +2503,14 @@ static inline float score_stop(const BeamEntry *t, int row) {
    the stop row with --incomplete_top: the stop row may then be a B+C partial
    (try_BC, no column 1) or take its one break at column 1 (bt_may_break). No
    clue sits in column 1 (init_clue_tables asserts it); reserved clue pieces
-   count as used, which is right, since each is bound to its own cell. */
+   count as used, which is right, since each is bound to its own cell.
+
+   Not at the backtrack row under --backtrack_unlock_right H,U with U <= N:
+   each root gives back its band pieces of rows U..N before the backtracker
+   fills row N+1, so a piece counted as used here may be free there. */
 static inline bool dead_start_checked(int row) {
+    if (g_unlock_right && g_backtrack_row && g_unlock_row <= g_backtrack_row
+        && (uint32_t)row == g_backtrack_row) return false;
     return (uint32_t)row + 1 < g_stop_row || !g_incomplete_top;
 }
 
@@ -7896,7 +7924,12 @@ static void print_summary(double wall_total, double init_s, double sweep_s) {
     printf("[sum] boards: found %" PRIu64, g_found_total);
     if (g_backtrack_row && g_bt_run.near_dup) printf(", near-dups %" PRIu64, g_bt_run.near_dup);
     if (g_backtrack_row && g_bt_run.dup)      printf(", repeats %" PRIu64, g_bt_run.dup);
-    if (mincol_cuts())                        printf(", below min_col %" PRIu64, g_bt_run.cut_mincol);
+    if (mincol_cuts()) {
+        printf(", below min_col %" PRIu64, g_bt_run.cut_mincol);
+        /* Under unlock K counts the band columns left open, so 0 is the strictest. */
+        if (g_unlock_right) printf(" (min_col %u: band layers 1..%u required)", g_bt_min_col,
+                                   g_unlock_right - g_bt_min_col);
+    }
     if (score_cuts())                         printf(", below emit_score %" PRIu64, g_bt_run.cut_score);
     if (g_end_dive)                           printf(", dived %" PRIu64, dv_boards());
     if (g_undived_total) printf(" (%" PRIu64 " left without a dive: --time_limit)", g_undived_total);
@@ -8308,6 +8341,8 @@ static void usage(const char *a0) {
 "  --backtrack_row_factor M\n"
 "                         roots = the best M x width boards of row N; 0 = every\n"
 "                         candidate, raw (default 2)\n"
+"  --root_with_Maha       rank those roots with the Mahalanobis correction too\n"
+"                         (default: closure and lookahead only)\n"
 "  --extend_nodes N       with --backtrack_row: extend each stop-row board column by\n"
 "                         column over rows stop+1..14, N nodes at most (default\n"
 "                         100000; 0 = off; < 0 = no limit)\n"
@@ -8522,6 +8557,7 @@ static void print_cmd(const char *a0, const char *seed_path, const char *csv_pat
     }
     if (g_incomplete_top) printf(" --incomplete_top");
     if (!g_cap_top && !g_unlock_right) printf(" --cap_top 0");
+    if (g_root_maha) printf(" --root_with_Maha");
     if (g_backtrack_row) printf(" --backtrack_row %u --backtrack_row_factor %u --extend_nodes %lld",
                                 g_backtrack_row, g_bt_factor, ext_nodes_arg());
     if (g_unlock_right)  printf(" --backtrack_unlock_right %u,%u", g_unlock_right, g_unlock_row);
@@ -8991,6 +9027,7 @@ int main(int argc, char *argv[]) {
         else if (!strcmp(argv[i], "--beam_expand_row") && i+1 < argc) g_beam_expand_row = (uint32_t)atoi(argv[++i]);
         else if (!strcmp(argv[i], "--lambda_Mahalanobis") && i+1 < argc) g_lambda_maha = atof(argv[++i]);
         else if (!strcmp(argv[i], "--lambda_J")    && i+1 < argc) g_lambda_J = atof(argv[++i]);
+        else if (!strcmp(argv[i], "--root_with_Maha")) g_root_maha = true;
         else if (!strcmp(argv[i], "--lambda_corners")) {
             /* The value is optional: taken only when the next token is a number
                in its entirety, so `--lambda_corners --stop_row 12` is the bare
@@ -9408,11 +9445,16 @@ int main(int argc, char *argv[]) {
                    "prefix%s)\n", ext_nodes_arg(), g_stop_row, W, U, g_stop_row, ext_nodes_arg(),
                    g_incomplete_top ? ", which may hold one break past the layers min_col asks for"
                                     : ", break-free");
-        if (mincol_cuts())
+        if (mincol_cuts()) {
+            /* Layers 1..L cover columns W+1..15-K and rows S+1..S+L, so K = 0 with
+               S+H >= 15 asks for the whole board. */
+            const int L = (int)(g_unlock_right - g_bt_min_col);
+            const int top = (int)g_stop_row + L < PUZZLE_SIDE - 1 ? (int)g_stop_row + L : PUZZLE_SIDE - 1;
             printf("[cfg] backtrack_min_col=%u (band columns left open: only boards whose "
-                   "extension completes layers 1..%u, out to column %u, are written)\n",
-                   g_bt_min_col, g_unlock_right - g_bt_min_col, 15 - g_bt_min_col);
-        else
+                   "extension completes layers 1..%d, out to column %u and up to row %d%s, are "
+                   "written)\n", g_bt_min_col, L, 15 - g_bt_min_col, top,
+                   g_bt_min_col == 0 && top == PUZZLE_SIDE - 1 ? ", i.e. the whole board" : "");
+        } else
             printf("[cfg] backtrack_min_col=%u (band columns left open: every stop-row board is "
                    "written with its extension)\n", g_bt_min_col);
         if (score_cuts())
@@ -9537,6 +9579,8 @@ int main(int argc, char *argv[]) {
     printf("[cfg] lambda_J=%.3f lambda_Maha=%.3f free_demand=%d bc_window=%u,%u",
            g_lambda_J, g_lambda_maha, g_free_demand?1:0, g_bc_nB, g_bc_nC);
     if (g_bc_accept < 1.0) printf(" accept=%.2f", g_bc_accept);
+    if (g_backtrack_row && g_bt_factor > 0 && g_lambda_maha != 0.0)
+        printf(" roots_Maha=%s", g_root_maha ? "on" : "off");
     printf("\n");
     if (g_corners_on)
         printf("[cfg] lambda_corners=%.3f (score-SD units; %s top-corner blocks)\n",

@@ -552,9 +552,11 @@ database probe.
   38% at row 10. An exhaustive search above 1.85 M children of that beam
   found that none of the 431,797 such children completed the next row.
 - *Where it applies.* The beamer and the finalizer apply it below the stop row.
-- *The exception.* It is skipped for the row under the stop row with
+- *The exceptions.* It is skipped for the row under the stop row with
   `--incomplete_top`, since that stop row may lack column 1 (B+C partials) or
-  take its break there.
+  take its break there. It is also skipped at the backtrack row under
+  `--backtrack_unlock_right H,R` with R <= N, because each root gives back
+  its band pieces of rows R..N before row N+1 is searched.
 - *Cost.* The beamer tests it once per A record, B chain and C chain. An A
   record whose column-1 candidates are all used is dropped before its B and C
   chains are decoded, so the beam rows run faster with the test than without.
@@ -603,7 +605,8 @@ by the mean and SD of `d2n` over the previous row's children of the same
 configuration (the run's pooled row spread when a row has fewer than 64
 samples): `+lambda * (d2n - mu) / sigma`. A positive lambda rewards atypical
 colour consumption. It correlates about 0.88 with closure; `--lambda_J 0` or
-`--lambda_Mahalanobis 0` leaves the other term alone.
+`--lambda_Mahalanobis 0` leaves the other term alone. The backtracker's roots
+are ranked without it unless `--root_with_Maha` is given (5.9).
 
 `--lambda_corners` (5.12) and `--lambda_reserve` (5.12) add further terms in
 units of the row's score SD.
@@ -692,7 +695,23 @@ few rows. With `--backtrack_row N` (1..stop_row-1):
    chosen from, not how many there are. With M = 0, the behaviour before the
    flag, row N is expanded like a stop row and every candidate is a root, kept
    raw without frontier dedup: up to `--pool_factor` x width roots, mostly
-   siblings that differ only in the last segments of row N;
+   siblings that differ only in the last segments of row N.
+   **Root ranking.** Under M > 0 row N is scored without the Mahalanobis
+   correction: lookahead and closure only (`--lambda_J` as given), and
+   `roots_Maha=off` in the `[cfg]` line. The correction trades room in the next
+   rows for room later; above the roots every row is searched exhaustively, so
+   that room is what the search turns into boards. `--root_with_Maha` keeps it.
+   Measured on the route of 3.1 (stop row 11, backtrack row 6, 15 minutes per
+   arm, 4 threads), ranking the roots by `--lambda_J 1 --lambda_Mahalanobis
+   -0.25` instead of the beam's own weights:
+
+   | beam weights | stop-row boards, paired better / worse | row-11 boards | best dive, better / worse | time per configuration |
+   |---|---|---|---|---|
+   | J1 M1 | 121 / 32 | +16% | 40 / 22 | +7% |
+   | J3 M2 | 147 / 26 | +22% | 49 / 24 | +7% |
+
+   The root ranking applied, Mahalanobis 0, was not run; offline, on children
+   labelled by exhaustive search, it kept about three quarters of that gain;
 3. rows N+1..stop_row are searched exhaustively from every root, cell by cell in
    row-major order: col 0 is the fixed left column, cols 1-14 take every unused
    inner orientation matching left and bottom, col 15 every unused right edge of
@@ -858,9 +877,10 @@ the **unlock row** R, the block is rows `0..R-1` whole and rows `R..S` x columns
   more break (5.10).
 - Every stop-row board is grown by the layered extension (5.10), which replaces
   the column-major one. `--backtrack_min_col K` then counts the band columns a
-  board may leave open: K = R, the default, writes every board with its
-  longest extension; K < R writes only boards whose extension completes layers
-  1..H-K, out to column 15-K. Without `--end_dive`, a given `--emit_score S`
+  board may leave open: K = H, the default, writes every board with its
+  longest extension; K < H writes only boards whose extension completes layers
+  1..H-K, out to column 15-K and up to row S+H-K. K = 0 asks for every layer,
+  which is the whole board when S + H >= 15, so it writes almost nothing. Without `--end_dive`, a given `--emit_score S`
   also drops boards whose extended board matches fewer than S edges. Both are
   checked before a board is buffered, so the boards that miss them never
   reach the disk.
@@ -1741,7 +1761,7 @@ A configuration cut short also shows `stopped=<reason> at row R` (`time`,
 `interrupted`). `dups` counts boards the near-duplicate filter dropped
 (5.9), `repeats` boards the backtracker reached twice (clue frames cause it),
 `below_min_col` appears with `--backtrack_min_col`, `best` the best dived
-score. Under `--backtrack_unlock_right`, `below_min_col` appears only for K < R,
+score. Under `--backtrack_unlock_right`, `below_min_col` appears only for K < H,
 `below_score` with `--emit_score` and no dives, and `root_repeats` counts the
 roots dropped as repeats. `undived=N (time)` counts the boards the dives' time limit
 left without a dive (5.11). A random-edges configuration that dies in the beam ends its line with
@@ -1856,6 +1876,7 @@ same stop-row boards or roots they write the same file at any thread count.
 | `--stop_row R` | 11 | last row filled, 1..13 |
 | `--backtrack_row N` | off | exhaustive search from row N (5.9) |
 | `--backtrack_row_factor M` | 2 | roots = best M x width boards of row N; 0 = every candidate, raw (5.9) |
+| `--root_with_Maha` | off | rank those roots with the Mahalanobis correction too; by default lookahead and closure only (5.9) |
 | `--extend_nodes N` | 100000 | extension budget per board, column-major or layered; 0 = off; < 0 = no limit (5.10) |
 | `--cap_top [N]` | 1 | the extension places the top-left border: every row-14 cell it fills is closed above; 0 = off (5.10) |
 | `--backtrack_min_col K` | 0 | write only boards whose extension fills K columns; cuts partial rows whose column 1 cannot reach row 14 (5.10). Under `--backtrack_unlock_right H,R`: band columns left open, 0..H, default H (5.9) |
