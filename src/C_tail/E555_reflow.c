@@ -62,6 +62,7 @@
 #define NCOL         (NUM_COLORS_TOTAL + 1)
 
 /* Tuning of the fill walk (measured: PROJECT_E555.md 9.6). */
+#define GR_MAX       64                 /* cells of a group of whole columns */
 #define FL_CAP       20000              /* nodes of one window refill */
 #define FL_TIES      4                  /* equal refills seen before choosing */
 #define FL_NEAR      80                 /* % of windows laid on an empty cell */
@@ -71,7 +72,8 @@
 #define FL_BRK_COST  3                  /* --breaks: an empty cell costs 3 breaks */
 #ifndef RF_FILL_SHARE
 #define RF_FILL_SHARE (1.0 / 3)       /* of a board's time: fills first, */
-#define RF_BLOCK_SHARE (2.0 / 3)      /* the blocks up to here, then the race */
+#define RF_BLOCK_SHARE (2.0 / 3)      /* the blocks up to here, the race, */
+#define RF_CHECK_SHARE 0.1            /* and the last check of whole columns */
 #endif
 #define RF_MIN_OPEN  30                 /* smaller regions grow by whole layers */
 #define RF_DRY       10000000           /* wide blocks: nodes without a twin before a */
@@ -80,6 +82,7 @@
 #define RF_MAX_SWAPS 512
 #define RF_MAX_BLOCKS 512
 #define RF_WORK_SEC  5e7                /* --nodes: work counted as one second */
+#define RF_WORK_GROUP 5
 #define RF_WORK_FILL 20                 /* ... of one fill node (a block's: 1) */
 
 /* -- Options ---------------------------------------------------------------- */
@@ -95,6 +98,7 @@ static bool     o_twins     = true;
 static const char *o_twins_out = NULL;
 static int      o_widths[16] = { 4, 5, 6, 7, 8, 9, 10, 11, 12 }, o_nwidths = 9;
 static char     o_sides[8]  = "";       /* "" = auto */
+static int      o_check     = 3;        /* --check_columns N */
 static int      o_core      = 1;
 static int      o_max_twins = 0;        /* 0 = auto */
 static int      o_halo      = 2;
@@ -376,7 +380,7 @@ static inline double clk(const Clk *c) {
    oriented piece is k * 4 + rot, a set of them FL_W words. Inner pieces come
    first, so an inner cell reads only the words lo..hi-1. */
 typedef struct {
-    int      n;
+    int      n, np;                             /* cells, pieces */
     uint8_t  cell[NC], lo[NC], hi[NC];
     int16_t  idx[NC], nb[NC][4];                /* neighbour in the region or -1 */
     uint16_t pc[NC];
@@ -419,6 +423,7 @@ static void prob_build(Prob *P, const int16_t *g, const bool *open, const Clues 
         P->idx[x] = -1;
         if (open[x]) { P->idx[x] = (int16_t)P->n; P->cell[P->n++] = (uint8_t)x; }
     }
+    P->np = np;
     const int nw = (np * 4 + 63) / 64;
     for (int o = 0; o < np * 4; o++)
         for (int d = 0; d < 4; d++) {
@@ -471,13 +476,13 @@ static void walk_init(Walk *w, const int16_t *g, const bool *open, const Clues *
     prob_build(&w->P, g, open, q);
     const Prob *P = &w->P;
     memset(w->av, 0, sizeof w->av);
-    for (int k = 0; k < P->n; k++) give(w, k * 4);
+    for (int k = 0; k < P->np; k++) give(w, k * 4);
     memset(w->st, -1, sizeof w->st);
     memset(w->pos, -1, sizeof w->pos);
     w->r = r; w->empty = P->n; w->brk = 0; w->hash = 0; w->total = 0;
     int16_t loc[NC];
     memset(loc, -1, sizeof loc);
-    for (int k = 0; k < P->n; k++) loc[P->pc[k]] = (int16_t)k;
+    for (int k = 0; k < P->np; k++) loc[P->pc[k]] = (int16_t)k;
     for (int i = 0; i < P->n; i++) {
         const int o = g[P->cell[i]];
         if (o < 0) continue;
@@ -696,6 +701,112 @@ static bool walk_step(Walk *w, int best_cost) {
                       below(&w->r, 1000000) < (uint32_t)(FL_WORSE * 1e6);
     return refill(w, P->cell[i] / PUZZLE_SIDE - (int)below(&w->r, (uint32_t)s[0]),
                   P->cell[i] % PUZZLE_SIDE - (int)below(&w->r, (uint32_t)s[1]), s[0], s[1], slack);
+}
+
+/* -- Whole columns and rows of a filled board --------------------------------- */
+
+/* Lifts a group of neighbouring whole columns and searches every way to put
+   back more pieces, from both ends: a refill with at most `limit` empty cells
+   has limit/2 or fewer in the first half, or fewer than that many in the other
+   one, so each search starts with half the empty cells allowed. */
+typedef struct {
+    Walk    *w;
+    Clk     *ck;
+    double   until;
+    int      m, half, first, limit;             /* first: empty cells before `half` */
+    uint8_t  cell[GR_MAX];                      /* region index, in search order */
+    int8_t   pos[NC];
+    int16_t  cur[GR_MAX], best[GR_MAX];
+    uint64_t nodes;
+    bool     found, stop;
+} Group;
+
+static void group_dfs(Group *s, int k, int empty, int first, uint64_t dead) {
+    while (k < s->m && (dead >> k & 1)) s->cur[k++] = -1;
+    if (k == s->m) {
+        s->found = true; s->limit = empty - 1;
+        memcpy(s->best, s->cur, sizeof s->best);
+        return;
+    }
+    if ((++s->nodes & 1023) == 0) {
+        s->ck->work += 1024 * RF_WORK_GROUP;
+        if (halted() || clk(s->ck) >= s->until) s->stop = true;
+    }
+    Walk *w = s->w;
+    const Prob *P = &w->P;
+    const int i = s->cell[k];
+    uint64_t D[FL_W], T[FL_W];
+    domain(w, i, D);
+    for (int word = P->lo[i]; word < P->hi[i]; word++)
+        for (uint64_t x = D[word]; x && !s->stop; x &= x - 1) {
+            const int o = word * 64 + __builtin_ctzll(x);
+            w->st[i] = s->cur[k] = (int16_t)o;
+            take(w, o);
+            uint64_t dd = dead;
+            int e = empty, f = first;
+            for (int d = 0; d < 4; d++) {
+                const int j = P->nb[i][d];
+                if (j < 0 || s->pos[j] <= k || (dd >> s->pos[j] & 1) || domain(w, j, T)) continue;
+                dd |= 1ULL << s->pos[j]; e++; f += s->pos[j] < s->half;
+            }
+            if (e <= s->limit && f <= s->first) group_dfs(s, k + 1, e, f, dd);
+            give(w, o);
+            w->st[i] = -1;
+        }
+    if (!s->stop && empty < s->limit && (k >= s->half || first < s->first)) {
+        s->cur[k] = -1;
+        group_dfs(s, k + 1, empty + 1, first + (k < s->half), dead);
+    }
+}
+
+typedef struct { uint64_t groups, full, gains, nodes; } GroupStat;      /* the last round's groups */
+
+/* Every group of 1..--check_columns columns and rows with an empty cell, narrow ones
+   first, until none can hold one more piece (or the time is over). */
+static void group_pass(int16_t *g, const Clues *q, Walk *w, Clk *ck, double until, GroupStat *gs) {
+    gs->groups = gs->full = 0;
+    for (int W = 1; W <= o_check; W++)
+        for (int u = 0; u < 2 * (PUZZLE_SIDE - W + 1); u++) {
+            const int c0 = u / 2, turned = u & 1;
+            bool open[NC] = { false };
+            int m = 0, empty = 0, at[GR_MAX];
+            for (int r = 0; r < PUZZLE_SIDE; r++)
+                for (int j = 0; j < W; j++) {
+                    const int x = cell_back(r * PUZZLE_SIDE + c0 + j, turned);
+                    at[m++] = x; open[x] = true; empty += g[x] < 0;
+                }
+            if (!empty) continue;
+            gs->groups++;
+            if (halted() || clk(ck) >= until) continue;
+            walk_init(w, g, open, q, (RNG){ { 1, 1 } });
+            for (int i = 0; i < w->P.n; i++) if (w->st[i] >= 0) { give(w, w->st[i]); w->st[i] = -1; }
+            Group s = { .w = w, .ck = ck, .until = until, .m = m, .limit = empty - 1 };
+            for (int back = 0; back < 2 && !s.found && !s.stop; back++) {
+                s.half = back ? m - m / W / 2 * W : m / W / 2 * W;
+                s.first = back ? (s.limit + 1) / 2 - 1 : s.limit / 2;
+                if (s.first < 0) continue;
+                uint64_t dead = 0, T[FL_W];
+                int e = 0, f = 0;
+                for (int k = 0; k < m; k++) {
+                    s.cell[k] = (uint8_t)w->P.idx[at[back ? m - 1 - k : k]];
+                    s.pos[s.cell[k]] = (int8_t)k;
+                }
+                for (int k = 0; k < m; k++)
+                    if (!domain(w, s.cell[k], T)) { dead |= 1ULL << k; e++; f += k < s.half; }
+                if (e <= s.limit && f <= s.first) group_dfs(&s, 0, e, f, dead);
+            }
+            gs->nodes += s.nodes;
+            gs->full += !s.stop;
+            if (!s.found) continue;
+            for (int k = 0; k < m; k++) {
+                const int o = s.best[k];
+                g[w->P.cell[s.cell[k]]] = (int16_t)(o < 0 ? -1 : w->P.pc[o >> 2] * 4 + (o & 3));
+            }
+            gs->gains++;
+            gs->groups = gs->full = 0;
+            W = 0;                              /* from the narrow ones again */
+            break;
+        }
 }
 
 /* -- Small core swaps -------------------------------------------------------- */
@@ -1168,6 +1279,7 @@ typedef struct {
     int       nblock, nfull, nswap;
     uint64_t  found, nodes, starts;             /* twins, nodes, random starts of wide blocks */
     FillStat  fs;
+    GroupStat gs;                               /* the best board's last check */
     double    sec, bsec;
 } Result;
 
@@ -1338,7 +1450,9 @@ static void run_item(size_t i, int copy, Work *W) {
     int empty = 0;
     for (int x = 0; x < NC; x++) empty += in->g[x] < 0;
 
-    const double T = o_time, fill_until = o_twins ? T * RF_FILL_SHARE : T;
+    const bool check = o_check && !o_breaks;
+    const double T = o_time * (check ? 1 - RF_CHECK_SHARE : 1);
+    const double fill_until = o_twins ? T * RF_FILL_SHARE : T;
     const double twin_until = T * RF_BLOCK_SHARE;
     TwinRun t = { in, &q, &W->b, &ck, &r, NULL, &R, { NULL, 0, 0 } };
 #define TRY(s, sec) src_try(s, &W->w, &q, &ck, sec, (RNG){ { rng_next(&r), rng_next(&r) } }, &R.fs)
@@ -1374,6 +1488,15 @@ static void run_item(size_t i, int copy, Work *W) {
         free(a);
     }
 #undef TRY
+    if (check && empty && !halted()) {          /* on the best board of all */
+        CandList *l = &me.l;
+        for (int k = 0; k < R.ntwin; k++)
+            if (t.tw[k].l.n && key_of(&t.tw[k].l.c[0]) < key_of(&l->c[0])) l = &t.tw[k].l;
+        int16_t g[NC];
+        memcpy(g, l->c[0].g, sizeof g);
+        group_pass(g, &q, &W->w, &ck, o_time, &R.gs);
+        if (R.gs.gains) { Cand c; cand_make(&c, g); cand_add(l, &c); }
+    }
     R.sec = omp_get_wtime() - ck.t0;
 
     R.started = true;
@@ -1382,6 +1505,13 @@ static void run_item(size_t i, int copy, Work *W) {
     me.l.c = NULL;
     src_free(&me);
     g_part[i * (size_t)o_copies + (size_t)copy] = R;
+}
+
+static int64_t cand_best(const Result *R) {
+    int64_t k = key_of(&R->best[0]);
+    for (int j = 0; j < R->ntwin; j++)
+        if (R->twin[j].l.n && key_of(&R->twin[j].l.c[0]) < k) k = key_of(&R->twin[j].l.c[0]);
+    return k;
 }
 
 /* A board's copies in one result, always in the order of the copies. */
@@ -1394,6 +1524,7 @@ static void merge_copies(size_t i) {
         G->sec += R->sec; G->bsec += R->bsec; G->found += R->found;
         G->nblock += R->nblock; G->nfull += R->nfull;
         G->nodes += R->nodes; G->starts += R->starts;
+        if (cand_best(R) < cand_best(G)) G->gs = R->gs;
         G->fs.steps += R->fs.steps; G->fs.tries += R->fs.tries; G->fs.sec += R->fs.sec;
         CandList l = { G->best, G->nbest, o_ties };
         for (int k = 0; k < R->nbest; k++) cand_add(&l, &R->best[k]);
@@ -1501,7 +1632,7 @@ static void top_add(const Cand *c, const char *id, uint64_t seq) {
 static struct {
     uint64_t rows, bad, repeat, noclue, lifted, liftedb, unstarted;
     uint64_t searched, written, twins, twin_rows, exact, near, over, found;
-    uint64_t steps, tries, blocks, full, gain, twin_win, twin_tie, swaps;
+    uint64_t steps, tries, blocks, full, gain, twin_win, twin_tie, swaps, checked, proven, cgain;
     double   sec, bsec, fsec;
     uint64_t hist[NC + 1], hist0[NC + 1];
     uint64_t sum0, sum1;
@@ -1566,7 +1697,10 @@ static void finish_board(size_t i) {
         if (R->found > (uint64_t)R->ntwin) printf("(of %" PRIu64 ")", R->found);
         if (tb < NC) printf(" twin_empty=%d twin_close=%d", tb, tc);
     }
+    if (R->gs.groups) printf(" checked=%" PRIu64 "/%" PRIu64, R->gs.full, R->gs.groups);
     printf(" written=%" PRIu64 " sec=%.1f\n", g_st.written - w0, R->sec);
+    g_st.checked += R->gs.groups > 0; g_st.proven += R->gs.groups && R->gs.full == R->gs.groups;
+    g_st.cgain += R->gs.gains;
     g_st.searched++;
     g_st.hist0[tb < b->empty ? tb : b->empty]++;
     g_st.sum0 += (uint64_t)k0.empty; g_st.sum1 += (uint64_t)(tb < b->empty ? tb : b->empty);
@@ -1726,12 +1860,16 @@ static void usage(const char *a0) {
         "  --breaks N          allow up to N breaks a board where they place more pieces\n"
         "                      (default 0)\n"
         "  --halo N            also reopen the N layers of placed cells around the empty\n"
-        "                      ones (default 0; small regions grow by themselves)\n"
+        "                      ones (default 2; small regions grow by themselves)\n"
         "  --no_swaps          do not start tries from small core swaps\n"
+        "  --check_columns N   last, lift every group of 1..N whole columns or rows of\n"
+        "                      the best board and search all ways to place one more\n"
+        "                      piece (default 3, at most 4; 0 = off)\n"
         "Twins (the same board with a different core)\n"
         "  --no_twins          fill only\n"
-        "  --columns LIST      sizes of the groups of neighbouring columns (rows, from the\n"
-        "                      left and right sides) re-tiled, 1..16 (default 4 to 12)\n"
+        "  --columns LIST      re-tile groups of so many neighbouring columns (rows, from\n"
+        "                      the left and right sides) with no hole, 1..16 (default\n"
+        "                      4 to 12)\n"
         "  --sides auto|LIST   sides the blocks start from: b,l,t,r (default auto = all)\n"
         "  --core D            a twin changes a cell at least D steps from every empty\n"
         "                      cell (default 1 = any change)\n"
@@ -1765,6 +1903,7 @@ static void print_cmd(const char *a0, const char *seed, const char *in, const ch
     else                  printf(" --time_limit %g", o_time);
     printf(" --copies %d --breaks %d --halo %d", o_copies, o_breaks, o_halo);
     if (!o_swaps) printf(" --no_swaps");
+    printf(" --check_columns %d", o_check);
     if (!o_twins) printf(" --no_twins");
     else {
         printf(" --columns ");
@@ -1858,6 +1997,7 @@ int main(int argc, char **argv) {
                 if (!n) fatal("--sides expects auto or a list of b,l,t,r");
             }
         }
+        else if (!strcmp(argv[i], "--check_columns") && v) o_check = (int)arg_int("--check_columns", argv[++i], 0, 4);
         else if (!strcmp(argv[i], "--core") && v)       o_core = (int)arg_int("--core", argv[++i], 1, 30);
         else if (!strcmp(argv[i], "--max_twins") && v)  o_max_twins = (int)arg_int("--max_twins", argv[++i], 1, 1000000);
         else if (!strcmp(argv[i], "--twins_out") && v)  o_twins_out = argv[++i];
@@ -1972,6 +2112,12 @@ int main(int argc, char **argv) {
             printf("[sum] twins: %" PRIu64 " found, %" PRIu64 " kept; %" PRIu64 " of %" PRIu64 " blocks searched "
                    "to the end; a twin beat its board on %" PRIu64 " and equalled it on %" PRIu64 " board(s)\n",
                    g_st.found, g_st.twins, g_st.full, g_st.blocks, g_st.twin_win, g_st.twin_tie);
+        if (g_st.checked) {
+            printf("[sum] check: on %" PRIu64 " of %" PRIu64 " board(s) no group of 1", g_st.proven, g_st.checked);
+            if (o_check > 1) printf("-%d", o_check);
+            printf(" whole columns or rows can hold one more piece; pieces gained by the check: %" PRIu64 "\n",
+                   g_st.cgain);
+        }
         printf("[sum] time: %.1f s per board", g_st.sec / n);
         if (o_twins && !o_nodes) printf(", %.1f of them in blocks", g_st.bsec / n);
         printf("\n");
