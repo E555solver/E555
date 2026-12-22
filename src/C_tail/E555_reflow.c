@@ -53,6 +53,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 
 #include "../B_beam/E555_database.h"
 
@@ -2078,6 +2079,12 @@ int main(int argc, char **argv) {
         else if (!strcmp(argv[i], "--print_cmd"))       g_print_cmd = true;
         else if (!strcmp(argv[i], "--verbose"))         g_verbose = true;
         else { fprintf(stderr, "Unknown argument: %s\n", argv[i]); usage(argv[0]); return 1; }
+    }
+    struct stat si, so;
+    for (int k = 0; k < 2; k++) {
+        const char *f = k ? o_twins_out : out_path;
+        if (f && stat(in_path, &si) == 0 && stat(f, &so) == 0 && si.st_dev == so.st_dev && si.st_ino == so.st_ino)
+            fatal("%s is the input file: write to another one", f);
     }
     if (o_time_auto && o_wall <= 0) fatal("--time_limit auto shares --wall_time: give that too");
     if (o_twins_out && !o_twins) fatal("--twins_out needs the twins (--no_twins given)");

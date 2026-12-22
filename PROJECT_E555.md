@@ -3494,6 +3494,10 @@ break, no piece twice).
   empty cells, sideburns 40 -> 9.9, row 11 plus 2 left columns 51 -> 10.3, a
   centre block 47 -> 10.7, plain row 11 64 -> 10.8, an unlocked right side
   81 -> 12.5.
+- **Complete boards are the best input.** All 185 boards at 462-465 of
+  `data/best_463.csv`, `best_464.csv`, `best_465.csv` and `board_example_462.csv`,
+  20 s each: lifting the pieces that carry the breaks leaves 11.6 empty cells, the
+  reflow 8.9 (43 boards at 8, 123 at 9, 18 at 10, 1 at 11). 8 of the ten 465s reach 8.
 - **A board has its own floor.** Runs with different parts switched off end at
   the same count on 33-34 of the 40 boards, and 15 s more on the filled boards
   gained nothing on any of them. The expected number of fillings under random
@@ -3506,8 +3510,9 @@ break, no piece twice).
   `--reflow` (897 of 897 groups of width 5 and 6, 159 re-tilings). Narrow groups
   finish in milliseconds because few combinations fit; a new core mostly needs a
   width whose full search would take minutes to days, hence the random starts.
-- **The last check** has not gained a piece yet. On 31 of the 40 boards it proved,
-  in about 3 s, that no group of 1-3 columns or rows can hold one more.
+- **The last check** gained 2 pieces on those 185 boards and none on the 40. On 31
+  of the 40 it proved, in about 3 s, that no group of 1-3 columns or rows can hold
+  one more.
 - **Complete boards are the diver's job.** On 16 of the boards `--breaks 40` ends at
   453.3, the diver from the same partials at 459.8 in a second each. Diving or
   polishing the reflowed boards instead of the partials gave the same scores

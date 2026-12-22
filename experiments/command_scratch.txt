@@ -123,3 +123,19 @@ for v in off on; do x=""; [ $v = on ] && x=--root_with_Maha
     --backtrack_row 6 --end_dive 200 --emit_score 450 --wall_time 1h --threads 32 --db_file $HOME/db/E555_center.db \
     --verbose --print_cmd --out_dir rm_$v > rm_$v.out 2>&1; done
 python3 tests/compare_sweeps.py --labels with_Maha,without rm_on.out rm_off.out
+
+# 2026-12-22: reflow (new tool), most pieces with no breaks: your promising beamer partials, 30 s a board and thread (500 boards ~13 min on 20 threads); 9-10 empty cells expected from 50, several different fills and other cores (twins) each; the best 50 in rf_partials_top.csv.
+make reflow
+bin/E555_reflow data/seed_Edge5.txt my_partials.csv rf_partials.csv --clue_center --time_limit 30 --ties 4 --max_empty 10 \
+  --top 50 --twins_out rf_twins.csv --threads 20 --print_cmd > rf_partials.out 2>&1
+
+# 2026-12-22: the same on a very large file (tens of thousands): a quick screening first, then the best 500 again with the twins and more time.
+bin/E555_reflow data/seed_Edge5.txt many_partials.csv rf_scr.csv --clue_center --time_limit 5 --no_twins --check_columns 0 \
+  --ties 1 --top 500 --threads 20 --print_cmd > rf_scr.out 2>&1
+bin/E555_reflow data/seed_Edge5.txt rf_scr_top.csv rf_best.csv --clue_center --time_limit 120 --ties 8 --max_empty 9 \
+  --top 50 --threads 20 --print_cmd > rf_best.out 2>&1
+
+# 2026-12-22: your best complete boards (462-465) with the pieces that carry the breaks lifted: the best input found so far, 8 empty cells and no breaks on 1 board in 4 after 20 s; 10 minutes each looks for 7 (185 boards, ~1.5 h on 20 threads).
+cat data/best_46?.csv | grep -v '^[#%]' > best46.csv
+bin/E555_reflow data/seed_Edge5.txt best46.csv rf_46.csv --time_limit 600 --ties 8 --max_empty 8 --top 100 --threads 20 \
+  --print_cmd > rf_46.out 2>&1
