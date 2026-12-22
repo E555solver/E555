@@ -67,16 +67,23 @@
 #define FL_NEAR      80                 /* % of windows laid on an empty cell */
 #define FL_WORSE     0.01               /* chance to allow one empty cell more */
 #define FL_BACK      3                  /* ... while within this many of the best */
-#define FL_TRY_SEC   1.0                /* one try */
+#define FL_TRY_SEC   4.0                /* one try */
 #define FL_BRK_COST  3                  /* --breaks: an empty cell costs 3 breaks */
+#ifndef RF_FILL_SHARE
+#define RF_FILL_SHARE (1.0 / 3)       /* of a board's time: fills first, */
+#define RF_BLOCK_SHARE (2.0 / 3)      /* the blocks up to here, then the race */
+#endif
 #define RF_MIN_OPEN  30                 /* smaller regions grow by whole layers */
+#define RF_DRY       10000000           /* wide blocks: nodes without a twin before a */
+#define RF_BURST     16                 /* new start, and twins from one start */
+#define RF_DEEP      5                  /* they change a cell this far from the empty ones */
 #define RF_MAX_SWAPS 512
 #define RF_MAX_BLOCKS 512
 #define RF_WORK_SEC  5e7                /* --nodes: work counted as one second */
 #define RF_WORK_FILL 20                 /* ... of one fill node (a block's: 1) */
 
 /* -- Options ---------------------------------------------------------------- */
-static double   o_time      = 30.0;     /* --time_limit S; -1 = no limit */
+static double   o_time      = 30.0;     /* --time_limit S */
 static bool     o_time_auto = false;
 static uint64_t o_nodes     = 0;        /* --nodes N: work instead of time */
 static double   o_wall      = 0.0;
@@ -86,11 +93,11 @@ static int      o_max_empty = -1;
 static int      o_top       = 0;
 static bool     o_twins     = true;
 static const char *o_twins_out = NULL;
-static int      o_widths[16] = { 5, 6, 7, 8 }, o_nwidths = 4;
+static int      o_widths[16] = { 4, 5, 6, 7, 8, 9, 10, 11, 12 }, o_nwidths = 9;
 static char     o_sides[8]  = "";       /* "" = auto */
-static int      o_core      = 5;
-static int      o_max_twins = 100;
-static int      o_halo      = 0;
+static int      o_core      = 1;
+static int      o_max_twins = 0;        /* 0 = auto */
+static int      o_halo      = 2;
 static bool     o_swaps     = true;
 static int      o_breaks    = 0;
 static int      o_dedup     = 2;        /* -1 = no duplicate removal at all */
@@ -900,11 +907,11 @@ static void src_try(Src *s, Walk *w, const Clues *q, Clk *ck, double sec, RNG r,
 
 typedef struct { int turns, c0, W, n, line; } Block;    /* line: start, input frame */
 
-typedef struct { uint16_t o; uint8_t top, right; } BkEnt;
+typedef struct { uint16_t o; uint8_t top, side; } BkEnt;
 
 typedef struct {
-    int      below, left;                       /* index in the block, or -1 */
-    int      cb, cl;                            /* the colours shown then (ANY) */
+    int      below, prev;                       /* index in the block, or -1 */
+    int      cb, cp;                            /* the colours shown then (ANY) */
     uint32_t off[NCOL * NCOL + 1];
 } BkCell;
 
@@ -913,14 +920,14 @@ typedef struct {
     uint8_t  cell[NC];
     bool     deep[NC];
     int16_t  orig[NC], cur[NC];
-    uint8_t  top[NC], right[NC];
+    uint8_t  top[NC], side[NC];                 /* colours shown up, and onward in the row */
     BkCell   c[NC];
     BkEnt   *ent;
     uint64_t used[4];
     int      ndeep;                             /* deep cells changed so far */
-    uint64_t nodes, found;
+    uint64_t nodes, found, last;                /* last: nodes at the last twin */
     double   until, frac;
-    bool     stop;
+    bool     stop, sample;                      /* sample: leave a dry or drained corner */
     Clk     *ck;
     /* the twins kept: a uniform sample when there are more than cap */
     int      cap, kept;
@@ -930,6 +937,8 @@ typedef struct {
 
 static void bk_leaf(Bk *b) {
     b->found++;
+    b->last = b->nodes;
+    if (b->sample && b->found >= RF_BURST) { b->stop = true; b->frac = 0.0; }
     int at = b->kept;
     if (b->kept == b->cap) {
         const uint64_t k = rng_next(&b->r) % b->found;
@@ -944,19 +953,22 @@ static void bk_dfs(Bk *b, int k) {
     if (k == b->n) { bk_leaf(b); return; }
     if ((++b->nodes & 8191) == 0) {
         b->ck->work += 8192;
-        if (clk(b->ck) >= b->until || halted()) { b->stop = true; b->frac = 0.0; return; }
+        if (clk(b->ck) >= b->until || halted() || (b->sample && b->nodes - b->last > RF_DRY)) {
+            b->stop = true; b->frac = 0.0;
+            return;
+        }
     }
     const BkCell *c = &b->c[k];
     const int cb = c->below >= 0 ? b->top[c->below]  : c->cb;
-    const int cl = c->left  >= 0 ? b->right[c->left] : c->cl;
-    const uint32_t a = c->off[cb * NCOL + cl], z = c->off[cb * NCOL + cl + 1];
+    const int cp = c->prev  >= 0 ? b->side[c->prev] : c->cp;
+    const uint32_t a = c->off[cb * NCOL + cp], z = c->off[cb * NCOL + cp + 1];
     for (uint32_t i = a; i < z; i++) {
         const BkEnt e = b->ent[i];
         const int p = e.o >> 2;
         if (b->used[p >> 6] >> (p & 63) & 1) continue;
         b->used[p >> 6] |= 1ULL << (p & 63);
         const int dd = b->deep[k] && (int16_t)e.o != b->orig[k];
-        b->cur[k] = (int16_t)e.o; b->top[k] = e.top; b->right[k] = e.right;
+        b->cur[k] = (int16_t)e.o; b->top[k] = e.top; b->side[k] = e.side;
         b->ndeep += dd;
         bk_dfs(b, k + 1);
         b->ndeep -= dd;
@@ -965,7 +977,10 @@ static void bk_dfs(Bk *b, int k) {
     }
 }
 
-/* Candidate lists of every cell by the colours below and at its left. A piece
+/* Candidate lists of every cell by the colours below and beside it. Rows go
+   up from the frame, each from the side with more placed neighbours outside
+   the block, so that the cell matching three sides is rare (4-5 times fewer
+   nodes than from the other side). A piece
    is dropped when a side facing a cell of the block shows a colour no piece of
    that cell shows back, again and again until nothing changes. */
 static bool bk_build(Bk *b, const int16_t *g, const bool *deep, const Block *bl, const Clues *q,
@@ -977,8 +992,16 @@ static bool bk_build(Bk *b, const int16_t *g, const bool *deep, const Block *bl,
     for (int j = 0; j < bl->W; j++)
         for (run[j] = 0; run[j] < PUZZLE_SIDE &&
                          g[run[j] * PUZZLE_SIDE + bl->c0 + j] >= 0; run[j]++) { }
+    int wall_l = 0, wall_r = 0;
+    for (int row = 0; row < run[0]; row++)
+        wall_l += bl->c0 > 0 && g[row * PUZZLE_SIDE + bl->c0 - 1] >= 0;
+    for (int row = 0; row < run[bl->W - 1]; row++)
+        wall_r += bl->c0 + bl->W < PUZZLE_SIDE && g[row * PUZZLE_SIDE + bl->c0 + bl->W] >= 0;
+    const bool back = wall_r > wall_l;          /* right to left */
+    const int prev = back ? 1 : 3, onward = prev ^ 2;
     for (int row = 0; row < PUZZLE_SIDE; row++)
-        for (int j = 0; j < bl->W; j++) {
+        for (int jj = 0; jj < bl->W; jj++) {
+            const int j = back ? bl->W - 1 - jj : jj;
             if (row >= run[j]) continue;
             const int x = row * PUZZLE_SIDE + bl->c0 + j;
             at[x] = b->n;
@@ -1038,25 +1061,25 @@ static bool bk_build(Bk *b, const int16_t *g, const bool *deep, const Block *bl,
     for (int k = 0; k < b->n; k++) {
         BkCell *c = &b->c[k];
         const int x = b->cell[k];
-        const int bx = cell_at(x, 2), lx = cell_at(x, 3);
+        const int bx = cell_at(x, 2), px = cell_at(x, prev);
         c->below = bx >= 0 ? at[bx] : -1;
-        c->left  = lx >= 0 ? at[lx] : -1;
+        c->prev  = px >= 0 ? at[px] : -1;
         c->cb = bx < 0 ? 0 : g[bx] < 0 ? ANY : g_side[g[bx]][0];
-        c->cl = lx < 0 ? 0 : g[lx] < 0 ? ANY : g_side[g[lx]][1];
-        const bool any_l = c->left < 0 && c->cl == ANY;
+        c->cp = px < 0 ? 0 : g[px] < 0 ? ANY : g_side[g[px]][onward];
+        const bool any = c->prev < 0 && c->cp == ANY;
         for (int i = nv[k] - 1; i > 0; i--) {   /* a random order of its own */
             const int j = (int)below(r, (uint32_t)i + 1);
             const uint16_t t = val[k][i]; val[k][i] = val[k][j]; val[k][j] = t;
         }
         uint32_t n[NCOL * NCOL];
         memset(n, 0, sizeof n);
-#define BK_KEY(o) (g_side[o][2] * NCOL + (any_l ? ANY : g_side[o][3]))
+#define BK_KEY(o) (g_side[o][2] * NCOL + (any ? ANY : g_side[o][prev]))
         for (int i = 0; i < nv[k]; i++) n[BK_KEY(val[k][i])]++;
         for (int z = 0; z < NCOL * NCOL; z++) { c->off[z] = pos; pos += n[z]; n[z] = c->off[z]; }
         c->off[NCOL * NCOL] = pos;
         for (int i = 0; i < nv[k]; i++) {
             const int o = val[k][i];
-            b->ent[n[BK_KEY(o)]++] = (BkEnt){ (uint16_t)o, g_side[o][0], g_side[o][1] };
+            b->ent[n[BK_KEY(o)]++] = (BkEnt){ (uint16_t)o, g_side[o][0], g_side[o][onward] };
         }
 #undef BK_KEY
     }
@@ -1064,8 +1087,8 @@ static bool bk_build(Bk *b, const int16_t *g, const bool *deep, const Block *bl,
     return true;
 }
 
-/* Steps from the nearest empty cell; deep = at least --core of them. */
-static void deep_cells(const int16_t *g, bool *deep) {
+/* deep = at least `core` steps from the nearest empty cell. */
+static void deep_cells(const int16_t *g, int core, bool *deep) {
     int dist[NC], queue[NC], head = 0, tail = 0;
     for (int x = 0; x < NC; x++) { dist[x] = g[x] < 0 ? 0 : -1; if (g[x] < 0) queue[tail++] = x; }
     while (head < tail) {
@@ -1075,7 +1098,7 @@ static void deep_cells(const int16_t *g, bool *deep) {
             if (y >= 0 && dist[y] < 0) { dist[y] = dist[x] + 1; queue[tail++] = y; }
         }
     }
-    for (int x = 0; x < NC; x++) deep[x] = dist[x] >= o_core;
+    for (int x = 0; x < NC; x++) deep[x] = dist[x] >= core;
 }
 
 static int block_cmp(const void *pa, const void *pb) {
@@ -1085,9 +1108,8 @@ static int block_cmp(const void *pa, const void *pb) {
     return (a->c0 > b->c0) - (a->c0 < b->c0);
 }
 
-/* Every block worth a search, smallest first: it touches an empty cell (one
-   walled in on all sides almost never has a twin), holds a deep cell, and is
-   listed once whatever side names it. */
+/* Every block with a deep cell, smallest first, listed once whatever side
+   names it. */
 static int list_blocks(const int16_t *g, Block *out) {
     int n = 0;
     uint64_t seen[RF_MAX_BLOCKS];
@@ -1097,13 +1119,13 @@ static int list_blocks(const int16_t *g, Block *out) {
         int16_t t[NC];
         bool deep[NC];
         turns(g, k, t);
-        deep_cells(t, deep);
+        deep_cells(t, o_core, deep);
         for (int wi = 0; wi < o_nwidths; wi++) {
             const int W = o_widths[wi];
             for (int c0 = 0; c0 + W <= PUZZLE_SIDE && n < RF_MAX_BLOCKS; c0++) {
                 Block b = { .turns = k, .c0 = c0, .W = W };
                 uint64_t h = 0;
-                bool touch = false, core = false;
+                bool core = false;
                 int line = PUZZLE_SIDE;
                 for (int c = c0; c < c0 + W; c++) {
                     for (int r = 0; r < PUZZLE_SIDE; r++) {
@@ -1113,7 +1135,6 @@ static int list_blocks(const int16_t *g, Block *out) {
                         h ^= splitmix64((uint64_t)y + 1);
                         b.n++;
                         core |= deep[x];
-                        for (int d = 0; d < 4; d++) { const int z = cell_at(x, d); touch |= z >= 0 && t[z] < 0; }
                     }
                     const int y = cell_back(c, k), at = k & 1 ? y / PUZZLE_SIDE : y % PUZZLE_SIDE;
                     if (at < line) line = at;
@@ -1121,7 +1142,7 @@ static int list_blocks(const int16_t *g, Block *out) {
                 b.line = line;
                 bool dup = false;
                 for (int i = 0; i < n && !dup; i++) dup = seen[i] == h;
-                if (!b.n || !touch || !core || dup) continue;
+                if (!core || dup) continue;
                 seen[n] = h;
                 out[n++] = b;
             }
@@ -1141,20 +1162,18 @@ typedef struct {
 } Input;
 
 typedef struct {
-    int       ncopy;                            /* copies still to come */
-    bool      done, started;
+    bool      started;
     Cand     *best; int nbest;                  /* the board's own fills */
     Src      *twin; int ntwin;
     int       nblock, nfull, nswap;
-    double    least;                            /* smallest share of a block covered */
-    uint64_t  found;
+    uint64_t  found, nodes, starts;             /* twins, nodes, random starts of wide blocks */
     FillStat  fs;
     double    sec, bsec;
 } Result;
 
 static Input  *g_in;
 static size_t  g_nin;
-static Result *g_res;
+static Result *g_res, *g_part;                  /* per board; per board and copy */
 static const char SIDE_NAME[4] = { 'b', 'l', 't', 'r' };
 
 typedef struct { Walk w; Bk b; } Work;                  /* one per thread */
@@ -1195,65 +1214,113 @@ static int src_cmp(const void *pa, const void *pb) {
     return (a > b) - (a < b);                   /* one array: a fixed order */
 }
 
-/* The blocks of one board, each with an equal share of the time left; those of
-   this copy only (every copies-th). Appends the twins to list. */
-static void find_twins(const Input *in, Bk *b, const Clues *q0, Clk *ck, double until, RNG *r,
-                       int copy, Src **list, Result *R) {
-    Block bl[RF_MAX_BLOCKS];
-    const int nb = list_blocks(in->g, bl);
-    int mine = 0;
-    for (int i = 0; i < nb; i++) mine += i % o_copies == copy;
-    HashSet seen = { NULL, 0, 0 };
-    int left = mine;
-    b->ck = ck;
-    for (int i = 0; i < nb && !halted(); i++) {
-        if (i % o_copies != copy) continue;
-        const double now = clk(ck);
-        if (o_time > 0 && now >= until) break;
-        int16_t t[NC];
-        bool deep[NC];
-        turns(in->g, bl[i].turns, t);
-        deep_cells(t, deep);
-        Clues q = *q0;
-        for (int k = 0; k < q.n; k++)           /* the clues in the turned frame */
-            for (int x = 0; x < NC; x++)
-                if (cell_back(x, bl[i].turns) == q0->cell[k]) {
-                    q.cell[k] = x; q.o[k] = (q0->o[k] & ~3) | ((q0->o[k] + bl[i].turns) & 3);
-                }
-        b->nodes = b->found = 0; b->kept = 0; b->ndeep = 0; b->stop = false; b->frac = 1.0;
-        b->until = o_time > 0 ? now + (until - now) / left : HUGE_VAL;
-        b->r = (RNG){ { rng_next(r), rng_next(r) } };
-        left--;
-        const bool any = bk_build(b, t, deep, &bl[i], &q, r);
-        if (any) bk_dfs(b, 0);
-        ck->work += b->nodes & 8191;
-        if (!b->stop) b->frac = 1.0;
-        R->nblock++; R->nfull += !b->stop; R->found += b->found;
-        if (b->frac < R->least) R->least = b->frac;
-        int fresh = 0;
-        for (int k = 0; k < b->kept; k++) {
-            int16_t u[NC], v[NC];
-            memcpy(u, t, sizeof u);
-            for (int c = 0; c < b->n; c++) u[b->cell[c]] = b->keep[k][c];
-            turns(u, (4 - bl[i].turns) & 3, v);
-            const uint64_t h = canon_key(v);
-            if (!set_add(&seen, h) || set_has(&g_inputs, h) || R->ntwin >= o_max_twins) continue;
-            fresh++;
-            *list = xrealloc(*list, (size_t)(R->ntwin + 1) * sizeof **list);
-            Src *s = &(*list)[R->ntwin++];
-            src_init(s, v, q0, 1);
-            s->side = bl[i].turns; s->start = bl[i].line; s->W = bl[i].W;
-            s->changed = cells_apart(in->g, v, NC);
-        }
-        if (g_verbose) {
-            #pragma omp critical(report)
-            printf("[block] line=%" PRIu64 " side=%c lines=%d-%d cells=%d twins=%" PRIu64 " new=%d "
-                   "nodes=%" PRIu64 " sec=%.3f %s%.3g\n", in->line, SIDE_NAME[bl[i].turns], bl[i].line,
-                   bl[i].line + bl[i].W - 1, b->n, b->found, fresh, b->nodes, clk(ck) - now,
-                   b->stop ? "covered=" : "done=", b->frac);
-        }
+/* One board's twin search. */
+typedef struct {
+    const Input *in;
+    const Clues *q;
+    Bk          *b;
+    Clk         *ck;
+    RNG         *r;
+    Src         *tw;
+    Result      *R;
+    HashSet      seen;
+} TwinRun;
+
+/* One search of block bl, at most `sec` seconds: exact and in full, or one
+   random corner of it. The new twins are added to the run's list. Returns the
+   share of the tree covered. */
+static double block_search(TwinRun *t, const Block *bl, double sec, bool sample, int *fresh) {
+    Bk *b = t->b;
+    const double now = clk(t->ck);
+    int16_t g[NC];
+    bool deep[NC];
+    turns(t->in->g, bl->turns, g);
+    deep_cells(g, sample && o_core < RF_DEEP ? RF_DEEP : o_core, deep);
+    Clues q = *t->q;
+    for (int k = 0; k < q.n; k++)               /* the clues in the turned frame */
+        for (int x = 0; x < NC; x++)
+            if (cell_back(x, bl->turns) == t->q->cell[k]) {
+                q.cell[k] = x; q.o[k] = (t->q->o[k] & ~3) | ((t->q->o[k] + bl->turns) & 3);
+            }
+    b->ck = t->ck; b->sample = sample; b->until = now + sec;
+    b->nodes = b->found = b->last = 0; b->kept = 0; b->ndeep = 0; b->stop = false; b->frac = 1.0;
+    b->r = (RNG){ { rng_next(t->r), rng_next(t->r) } };
+    if (bk_build(b, g, deep, bl, &q, t->r)) bk_dfs(b, 0);
+    t->ck->work += b->nodes & 8191;
+    if (!b->stop) b->frac = 1.0;
+    t->R->found += b->found; t->R->nodes += b->nodes;
+    *fresh = 0;
+    for (int k = 0; k < b->kept && t->R->ntwin < o_max_twins; k++) {
+        int16_t u[NC], v[NC];
+        memcpy(u, g, sizeof u);
+        for (int c = 0; c < b->n; c++) u[b->cell[c]] = b->keep[k][c];
+        turns(u, (4 - bl->turns) & 3, v);
+        const uint64_t h = canon_key(v);
+        if (!set_add(&t->seen, h) || set_has(&g_inputs, h)) continue;
+        (*fresh)++;
+        t->tw = xrealloc(t->tw, (size_t)(t->R->ntwin + 1) * sizeof *t->tw);
+        Src *s = &t->tw[t->R->ntwin++];
+        src_init(s, v, t->q, 1);
+        s->side = bl->turns; s->start = bl->line; s->W = bl->W;
+        s->changed = cells_apart(t->in->g, v, NC);
     }
-    free(seen.h);
+    if (g_verbose) {
+        #pragma omp critical(report)
+        printf("[block] line=%" PRIu64 " side=%c lines=%d-%d cells=%d twins=%" PRIu64 " new=%d nodes=%"
+               PRIu64 " sec=%.3f %s%.3g\n", t->in->line, SIDE_NAME[bl->turns], bl->line,
+               bl->line + bl->W - 1, b->n, b->found, *fresh, b->nodes, clk(t->ck) - now,
+               sample ? "sampled=" : b->stop ? "covered=" : "done=", b->frac);
+    }
+    return b->frac;
+}
+
+/* The blocks of one board (this copy's: every copies-th), smallest first. A
+   short probe finishes the small ones and estimates the others' full time; in
+   half of the time left the others are searched to the end, shortest first, as
+   far as they fit. The rest -- the wide ones, with far more combinations and
+   nearly all the twins with a new core -- share the time after that as random
+   starts, the block that gave most twins per second first. */
+typedef struct { int k; double full, spent, got; } Wide;
+static int wide_cmp(const void *pa, const void *pb) {
+    const Wide *a = pa, *b = pb;
+    return a->full != b->full ? (a->full > b->full) - (a->full < b->full) : (a->k > b->k) - (a->k < b->k);
+}
+static void find_twins(TwinRun *t, int copy, double until) {
+    Block bl[RF_MAX_BLOCKS];
+    Wide w[RF_MAX_BLOCKS];
+    const int nb = list_blocks(t->in->g, bl);
+    int nw = 0, mine = 0, fresh;
+    for (int i = 0; i < nb; i++) mine += i % o_copies == copy;
+    const double whole = until - clk(t->ck), half = until - whole / 2;
+    const double probe = whole / 8 / (mine ? mine : 1);
+#define ROOM (!halted() && clk(t->ck) < until && t->R->ntwin < o_max_twins)
+    for (int i = 0; i < nb && ROOM; i++) {
+        if (i % o_copies != copy) continue;
+        const double t0 = clk(t->ck);
+        const double f = block_search(t, &bl[i], probe, false, &fresh);
+        t->R->nblock++;
+        if (f >= 1.0) t->R->nfull++;
+        else w[nw++] = (Wide){ i, (clk(t->ck) - t0) / fmax(f, 1e-30), 0, 0 };
+    }
+    qsort(w, (size_t)nw, sizeof *w, wide_cmp);
+    int left = 0;
+    for (int j = 0; j < nw; j++) {
+        const double room = half - clk(t->ck);
+        if (ROOM && w[j].full < room &&
+            block_search(t, &bl[w[j].k], fmin(room, 4 * w[j].full), false, &fresh) >= 1.0) t->R->nfull++;
+        else w[left++] = w[j];
+    }
+    nw = left;
+    while (nw && ROOM) {
+        int k = 0;
+        for (int j = 1; j < nw; j++)
+            if ((w[j].got + 1) / (w[j].spent + 0.5) > (w[k].got + 1) / (w[k].spent + 0.5)) k = j;
+        const double t0 = clk(t->ck);
+        t->R->starts++;
+        if (block_search(t, &bl[w[k].k], until - t0, true, &fresh) >= 1.0) { w[k] = w[--nw]; continue; }
+        w[k].spent += clk(t->ck) - t0 + 1e-6; w[k].got += fresh;
+    }
+#undef ROOM
 }
 
 /* One copy of one board: its fills, its twins, the race. */
@@ -1265,17 +1332,15 @@ static void run_item(size_t i, int copy, Work *W) {
     RNG r = rng_for(in->key ^ o_seed * 0x9E3779B97F4A7C15ULL, (uint32_t)copy, 0, 0);
     Result R;
     memset(&R, 0, sizeof R);
-    R.least = 1.0;
     Src me;
     src_init(&me, in->g, &q, o_ties);
     R.nswap = me.nsw;
     int empty = 0;
     for (int x = 0; x < NC; x++) empty += in->g[x] < 0;
 
-    const double T = o_time > 0 ? o_time : 0.0;
-    const double fill_until = !o_twins && T > 0 ? T : T > 0 ? T / 3 : 60.0;
-    const double twin_until = T * 2 / 3;
-    Src *tw = NULL;
+    const double T = o_time, fill_until = o_twins ? T * RF_FILL_SHARE : T;
+    const double twin_until = T * RF_BLOCK_SHARE;
+    TwinRun t = { in, &q, &W->b, &ck, &r, NULL, &R, { NULL, 0, 0 } };
 #define TRY(s, sec) src_try(s, &W->w, &q, &ck, sec, (RNG){ { rng_next(&r), rng_next(&r) } }, &R.fs)
     if (empty) {
         do { TRY(&me, fmin(FL_TRY_SEC, fmax(fill_until - clk(&ck), 0.01))); }
@@ -1286,17 +1351,17 @@ static void run_item(size_t i, int copy, Work *W) {
     }
     if (o_twins && empty && !halted()) {
         const double b0 = clk(&ck);
-        find_twins(in, &W->b, &q, &ck, twin_until, &r, copy, &tw, &R);
+        find_twins(&t, copy, twin_until);
+        free(t.seen.h);
         R.bsec = clk(&ck) - b0;
-        /* The race. Without a time limit every twin gets 2 tries. */
+        /* The race. */
         int n = R.ntwin + 1;
         Src **a = xmalloc((size_t)n * sizeof *a);
-        for (int k = 0; k < R.ntwin; k++) a[k] = &tw[k];
+        for (int k = 0; k < R.ntwin; k++) a[k] = &t.tw[k];
         a[n - 1] = &me;
-        const double end = T > 0 ? T : clk(&ck) + 2 * FL_TRY_SEC * R.ntwin;
         bool first = true;
         while (!halted() && n > 0) {
-            const double left = end - clk(&ck);
+            const double left = T - clk(&ck);
             if (left <= 0 && !first) break;
             int rounds = 1;
             for (int k = n; k > 1; k = (k + 1) / 2) rounds++;
@@ -1311,34 +1376,43 @@ static void run_item(size_t i, int copy, Work *W) {
 #undef TRY
     R.sec = omp_get_wtime() - ck.t0;
 
-    #pragma omp critical(result)
-    {
-        Result *G = &g_res[i];
-        G->started = true;
-        G->sec += R.sec; G->bsec += R.bsec; G->found += R.found;
-        G->nblock += R.nblock; G->nfull += R.nfull; G->nswap = R.nswap;
-        if (R.least < G->least) G->least = R.least;
-        G->fs.steps += R.fs.steps; G->fs.tries += R.fs.tries; G->fs.sec += R.fs.sec;
-        if (!G->best) { G->best = me.l.c; G->nbest = me.l.n; me.l.c = NULL; }
-        else {
-            CandList l = { G->best, G->nbest, o_ties };
-            for (int k = 0; k < me.l.n; k++) cand_add(&l, &me.l.c[k]);
-            G->nbest = l.n;
-        }
-        for (int k = 0; k < R.ntwin; k++) {     /* another copy may have it already */
+    R.started = true;
+    R.best = me.l.c; R.nbest = me.l.n;
+    R.twin = t.tw;
+    me.l.c = NULL;
+    src_free(&me);
+    g_part[i * (size_t)o_copies + (size_t)copy] = R;
+}
+
+/* A board's copies in one result, always in the order of the copies. */
+static void merge_copies(size_t i) {
+    Result *G = &g_res[i];
+    for (int c = 0; c < o_copies; c++) {
+        Result *R = &g_part[i * (size_t)o_copies + (size_t)c];
+        if (!R->started) continue;
+        if (!G->started) { *G = *R; continue; }
+        G->sec += R->sec; G->bsec += R->bsec; G->found += R->found;
+        G->nblock += R->nblock; G->nfull += R->nfull;
+        G->nodes += R->nodes; G->starts += R->starts;
+        G->fs.steps += R->fs.steps; G->fs.tries += R->fs.tries; G->fs.sec += R->fs.sec;
+        CandList l = { G->best, G->nbest, o_ties };
+        for (int k = 0; k < R->nbest; k++) cand_add(&l, &R->best[k]);
+        G->nbest = l.n;
+        free(R->best);
+        for (int k = 0; k < R->ntwin; k++) {    /* another copy may have it already */
+            Src *t = &R->twin[k];
             int j = 0;
-            while (j < G->ntwin && memcmp(G->twin[j].g, tw[k].g, sizeof tw[k].g)) j++;
+            while (j < G->ntwin && memcmp(G->twin[j].g, t->g, sizeof t->g)) j++;
             if (j < G->ntwin) {
-                if (tw[k].l.n) cand_add(&G->twin[j].l, &tw[k].l.c[0]);
-                src_free(&tw[k]);
+                if (t->l.n) cand_add(&G->twin[j].l, &t->l.c[0]);
+                src_free(t);
                 continue;
             }
             G->twin = xrealloc(G->twin, (size_t)(G->ntwin + 1) * sizeof *G->twin);
-            G->twin[G->ntwin++] = tw[k];
+            G->twin[G->ntwin++] = *t;
         }
+        free(R->twin);
     }
-    free(tw);
-    src_free(&me);
 }
 
 /* -- Output ------------------------------------------------------------------- */
@@ -1455,6 +1529,7 @@ static void emit(const Input *in, const Cand *c, const char *tag) {
 static void finish_board(size_t i) {
     const Input *in = &g_in[i];
     Result *R = &g_res[i];
+    merge_copies(i);
     if (!R->started) { g_st.unstarted++; return; }
     const Count k0 = count_board(in->g);
     char tag[64];
@@ -1486,7 +1561,8 @@ static void finish_board(size_t i) {
     if (o_breaks) printf(" breaks=%d->%d", k0.breaks, b->breaks);
     printf(" close=%d ties=%d tries=%" PRIu64 " swaps=%d", b->close, R->nbest, R->fs.tries, R->nswap);
     if (o_twins) {
-        printf(" blocks=%d/%d twins=%d", R->nfull, R->nblock, R->ntwin);
+        printf(" blocks=%d/%d starts=%" PRIu64 " combos=%.2g twins=%d", R->nfull, R->nblock, R->starts,
+               (double)R->nodes, R->ntwin);
         if (R->found > (uint64_t)R->ntwin) printf("(of %" PRIu64 ")", R->found);
         if (tb < NC) printf(" twin_empty=%d twin_close=%d", tb, tc);
     }
@@ -1641,8 +1717,8 @@ static void usage(const char *a0) {
         "Places as many pieces as it can with no breaks on partial boards, and writes\n"
         "several different boards per input, twins with another core among them.\n\n"
         "Search\n"
-        "  --time_limit S      seconds per board and copy (default 30; -1 = every block to\n"
-        "                      the end; auto = share --wall_time equally)\n"
+        "  --time_limit S      seconds per board and copy (default 30; auto = share\n"
+        "                      --wall_time equally over the boards)\n"
         "  --nodes N           counted work per board instead of time: same output on any\n"
         "                      machine and thread count (about 5e7 a second)\n"
         "  --copies K          independent searches per board, blocks dealt among them\n"
@@ -1654,11 +1730,13 @@ static void usage(const char *a0) {
         "  --no_swaps          do not start tries from small core swaps\n"
         "Twins (the same board with a different core)\n"
         "  --no_twins          fill only\n"
-        "  --widths LIST       lines of a block, 1..8 (default 5,6,7,8)\n"
+        "  --columns LIST      sizes of the groups of neighbouring columns (rows, from the\n"
+        "                      left and right sides) re-tiled, 1..16 (default 4 to 12)\n"
         "  --sides auto|LIST   sides the blocks start from: b,l,t,r (default auto = all)\n"
         "  --core D            a twin changes a cell at least D steps from every empty\n"
-        "                      cell (default 5)\n"
-        "  --max_twins N       twins kept and filled per board and copy (default 100)\n"
+        "                      cell (default 1 = any change)\n"
+        "  --max_twins N       twins kept and filled per board and copy (default:\n"
+        "                      4 per second of --time_limit, at least 20)\n"
         "  --twins_out FILE    also write the twins unfilled\n"
         "Output\n"
         "  --ties N            fills written per board (default 4)\n"
@@ -1689,7 +1767,7 @@ static void print_cmd(const char *a0, const char *seed, const char *in, const ch
     if (!o_swaps) printf(" --no_swaps");
     if (!o_twins) printf(" --no_twins");
     else {
-        printf(" --widths ");
+        printf(" --columns ");
         for (int k = 0; k < o_nwidths; k++) printf("%s%d", k ? "," : "", o_widths[k]);
         printf(" --sides ");
         if (!*o_sides) printf("auto");
@@ -1747,8 +1825,8 @@ int main(int argc, char **argv) {
             if (!o_time_auto) {
                 char *e;
                 o_time = strtod(argv[i], &e);
-                if (e == argv[i] || *e || (o_time <= 0 && o_time != -1))
-                    fatal("--time_limit expects seconds, -1 or auto, got '%s'", argv[i]);
+                if (e == argv[i] || *e || o_time <= 0)
+                    fatal("--time_limit expects seconds or auto, got '%s'", argv[i]);
             }
         }
         else if (!strcmp(argv[i], "--nodes") && v)      o_nodes = arg_u64("--nodes", argv[++i]);
@@ -1757,15 +1835,15 @@ int main(int argc, char **argv) {
         else if (!strcmp(argv[i], "--halo") && v)       o_halo = (int)arg_int("--halo", argv[++i], 0, 30);
         else if (!strcmp(argv[i], "--no_swaps"))        o_swaps = false;
         else if (!strcmp(argv[i], "--no_twins"))        o_twins = false;
-        else if (!strcmp(argv[i], "--widths") && v) {
+        else if (!strcmp(argv[i], "--columns") && v) {
             char buf[128];
             snprintf(buf, sizeof buf, "%s", argv[++i]);
             o_nwidths = 0;
             for (char *t = strtok(buf, ","); t; t = strtok(NULL, ",")) {
-                if (o_nwidths == 16) fatal("--widths: too many entries");
-                o_widths[o_nwidths++] = (int)arg_int("--widths", t, 1, PUZZLE_SIDE);
+                if (o_nwidths == 16) fatal("--columns: too many entries");
+                o_widths[o_nwidths++] = (int)arg_int("--columns", t, 1, PUZZLE_SIDE);
             }
-            if (!o_nwidths) fatal("--widths needs at least one width");
+            if (!o_nwidths) fatal("--columns needs at least one width");
         }
         else if (!strcmp(argv[i], "--sides") && v) {
             const char *s = argv[++i];
@@ -1814,17 +1892,18 @@ int main(int argc, char **argv) {
         const double runs = ceil((double)(g_nin ? g_nin : 1) * o_copies / g_nthreads);
         o_time = fmax(o_wall * 0.98 / runs, 0.1);
     }
+    if (!o_max_twins) o_max_twins = (int)fmin(1e6, fmax(20.0, 4 * o_time));
     if (g_print_cmd) print_cmd(argv[0], seed_path, in_path, out_path);
     printf("[cfg] boards=%zu copies=%d threads=%d ", g_nin, o_copies, g_nthreads);
     if (o_nodes) printf("nodes=%" PRIu64, o_nodes); else printf("time_limit=%g", o_time);
     printf(" breaks=%d halo=%d swaps=%s ties=%d min_diff=%d rng_seed=%" PRIu64 "\n", o_breaks, o_halo,
            o_swaps && !o_breaks ? "on" : "off", o_ties, o_min_diff, o_seed);
     if (o_twins) {
-        printf("[cfg] twins: widths=");
+        printf("[cfg] twins: columns=");
         for (int k = 0; k < o_nwidths; k++) printf("%s%d", k ? "," : "", o_widths[k]);
         printf(" sides=%s core=%d max_twins=%d\n", *o_sides ? o_sides : "auto", o_core, o_max_twins);
     }
-    if (o_time > 0 && g_nin)
+    if (g_nin)
         printf("[cfg] about %.1f h for the whole file\n",
                ceil((double)g_nin * o_copies / g_nthreads) * o_time / 3600.0);
     fflush(stdout);
@@ -1836,8 +1915,10 @@ int main(int argc, char **argv) {
 
     g_st.best_empty = NC + 1;
     g_res = calloc(g_nin ? g_nin : 1, sizeof *g_res);
-    if (!g_res) fatal("out of memory");
-    for (size_t i = 0; i < g_nin; i++) { g_res[i].ncopy = o_copies; g_res[i].least = 1.0; }
+    g_part = calloc(g_nin * (size_t)o_copies + 1, sizeof *g_part);
+    if (!g_res || !g_part) fatal("out of memory");
+    int *left = xmalloc((g_nin + 1) * sizeof *left);    /* copies still to come */
+    for (size_t i = 0; i < g_nin; i++) left[i] = o_copies;
     size_t next = 0;                            /* first board not written yet */
     #pragma omp parallel
     {
@@ -1851,12 +1932,13 @@ int main(int argc, char **argv) {
             if (!halted()) run_item(i, (int)(u % (size_t)o_copies), W);
             #pragma omp critical(report)
             {
-                if (--g_res[i].ncopy == 0) g_res[i].done = true;
-                for (; next < g_nin && g_res[next].done; next++) finish_board(next);
+                left[i]--;
+                for (; next < g_nin && !left[next]; next++) finish_board(next);
             }
         }
         free(W->b.ent); free(W->b.keep); free(W);
     }
+    free(left);
     if (fclose(g_out) != 0) fatal("writing %s failed", out_path);
     if (g_tout && fclose(g_tout) != 0) fatal("writing %s failed", o_twins_out);
     char top_path[PATH_MAX] = "", man[PATH_MAX];

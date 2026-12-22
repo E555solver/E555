@@ -24,9 +24,10 @@
 #   bash tests/run_tests.sh roundhouse_cache      by name
 #
 # Tags name the tools a check exercises: tools (the Python tools), annealer,
-# finalizer, roundhouse, backtracker, diver, beamer, cpsat, scripts, pipeline.
+# finalizer, roundhouse, backtracker, diver, reflow, beamer, cpsat, scripts,
+# pipeline.
 # A change to a shared source runs every tag that links it -- E555_database.c:
-# beamer finalizer roundhouse diver; E555_dive.c: beamer finalizer diver.
+# beamer finalizer roundhouse diver reflow; E555_dive.c: beamer finalizer diver.
 #
 # Any check runs on its own: none of them consumes a previous step's artifacts
 # (the roundhouse partials that four checks share are built on demand). Leaving
@@ -122,6 +123,7 @@ ALL_STEPS=(
     "diver|core|diver|E555_diver finishes held boards: identical at 1 and 4 threads, scores recount, placed cells untouched"
     "diver_reopen|extra|diver|E555_diver --reopen: never worse, one row per board, only the band changes; scrambled top rows come back 480/480; copies differ"
     "diver_prepare|extra|diver|E555_diver --holes/--pin_clue/--stop_row: lifted rows rebuilt with zero breaks, kept rows untouched, thread-independent; clue conflicts dropped; --prefix ids frame"
+    "reflow|extra|reflow|E555_reflow fills lifted regions back to 480/480 and finds a known second core; no breaks, repeats searched once, identical at 1 and 4 threads"
     "whirlpool_lap|extra|backtracker,finalizer,tools|one whirlpool lap: turn, re-cut rows 0..5, re-grow to row 11"
     "clue_orient|extra|finalizer|a band carrying no clue is searched at all four orientations"
     "band_with_frame|extra|backtracker,finalizer|--with_frame carries all 60 frame cells, so the finalizer fixes the sides"
@@ -158,7 +160,7 @@ fail() { echo "!!! FAILED at: $STEP -- $1"; exit 1; }
 usage() {
     echo "usage: bash tests/run_tests.sh [--all | --list] [N | N-M | NAME | TAG]..."
     echo "       no argument runs the core checks; --all runs every check (the release gate);"
-    echo "       a TAG (tools annealer finalizer roundhouse backtracker diver beamer cpsat"
+    echo "       a TAG (tools annealer finalizer roundhouse backtracker diver reflow beamer cpsat"
     echo "       scripts pipeline) runs every check carrying it. See the header of this file."
 }
 
@@ -3292,6 +3294,95 @@ sys.exit("!!! the four copies scored alike: %s" % open(sys.argv[1]).read().strip
 EOF
     echo "ok: reopened boards never worse and one row each; scrambled top rows restored to" \
          "480/480; copies differ; identical at 1 and 4 threads"
+}
+
+# The reflow tool. The synthetic solution with its top 3 rows or right 3
+# columns lifted comes back complete. A real 464 cut to rows 0-10 plus columns
+# 0-5 has a known second core in those six columns (93 cells differ): the search
+# of 6-wide groups must find it and run that group to the end; the same board
+# repeated or turned is searched once. Every row is recounted: legal seats, no
+# piece twice, no break. --nodes makes 1 and 4 threads write the same bytes.
+step_reflow() {
+    python3 - "$OUT" <<'EOF' || fail "could not build the reflow fixtures"
+import sys
+def rows(p):
+    return [[x.strip() for x in l.split(",")] for l in open(p) if l[0] not in "#%\n"]
+def cut(f, keep):
+    pos, rot = [int(x) for x in f[-512:-256]], [int(x) for x in f[-256:]]
+    for p in range(256):
+        if not keep(pos[p] // 16, pos[p] % 16): pos[p], rot[p] = 999, 0
+    return pos, rot
+def put(o, name, pos, rot): o.write(",".join(map(str, [name, 0] + pos + rot)) + "\n")
+s = rows("data/synth_solution_480.csv")[0]
+with open(sys.argv[1] + "/rfl_synth.csv", "w") as o:
+    put(o, "top3", *cut(s, lambda r, c: r < 13))
+    put(o, "right3", *cut(s, lambda r, c: c < 13))
+t = [f for f in rows("data/best_464.csv") if f[0] == "exh_s10_bt6_c5_rndb82l3_464"][0]
+pos, rot = cut(t, lambda r, c: r <= 10 or c <= 5)
+with open(sys.argv[1] + "/rfl_real.csv", "w") as o:
+    put(o, "cut", pos, rot)
+    put(o, "again", pos, rot)
+    put(o, "turned", [x if x == 999 else x % 16 * 16 + 15 - x // 16 for x in pos],
+        [r if x == 999 else (r + 1) % 4 for x, r in zip(pos, rot)])
+EOF
+    local th
+    for th in 1 4; do
+        bin/E555_reflow data/synth_seed.txt "$OUT/rfl_synth.csv" "$OUT/rfl_synth_$th.csv" \
+            --nodes 50000000 --threads $th --rng_seed 3 > "$OUT/rfl_synth_$th.log" \
+            || fail "E555_reflow failed on the synthetic boards"
+        bin/E555_reflow data/seed_Edge5.txt "$OUT/rfl_real.csv" "$OUT/rfl_real_$th.csv" \
+            --clue_center --columns 6 --sides b --nodes 50000000 --copies 2 --threads $th \
+            --twins_out "$OUT/rfl_twins_$th.csv" --verbose > "$OUT/rfl_real_$th.log" \
+            || fail "E555_reflow failed on the cut 464"
+    done
+    cmp "$OUT/rfl_synth_1.csv" "$OUT/rfl_synth_4.csv" || fail "synthetic boards: 1 and 4 threads differ"
+    cmp "$OUT/rfl_real_1.csv" "$OUT/rfl_real_4.csv" || fail "cut 464: 1 and 4 threads differ"
+    cmp "$OUT/rfl_twins_1.csv" "$OUT/rfl_twins_4.csv" || fail "--twins_out: 1 and 4 threads differ"
+    python3 - "$OUT" <<'EOF' || exit 1
+import sys
+out = sys.argv[1]
+def load(path, seed_file, scored=True):
+    seed = [tuple(map(int, l.split()[:4])) for l in open(seed_file) if l.strip() and l[0] != "#"]
+    boards = []
+    for l in open(path):
+        if l[0] in "#%\n": continue
+        f = [x.strip() for x in l.split(",")]
+        pos, rot = [int(x) for x in f[-512:-256]], [int(x) for x in f[-256:]]
+        g, score = {}, 0
+        for p in range(256):
+            if pos[p] == 999: continue
+            if pos[p] in g: sys.exit("!!! %s: two pieces on cell %d" % (f[0], pos[p]))
+            g[pos[p]] = (p, rot[p], [seed[p][(d + rot[p]) % 4] for d in range(4)])
+        for x, (_, _, e) in g.items():
+            r, c = divmod(x, 16)
+            if [k == 0 for k in e] != [r == 15, c == 15, r == 0, c == 0]:
+                sys.exit("!!! %s: cell %d breaks the frame" % (f[0], x))
+            for y, d in ((x + 16, 0), (x + 1 if c < 15 else -1, 1)):
+                if y not in g: continue
+                score += 1
+                if g[y][2][d ^ 2] != e[d]: sys.exit("!!! %s: a break at cell %d" % (f[0], x))
+        if scored and score != int(f[1]):
+            sys.exit("!!! %s: score field %s, recount %d" % (f[0], f[1], score))
+        boards.append((f[0], {x: v[:2] for x, v in g.items()}))
+    return boards
+synth = load(out + "/rfl_synth_1.csv", "data/synth_seed.txt")
+for name in ("top3", "right3"):
+    if not any(n.startswith(name) and len(g) == 256 for n, g in synth):
+        sys.exit("!!! %s did not come back 480/480" % name)
+real = load(out + "/rfl_real_1.csv", "data/seed_Edge5.txt")
+if {n.split("_")[0] for n, g in real} != {"cut"}:
+    sys.exit("!!! a repeated or turned board was searched again")
+if len({tuple(sorted(g.items())) for n, g in real}) != len(real):
+    sys.exit("!!! one board was written twice")
+base = load(out + "/rfl_real.csv", "data/seed_Edge5.txt", False)[0][1]
+apart = [sum(base[x] != g.get(x) for x in base)
+         for n, g in load(out + "/rfl_twins_1.csv", "data/seed_Edge5.txt")]
+if 93 not in apart: sys.exit("!!! the known second core (93 cells) was not found: %s" % apart)
+if not any("side=b lines=0-5" in l and "done=1" in l for l in open(out + "/rfl_real_1.log")):
+    sys.exit("!!! columns 0-5 were not searched to the end")
+print("ok: 480/480 twice; the second core found; %d legal rows without a break, best %d empty; "
+      "1 and 4 threads agree" % (len(synth) + len(real), min(256 - len(g) for n, g in real)))
+EOF
 }
 
 # --holes, --pin_clue, --backtrack/--stop_row prepare a board before its dives:
