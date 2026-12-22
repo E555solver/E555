@@ -84,7 +84,7 @@
 #define RF_BURST     16                 /* new start, and twins from one start */
 #define RF_DEEP      5                  /* they change a cell this far from the empty ones */
 #define RF_MAX_SWAPS 512
-#define RF_MAX_BLOCKS 512
+#define RF_MAX_BLOCKS 640              /* 4 sides, widths 1..16: 544 */
 #define RF_WORK_SEC  5e7                /* --nodes: work counted as one second */
 #define RF_WORK_GROUP 5
 #define RF_WORK_FILL 20                 /* ... of one fill node (a block's: 1) */
@@ -2006,10 +2006,13 @@ static uint64_t arg_u64(const char *flag, const char *s) {
     return (uint64_t)v;
 }
 
-static void write_top(const char *out_path, char *path, size_t n) {
+static void top_path(const char *out_path, char *path, size_t n) {
     const char *dot = strrchr(out_path, '.'), *slash = strrchr(out_path, '/');
     const int stem = dot && (!slash || dot > slash) ? (int)(dot - out_path) : (int)strlen(out_path);
     snprintf(path, n, "%.*s_top%s", stem, out_path, out_path + stem);
+}
+
+static void write_top(const char *path) {
     FILE *f = fopen(path, "w");
     if (!f) fatal("cannot open %s: %s", path, strerror(errno));
     top_trim();
@@ -2080,9 +2083,11 @@ int main(int argc, char **argv) {
         else if (!strcmp(argv[i], "--verbose"))         g_verbose = true;
         else { fprintf(stderr, "Unknown argument: %s\n", argv[i]); usage(argv[0]); return 1; }
     }
+    char top_file[PATH_MAX] = "";
+    if (o_top) top_path(out_path, top_file, sizeof top_file);
     struct stat si, so;
-    for (int k = 0; k < 2; k++) {
-        const char *f = k ? o_twins_out : out_path;
+    for (int k = 0; k < 3; k++) {
+        const char *f = k == 0 ? out_path : k == 1 ? o_twins_out : *top_file ? top_file : NULL;
         if (f && stat(in_path, &si) == 0 && stat(f, &so) == 0 && si.st_dev == so.st_dev && si.st_ino == so.st_ino)
             fatal("%s is the input file: write to another one", f);
     }
@@ -2150,13 +2155,13 @@ int main(int argc, char **argv) {
     free(left);
     if (fclose(g_out) != 0) fatal("writing %s failed", out_path);
     if (g_tout && fclose(g_tout) != 0) fatal("writing %s failed", o_twins_out);
-    char top_path[PATH_MAX] = "", man[PATH_MAX];
-    if (o_top) write_top(out_path, top_path, sizeof top_path);
+    char man[PATH_MAX + 16];
+    if (o_top) write_top(top_file);
     snprintf(man, sizeof man, "%s.outputs.txt", out_path);
     FILE *mf = fopen(man, "w");
     if (mf) {
         fprintf(mf, "%s\n", out_path);
-        if (o_top) fprintf(mf, "%s\n", top_path);
+        if (o_top) fprintf(mf, "%s\n", top_file);
         if (o_twins_out) fprintf(mf, "%s\n", o_twins_out);
         fclose(mf);
     }
