@@ -3498,6 +3498,8 @@ break, no piece twice).
   `data/best_463.csv`, `best_464.csv`, `best_465.csv` and `board_example_462.csv`,
   20 s each: lifting the pieces that carry the breaks leaves 11.6 empty cells, the
   reflow 8.9 (43 boards at 8, 123 at 9, 18 at 10, 1 at 11). 8 of the ten 465s reach 8.
+  The 171 of them that hold the centre clue, 100 s each with `--halo 3` and the clue
+  kept: 63 at 8, 103 at 9, 5 at 10, none at 7. There more time does help, slowly.
 - **A board has its own floor.** Runs with different parts switched off end at
   the same count on 33-34 of the 40 boards, and 15 s more on the filled boards
   gained nothing on any of them. The expected number of fillings under random
@@ -3505,7 +3507,10 @@ break, no piece twice).
   cells typically allows, and one cell fewer is some thousand times rarer. Fewer
   empty cells come from **more boards**, not from more time on one: screen a
   large file with `--time_limit 5 --no_twins --top N` first.
-- **Twins** fill no better on average (above); they add different cores. The
+- **Twins** fill no better on average; they add different cores. On 258 beamer
+  boards of 49 empty cells, 30 s each, the mean is 9.57 with them and 9.54 without
+  (better on 21, worse on 30, equal on 207). The one 8 of these runs came from a
+  twin with 4 core pieces changed. The
   groups searched to the end give exactly the re-tilings of the roundhouse's
   `--reflow` (897 of 897 groups of width 5 and 6, 159 re-tilings). Narrow groups
   finish in milliseconds because few combinations fit; a new core mostly needs a

@@ -129,13 +129,14 @@ make reflow
 bin/E555_reflow data/seed_Edge5.txt my_partials.csv rf_partials.csv --clue_center --time_limit 30 --ties 4 --max_empty 10 \
   --top 50 --twins_out rf_twins.csv --threads 20 --print_cmd > rf_partials.out 2>&1
 
-# 2026-12-22: the same on a very large file (tens of thousands): a quick screening first, then the best 500 again with the twins and more time.
+# 2026-12-22: the same on a very large file (tens of thousands): a quick screening first, then the original partials of the best 500 (the awk line picks them) with the twins and more time.
 bin/E555_reflow data/seed_Edge5.txt many_partials.csv rf_scr.csv --clue_center --time_limit 5 --no_twins --check_columns 0 \
   --ties 1 --top 500 --threads 20 --print_cmd > rf_scr.out 2>&1
-bin/E555_reflow data/seed_Edge5.txt rf_scr_top.csv rf_best.csv --clue_center --time_limit 120 --ties 8 --max_empty 9 \
-  --top 50 --threads 20 --print_cmd > rf_best.out 2>&1
+awk -F, 'NR==FNR{n=split($1,a,"_"); sub(/f.*/,"",a[n-1]); w[a[n-1]]; next} FNR in w' rf_scr_top.csv many_partials.csv > rf_sel.csv
+bin/E555_reflow data/seed_Edge5.txt rf_sel.csv rf_best.csv --clue_center --time_limit 120 --ties 8 --max_empty 9 \
+  --top 50 --twins_out rf_best_twins.csv --threads 20 --print_cmd > rf_best.out 2>&1
 
-# 2026-12-22: your best complete boards (462-465) with the pieces that carry the breaks lifted: the best input found so far, 8 empty cells and no breaks on 1 board in 4 after 20 s; 10 minutes each looks for 7 (185 boards, ~1.5 h on 20 threads).
+# 2026-12-22: your best complete boards (463-465, centre clue kept) with the pieces that carry the breaks lifted: the best input found so far; 100 s each gave 8 empty cells on 1 board in 3 and never 7, so 10 minutes each looks for a 7 (~170 boards, ~1.5 h on 20 threads).
 cat data/best_46?.csv | grep -v '^[#%]' > best46.csv
-bin/E555_reflow data/seed_Edge5.txt best46.csv rf_46.csv --time_limit 600 --ties 8 --max_empty 8 --top 100 --threads 20 \
-  --print_cmd > rf_46.out 2>&1
+bin/E555_reflow data/seed_Edge5.txt best46.csv rf_46.csv --clue_center --time_limit 600 --halo 3 --ties 8 --max_empty 8 \
+  --top 100 --threads 20 --print_cmd > rf_46.out 2>&1
