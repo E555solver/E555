@@ -3502,7 +3502,7 @@ machine and at any thread count.
 | `--no_twins` | off | fill only |
 | `--twin_columns LIST` | 4 to 12 | widths of the groups re-tiled (1..16) |
 | `--sides LIST` | auto | sides the twins' groups stand on (auto = all four) and the sliding columns grow from: `b,l,t,r` |
-| `--core D` | 1 | a twin changes a cell at least D steps from every empty cell |
+| `--core D` | 1 | a twin changes a cell at least D steps from every empty cell; 3 with `--holes`, for a really new core |
 | `--max_twins N` | 4 per second, at least 20 | twins kept and filled per board and copy |
 | `--twins_out FILE` | -- | the twins, unfilled |
 | `--ties N` | 4 | fills written per board |
@@ -3553,12 +3553,29 @@ break, no piece twice).
   On the 171 complete 462-465 boards that hold the centre clue, 4 s each,
   `--join_holes 0.35` and the diver mostly lead back to the input: 28 new boards
   at 464-465 against 38 without it, none at 466.
-- **Holes** bring other boards, not fuller ones. On 8 boards already filled to 9.9
-  empty cells, 28 s each, `--holes top:5` (72 pieces freed) and the plain run both
-  end at 9-10. With the holes 57 boards were as full as the input instead of 32, and
-  94 changed 10 or more cells of rows 0-8 (none without), with 14 or more empty
-  cells. Tries that all start without the freed pieces end 1.5 empty cells higher
-  after 20 s. A run with holes writes many twins: limit them with `--max_empty`.
+- **Holes** bring other boards, not fuller ones: 8 boards already filled to 9.9
+  empty cells end at 9-10 with and without `--holes top:5` (28 s each). Tries that
+  all start without the freed pieces end 1.5 empty cells higher after 20 s.
+- **Holes for a new core** need `--core 3`: without it nearly all twins kept change
+  only cells beside the holes. 24 filled boards, 8 s each; "new core" = 10 or more
+  placed cells changed at least 3 rows below the holes (rows 0-7 for the last two
+  masks); the last column is the median, over the boards with one, of the fullest:
+
+| options | pieces freed | boards with a new core | empty cells |
+|---|---|---|---|
+| `--core 3`, no holes | 0 | 0 | -- |
+| `--holes top:6`, no `--core` | 87 | 0 | -- |
+| `--holes top:4 --core 3` | 58 | 15 | 14 |
+| `--holes top:5 --core 3` | 72 | 11 | 16 |
+| `--holes top:6 --core 3` | 87 | 20 | 14.5 |
+| `--holes top:7 --core 3` | 102 | 24 | 16 |
+| `--holes data/holes_open_border_TR.csv --core 3` | 63 | 19 | 15 |
+| `--holes top:4 --holes right:4 --core 3` | 105 | 24 | 16 |
+
+  Finish them from `--twins_out`, not from the filled boards: on 21 boards at 464
+  (`top:6 --core 3`), short dives (`--end_dive 5000 --end_polish 5000`) took the
+  unfilled twins to 459 at best, the filled ones to 453. A mask that opens all four
+  sides leaves no whole column to re-tile, so it gives no twins.
 - **Complete boards are the best input.** All 185 boards at 462-465 of
   `data/best_463.csv`, `best_464.csv`, `best_465.csv` and `board_example_462.csv`,
   20 s each: lifting the pieces that carry the breaks leaves 11.6 empty cells, the
