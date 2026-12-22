@@ -7,6 +7,7 @@
 #   bash examples/12_reflow_quickstart.sh BOARDS=many.csv TIME_LIMIT=auto WALL_TIME=28800
 #   bash examples/12_reflow_quickstart.sh TWIN_COLUMNS=6,7,8 SIDES=l,r MAX_EMPTY=10
 #   bash examples/12_reflow_quickstart.sh SLIDE=1     # empty cells that touch each other
+#   bash examples/12_reflow_quickstart.sh HOLES="top:5 data/holes_open_border_TR.csv" MAX_EMPTY=12
 #
 # The reflow tool takes partial boards with one open region (some 40-60 empty
 # cells) and places as many pieces as it can without a single broken edge. It
@@ -28,6 +29,9 @@ WALL_TIME=0             # seconds for the whole run; 0 = no limit
 TIES=4                  # different fills written per board
 MAX_EMPTY=              # write only boards with at most this many empty cells; empty = all
 TOP=20                  # best boards of the run, in <OUT>_top.csv; 0 = off
+HOLES=                  # pieces to free as well: mask files (data/holes_*.csv), top:K,
+                        # bottom:K, left:K, right:K, box:R0-R1,C0-C1; spaces between them
+HOLES_ONLY=0            # 1 = no other placed piece moves
 SLIDE=0                 # 1 = fill with sliding windows of whole columns (--columns):
                         # more empty cells (13-14), but touching, in few groups
 JOIN_HOLES=             # 0.25 to 0.4: accept more empty cells when they touch; empty = off
@@ -51,6 +55,8 @@ cd "$REPO"
 
 OPT=()
 [ -n "$MAX_EMPTY" ]       && OPT+=(--max_empty "$MAX_EMPTY")
+for h in $HOLES; do OPT+=(--holes "$h"); done
+[ "$HOLES_ONLY" = 1 ]     && OPT+=(--holes_only)
 [ "$SLIDE" = 1 ]          && OPT+=(--columns)
 [ -n "$JOIN_HOLES" ]      && OPT+=(--join_holes "$JOIN_HOLES")
 [ -n "$TWIN_COLUMNS" ]    && OPT+=(--twin_columns "$TWIN_COLUMNS")

@@ -123,7 +123,7 @@ ALL_STEPS=(
     "diver|core|diver|E555_diver finishes held boards: identical at 1 and 4 threads, scores recount, placed cells untouched"
     "diver_reopen|extra|diver|E555_diver --reopen: never worse, one row per board, only the band changes; scrambled top rows come back 480/480; copies differ"
     "diver_prepare|extra|diver|E555_diver --holes/--pin_clue/--stop_row: lifted rows rebuilt with zero breaks, kept rows untouched, thread-independent; clue conflicts dropped; --prefix ids frame"
-    "reflow|extra|reflow|E555_reflow fills lifted regions back to 480/480 and finds a known second core; --columns keeps one run of holes a column; no breaks, repeats searched once, identical at 1 and 4 threads"
+    "reflow|extra|reflow|E555_reflow fills lifted regions back to 480/480 and finds a known second core; --columns keeps one run of holes a column, --holes_only moves nothing else; no breaks, repeats searched once, identical at 1 and 4 threads"
     "whirlpool_lap|extra|backtracker,finalizer,tools|one whirlpool lap: turn, re-cut rows 0..5, re-grow to row 11"
     "clue_orient|extra|finalizer|a band carrying no clue is searched at all four orientations"
     "band_with_frame|extra|backtracker,finalizer|--with_frame carries all 60 frame cells, so the finalizer fixes the sides"
@@ -3302,7 +3302,8 @@ EOF
 # 0-5 has a known second core in those six columns (93 cells differ): the search
 # of 6-wide groups must find it and run that group to the end; the same board
 # repeated or turned is searched once. --columns must fill half of its empty
-# cells and leave the rest of each column in one run. Every row is recounted: legal seats, no
+# cells and leave the rest of each column in one run. --holes_only must change no
+# placed cell outside its holes. Every row is recounted: legal seats, no
 # piece twice, no break. --nodes makes 1 and 4 threads write the same bytes.
 step_reflow() {
     python3 - "$OUT" <<'EOF' || fail "could not build the reflow fixtures"
@@ -3342,12 +3343,16 @@ EOF
         bin/E555_reflow data/seed_Edge5.txt "$OUT/rfl_real.csv" "$OUT/rfl_join_$th.csv" --join_holes 0.35 \
             --clue_center --no_twins --nodes 50000000 --copies 2 --threads $th > "$OUT/rfl_join_$th.log" \
             || fail "E555_reflow --join_holes failed on the cut 464"
+        bin/E555_reflow data/seed_Edge5.txt "$OUT/rfl_real.csv" "$OUT/rfl_holes_$th.csv" --holes box:4-7,6-9 \
+            --holes data/holes_open_border_TR.csv --holes_only --clue_center --ties 40 --nodes 50000000 \
+            --copies 2 --threads $th > "$OUT/rfl_holes_$th.log" || fail "E555_reflow --holes failed on the cut 464"
     done
     cmp "$OUT/rfl_synth_1.csv" "$OUT/rfl_synth_4.csv" || fail "synthetic boards: 1 and 4 threads differ"
     cmp "$OUT/rfl_real_1.csv" "$OUT/rfl_real_4.csv" || fail "cut 464: 1 and 4 threads differ"
     cmp "$OUT/rfl_twins_1.csv" "$OUT/rfl_twins_4.csv" || fail "--twins_out: 1 and 4 threads differ"
     cmp "$OUT/rfl_slide_1.csv" "$OUT/rfl_slide_4.csv" || fail "--columns: 1 and 4 threads differ"
     cmp "$OUT/rfl_join_1.csv" "$OUT/rfl_join_4.csv" || fail "--join_holes: 1 and 4 threads differ"
+    cmp "$OUT/rfl_holes_1.csv" "$OUT/rfl_holes_4.csv" || fail "--holes: 1 and 4 threads differ"
     python3 - "$OUT" <<'EOF' || exit 1
 import sys
 out = sys.argv[1]
@@ -3397,6 +3402,12 @@ for g in (g for n, g in load(out + "/rfl_slide_1.csv", "data/seed_Edge5.txt")):
         rows = [r for r in range(16) if r * 16 + c not in g]
         if rows and rows[-1] - rows[0] >= len(rows): sys.exit("!!! --columns: column %d has two holes" % c)
 load(out + "/rfl_join_1.csv", "data/seed_Edge5.txt")
+free = [k == "1" for l in open("data/holes_open_border_TR.csv") if l[0] not in "#%" for k in l if k in "01"]
+free = [k or (4 <= x // 16 <= 7 and 6 <= x % 16 <= 9) for x, k in enumerate(free)]
+starts = dict(load(out + "/rfl_real.csv", "data/seed_Edge5.txt", False))     # a turned board: other holes
+holed = [(starts[n.split("_")[0]], g) for n, g in load(out + "/rfl_holes_1.csv", "data/seed_Edge5.txt")]
+moved = {x for b, g in holed for x in b if b[x] != g.get(x)}
+if not moved or not all(free[x] for x in moved): sys.exit("!!! --holes --holes_only moved %s" % sorted(moved))
 print("ok: 480/480 twice; the second core found; %d legal rows without a break, best %d empty; "
       "1 and 4 threads agree" % (len(synth) + len(real), min(256 - len(g) for n, g in real)))
 EOF

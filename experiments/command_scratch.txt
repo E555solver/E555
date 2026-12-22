@@ -148,3 +148,9 @@ bin/E555_reflow data/seed_Edge5.txt my_partials.csv rf_join.csv --clue_center --
   --threads 20 --print_cmd > rf_join.out 2>&1
 for f in rf_slide rf_join; do bin/E555_diver data/seed_Edge5.txt $f.csv ${f}_dived.csv --end_dive 20000 --end_polish 20000 \
   --emit_score 455 --threads 20 | grep "scores written"; done
+
+# 2026-12-22: reflow with holes: free the top 5 rows of boards that are already filled, for other fills and other cores of the same boards (not fewer empty cells); then the same with only the cells of a mask file free.
+bin/E555_reflow data/seed_Edge5.txt rf_partials_top.csv rf_holes.csv --clue_center --holes top:5 --time_limit 60 --max_empty 12 \
+  --top 50 --threads 20 --print_cmd > rf_holes.out 2>&1
+bin/E555_reflow data/seed_Edge5.txt rf_partials_top.csv rf_mask.csv --clue_center --holes data/holes_open_border_TR.csv --holes_only \
+  --time_limit 60 --max_empty 12 --top 50 --threads 20 --print_cmd > rf_mask.out 2>&1

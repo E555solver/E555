@@ -9,7 +9,10 @@
  * comments. Made for long beamer runs: boards with some 40-60 empty cells in
  * one region (top rows, left columns, sideburns, centre block, right side).
  * A broken board is accepted: the fewest pieces (greedily) that carry its
- * breaks are lifted first.
+ * breaks are lifted first. --holes frees the pieces of chosen cells: every
+ * other try starts with them in place, the rest without them, so the result is
+ * never worse than the board as read; twins are searched without them. With
+ * --holes_only no other piece moves.
  *
  * PER BOARD
  *   fill    Separate tries of a few seconds. A try walks: it lifts a small
@@ -128,6 +131,10 @@ static bool     o_slide     = false;    /* --columns */
 static int      o_starts[64], o_nstarts = 0;    /* its list; none = every column */
 static int      o_strip[SL_MAX_W] = { 2, 3, 4 }, o_nstrip = 3;
 static bool     o_swaps     = true;
+static bool     o_hole[NC];             /* --holes: the cells to free */
+static const char *o_holes[8];          /* its arguments, one per use */
+static int      o_nholes    = 0;
+static bool     o_holes_only = false;
 static int      o_breaks    = 0;
 static int      o_dedup     = 2;        /* -1 = no duplicate removal at all */
 static int      o_copies    = 0;        /* 0 = auto */
@@ -1113,6 +1120,7 @@ typedef struct {
     int16_t  g[NC];                             /* before the fill */
     int      side, start, W;                    /* a twin's block; W = 0: the board */
     int      changed;                           /* cells unlike the board's */
+    const int16_t *kept;                        /* --holes: pieces its next try puts back, or NULL */
     int      tries;
     int      nsw;
     Swap    *sw;
@@ -1137,11 +1145,12 @@ static void src_init(Src *s, const int16_t *g, const Clues *q, int cap) {
 static void src_free(Src *s) { free(s->l.c); free(s->sw); }
 
 /* The cells a try may fill: the empty ones, --halo layers of placed cells
-   around them, and more layers while they are fewer than RF_MIN_OPEN. */
+   around them, and more layers while they are fewer than RF_MIN_OPEN (not
+   under --holes_only). */
 static void open_region(const int16_t *g, const Clues *q, bool *open) {
     int n = 0;
     for (int x = 0; x < NC; x++) n += open[x] = g[x] < 0;
-    for (int k = 0; k < o_halo || (n && n < RF_MIN_OPEN); k++) {
+    for (int k = 0; k < o_halo || (n && n < RF_MIN_OPEN && !o_holes_only); k++) {
         bool was[NC];
         int n0 = n;
         memcpy(was, open, sizeof was);
@@ -1157,6 +1166,26 @@ static void open_region(const int16_t *g, const Clues *q, bool *open) {
     }
 }
 
+/* --holes: the freed pieces go back where they still fit. */
+static void put_back(const Src *s, const Clues *q, int16_t *g) {
+    if (!s->kept) return;
+    bool on[NC] = { false };
+    int room = o_breaks - count_board(g).breaks;
+    for (int x = 0; x < NC; x++) if (g[x] >= 0) on[g[x] >> 2] = true;
+    for (int x = 0; x < NC; x++) {
+        const int o = s->kept[x], need = clue_cell(q, x);
+        if (!o_hole[x] || g[x] >= 0 || o < 0 || on[o >> 2] || (need >= 0 ? o != need : clue_piece(q, o >> 2)))
+            continue;
+        int m = 0;
+        for (int d = 0; d < 4; d++) {
+            const int y = cell_at(x, d);
+            m += y >= 0 && g[y] >= 0 && g_side[g[y]][d ^ 2] != g_side[o][d];
+        }
+        if (m > room) continue;
+        g[x] = (int16_t)o; on[o >> 2] = true; room -= m;
+    }
+}
+
 /* One try of `sec` seconds; every board at the source's best level is offered
    to its list, and the try's own best at the end. */
 static void src_try(Src *s, Walk *w, const Clues *q, Clk *ck, double sec, RNG r, FillStat *fs) {
@@ -1166,6 +1195,7 @@ static void src_try(Src *s, Walk *w, const Clues *q, Clk *ck, double sec, RNG r,
     memcpy(g, s->g, sizeof g);
     if (s->tries++ && s->nsw) apply_swaps(g, s->sw, s->nsw, &r);
     open_region(g, q, open);
+    put_back(s, q, g);
     walk_init(w, g, open, q, r);
     Cand c;
     if (s->tries == 1) { cand_make(&c, g); cand_add(&s->l, &c); }
@@ -1377,6 +1407,7 @@ static void slide_try(Src *s, Slide *S, const Clues *q, Clk *ck, double sec, RNG
     memset(S, 0, sizeof *S);
     memcpy(S->g, s->g, sizeof S->g);
     if (s->tries++ && s->nsw) apply_swaps(S->g, s->sw, s->nsw, &r);
+    put_back(s, q, S->g);
     S->r = r;
     for (int x = 0; x < NC; x++) {
         S->need[x] = (int16_t)clue_cell(q, x);
@@ -1684,6 +1715,9 @@ typedef struct {
     char    *id;
     uint64_t line, key;
     int      orient, lifted;
+    int      freed;                             /* by --holes */
+    int16_t *kept;                              /* the board before --holes, or NULL */
+    Count    was;                               /* ... and its count */
 } Input;
 
 typedef struct {
@@ -1871,6 +1905,7 @@ static void run_item(size_t i, int copy, Work *W) {
     TwinRun t = { in, &q, &W->b, &ck, &r, NULL, &R, { NULL, 0, 0 } };
     const double try_sec = o_slide ? SL_TRY_SEC : FL_TRY_SEC;
 #define TRY(src, t) do {                                                                  \
+        (src)->kept = ((src)->tries + copy) % 2 ? NULL : in->kept;   /* every other try */ \
         const RNG own = { { rng_next(&r), rng_next(&r) } };                               \
         if (o_slide) slide_try(src, &W->sl, &q, &ck, t, own, &R.fs);                      \
         else         src_try(src, &W->w, &q, &ck, t, own, &R.fs);                         \
@@ -2061,6 +2096,7 @@ static struct {
     double   sec, bsec, fsec;
     uint64_t hist[NC + 1], hist0[NC + 1];
     uint64_t groups, joined;
+    uint64_t freed;                             /* --holes: pieces */
     uint64_t sum0, sum1;
     double   sumc;
     int64_t  best_key;
@@ -2091,7 +2127,7 @@ static void finish_board(size_t i) {
     Result *R = &g_res[i];
     merge_copies(i);
     if (!R->started) { g_st.unstarted++; return; }
-    const Count k0 = count_board(in->g);
+    const Count k0 = in->was;
     char tag[64];
     const uint64_t w0 = g_st.written;
     for (int k = 0; k < R->nbest; k++) {
@@ -2117,6 +2153,7 @@ static void finish_board(size_t i) {
         }
     }
     printf("[board] line=%" PRIu64 " id=%s empty=%d->%d", in->line, in->id, k0.empty, b->empty);
+    if (o_nholes) printf(" freed=%d", in->freed);
     if (o_breaks) printf(" breaks=%d->%d", k0.breaks, b->breaks);
     int joined;
     const int groups = hole_groups(b->g, &joined);
@@ -2143,6 +2180,7 @@ static void finish_board(size_t i) {
     g_st.groups += (uint64_t)hole_groups(b->g, &joined); g_st.joined += (uint64_t)joined;
     g_st.sum0 += (uint64_t)k0.empty; g_st.sum1 += (uint64_t)b->empty; g_st.sumc += b->close;
     g_st.gain += b->empty < k0.empty;
+    g_st.freed += (uint64_t)in->freed;
     g_st.twins += (uint64_t)R->ntwin; g_st.found += R->found;
     g_st.steps += R->fs.steps; g_st.tries += R->fs.tries; g_st.fsec += R->fs.sec;
     g_st.blocks += (uint64_t)R->nblock; g_st.full += (uint64_t)R->nfull;
@@ -2156,6 +2194,14 @@ static void finish_board(size_t i) {
 }
 
 /* -- Input -------------------------------------------------------------------- */
+
+static long arg_int(const char *flag, const char *s, long lo, long hi) {
+    char *e;
+    errno = 0;
+    const long v = strtol(s, &e, 10);
+    if (errno || e == s || *e || v < lo || v > hi) fatal("%s expects an integer in %ld..%ld, got '%s'", flag, lo, hi, s);
+    return v;
+}
 
 static int split(char *s, char **f, int max) {
     int n = 0;
@@ -2207,19 +2253,21 @@ static int clue_orient(const int16_t *g, uint32_t mask) {
     return best;
 }
 
-/* Lifts pieces, the one with the most breaks first, until at most --breaks
-   are left. A clue piece on its cell stays. */
+/* Lifts pieces, the one with the most breaks first (under --holes_only one in
+   the holes, if any), until at most --breaks are left. A clue piece on its cell
+   stays. */
 static int lift_breaks(int16_t *g, const Clues *q) {
     int n = 0;
     while (count_board(g).breaks > o_breaks) {
         int at = -1, most = 0;
         for (int x = 0; x < NC; x++) {
-            if (g[x] < 0 || clue_cell(q, x) >= 0) continue;
+            if (g[x] < 0 || g[x] == clue_cell(q, x)) continue;
             int m = 0;
             for (int d = 0; d < 4; d++) {
                 const int y = cell_at(x, d);
                 m += y >= 0 && g[y] >= 0 && g_side[g[x]][d] != g_side[g[y]][d ^ 2];
             }
+            if (m && o_holes_only && o_hole[x]) m += 4;
             if (m > most) { most = m; at = x; }
         }
         if (at < 0) break;
@@ -2227,6 +2275,48 @@ static int lift_breaks(int16_t *g, const Clues *q) {
         n++;
     }
     return n;
+}
+
+/* One --holes argument: top:K, bottom:K, left:K, right:K, box:R0-R1,C0-C1 or a
+   file of 256 numbers 0/1, row 0 (the bottom) first, '#' and '%' comments: the
+   masks of the other Stage C tools (data/holes_*.csv). */
+static void add_holes(const char *arg) {
+    static const char *const side[4] = { "top:", "bottom:", "left:", "right:" };
+    if (o_nholes == (int)(sizeof o_holes / sizeof *o_holes))
+        fatal("--holes: at most %d times", o_nholes);
+    o_holes[o_nholes++] = arg;
+    int r0 = 0, r1 = PUZZLE_SIDE - 1, c0 = 0, c1 = PUZZLE_SIDE - 1, k = 0;
+    while (k < 4 && strncmp(arg, side[k], strlen(side[k]))) k++;
+    if (k < 4) {
+        const int n = (int)arg_int("--holes SIDE:K", arg + strlen(side[k]), 1, PUZZLE_SIDE);
+        if (k == 0) r0 = PUZZLE_SIDE - n; else if (k == 1) r1 = n - 1;
+        else if (k == 2) c1 = n - 1;      else c0 = PUZZLE_SIDE - n;
+    } else if (!strncmp(arg, "box:", 4)) {
+        int end = 0;
+        if (sscanf(arg + 4, "%d-%d,%d-%d%n", &r0, &r1, &c0, &c1, &end) != 4 || arg[4 + end] ||
+            r0 < 0 || r1 < r0 || r1 >= PUZZLE_SIDE || c0 < 0 || c1 < c0 || c1 >= PUZZLE_SIDE)
+            fatal("--holes %s: want box:R0-R1,C0-C1, rows and columns in 0..15", arg);
+    } else {
+        FILE *f = fopen(arg, "r");
+        if (!f) fatal("--holes %s: not top:K, bottom:K, left:K, right:K, box:R0-R1,C0-C1 or a readable "
+                      "mask file (%s)", arg, strerror(errno));
+        int n = 0, ones = 0;
+        for (int c; (c = fgetc(f)) != EOF; ) {
+            if (c == '#' || c == '%') { while (c != '\n' && c != EOF) c = fgetc(f); continue; }
+            if (strchr(", \t\r\n", c)) continue;
+            const int next = fgetc(f);          /* one digit a number */
+            if ((c != '0' && c != '1') || (next != EOF && !strchr(", \t\r\n#%", next)))
+                fatal("--holes %s: value %d is not 0 or 1", arg, n + 1);
+            if (next != EOF) ungetc(next, f);
+            if (n < NC && c == '1') { o_hole[n] = true; ones++; }
+            n++;
+        }
+        fclose(f);
+        if (n != NC) fatal("--holes %s: %d values, not 256", arg, n);
+        if (!ones) fatal("--holes %s: the mask frees no cell", arg);
+        return;
+    }
+    for (int r = r0; r <= r1; r++) for (int c = c0; c <= c1; c++) o_hole[r * PUZZLE_SIDE + c] = true;
 }
 
 static void read_boards(const char *path) {
@@ -2259,16 +2349,26 @@ static void read_boards(const char *path) {
         clues_of(in.orient, &q);
         bool ok = !g_clue_mask || in.orient >= 0;
         for (int x = 0; x < NC && ok; x++)      /* no clue piece or cell used otherwise */
-            if (in.g[x] >= 0) {
+            if (in.g[x] >= 0 && !o_hole[x]) {
                 const int need = clue_cell(&q, x);
                 ok = need >= 0 ? in.g[x] == need : !clue_piece(&q, in.g[x] >> 2);
             }
         if (!ok) { g_st.noclue++; continue; }
         in.lifted = lift_breaks(in.g, &q);
         if (count_board(in.g).breaks > o_breaks) { g_st.noclue++; continue; }
+        in.was = count_board(in.g);
+        if (o_nholes) {                         /* a clue piece on its cell stays */
+            in.kept = xmalloc(sizeof in.g);
+            memcpy(in.kept, in.g, sizeof in.g);
+            for (int x = 0; x < NC; x++) {
+                if (!o_hole[x] || in.g[x] < 0 || in.g[x] == clue_cell(&q, x)) continue;
+                in.g[x] = -1;
+                in.freed++;
+            }
+        }
         if (in.lifted) { g_st.liftedb++; g_st.lifted += (uint64_t)in.lifted; }
         in.key = canon_key(in.g);
-        if (!set_add(&g_inputs, in.key) && o_dedup >= 0) { g_st.repeat++; continue; }
+        if (!set_add(&g_inputs, in.key) && o_dedup >= 0) { g_st.repeat++; free(in.kept); continue; }
         in.id = strdup(n > 2 * NC && *fld[0] ? fld[0] : "board");
         if (g_nin == cap) { cap = cap ? 2 * cap : 256; g_in = xrealloc(g_in, cap * sizeof *g_in); }
         g_in[g_nin++] = in;
@@ -2287,6 +2387,16 @@ static void usage(const char *a0) {
         "Usage: %s seed.txt boards.csv output.csv [options]\n\n"
         "Places as many pieces as it can with no breaks on partial boards, and writes\n"
         "several different boards per input, twins with another core among them.\n\n"
+        "Which pieces are free\n"
+        "  --holes SPEC        free the pieces of these cells too: a 16x16 0/1 mask file\n"
+        "                      (first data line = row 0, data/holes_*.csv), top:K,\n"
+        "                      bottom:K, left:K, right:K (K rows or columns) or\n"
+        "                      box:R0-R1,C0-C1. Repeat it to free more cells. Never worse\n"
+        "                      than the board as read\n"
+        "  --holes_only        no other piece moves (but those with breaks): no --halo,\n"
+        "                      core swaps, twins or --check_columns\n"
+        "  --halo N            also reopen the N layers of placed cells around the empty\n"
+        "                      ones (default 2; small regions grow by themselves)\n"
         "Search\n"
         "  --time_limit S      seconds per board and copy (default 30; auto = share\n"
         "                      --wall_time equally over the boards)\n"
@@ -2296,8 +2406,6 @@ static void usage(const char *a0) {
         "                      (default: threads / boards, at least 1)\n"
         "  --breaks N          allow up to N breaks a board where they place more pieces\n"
         "                      (default 0)\n"
-        "  --halo N            also reopen the N layers of placed cells around the empty\n"
-        "                      ones (default 2; small regions grow by themselves)\n"
         "  --no_swaps          do not start tries from small core swaps\n"
         "  --join_holes X      an edge that two empty cells share (or one has on the\n"
         "                      frame) counts as X empty cells less, 0..0.4: more empty\n"
@@ -2355,6 +2463,8 @@ static void print_cmd(const char *a0, const char *seed, const char *in, const ch
     if (o_nodes)          printf(" --nodes %" PRIu64, o_nodes);
     else if (o_time_auto) printf(" --time_limit auto");
     else                  printf(" --time_limit %g", o_time);
+    for (int k = 0; k < o_nholes; k++) printf(" --holes %s", o_holes[k]);
+    if (o_holes_only) printf(" --holes_only");
     printf(" --copies %d --breaks %d --halo %d", o_copies, o_breaks, o_halo);
     if (!o_swaps) printf(" --no_swaps");
     if (o_join) printf(" --join_holes %g", o_join / 100.0);
@@ -2392,13 +2502,6 @@ static void print_cmd(const char *a0, const char *seed, const char *in, const ch
     printf("\n");
 }
 
-static long arg_int(const char *flag, const char *s, long lo, long hi) {
-    char *e;
-    errno = 0;
-    const long v = strtol(s, &e, 10);
-    if (errno || e == s || *e || v < lo || v > hi) fatal("%s expects an integer in %ld..%ld, got '%s'", flag, lo, hi, s);
-    return v;
-}
 static int arg_list(const char *flag, const char *s, long lo, long hi, int *out, int most) {
     char buf[256];
     int n = 0;
@@ -2448,6 +2551,8 @@ int main(int argc, char **argv) {
         else if (!strcmp(argv[i], "--copies") && v)     o_copies = (int)arg_int("--copies", argv[++i], 1, 4096);
         else if (!strcmp(argv[i], "--breaks") && v)     o_breaks = (int)arg_int("--breaks", argv[++i], 0, 480);
         else if (!strcmp(argv[i], "--halo") && v)       o_halo = (int)arg_int("--halo", argv[++i], 0, 30);
+        else if (!strcmp(argv[i], "--holes") && v)      add_holes(argv[++i]);
+        else if (!strcmp(argv[i], "--holes_only"))      o_holes_only = true;
         else if (!strcmp(argv[i], "--no_swaps"))        o_swaps = false;
         else if (!strcmp(argv[i], "--no_twins"))        o_twins = false;
         else if (!strcmp(argv[i], "--twin_columns") && v)
@@ -2507,6 +2612,13 @@ int main(int argc, char **argv) {
             fatal("%s is the input file: write to another one", f);
     }
     if (o_time_auto && o_wall <= 0) fatal("--time_limit auto shares --wall_time: give that too");
+    if (o_holes_only) {
+        if (!o_nholes) fatal("--holes_only needs --holes");
+        if (o_slide) fatal("--columns moves whole columns: leave --holes_only out");
+        if (o_twins_out) fatal("--holes_only searches no twins: leave --twins_out out");
+        o_halo = o_check = 0;
+        o_swaps = o_twins = false;
+    }
     if (o_check < 0) o_check = o_slide ? 0 : 3;
     if (o_slide && o_breaks) fatal("--columns places pieces without breaks: leave --breaks out");
     if (o_slide && o_join) fatal("--join_holes is for the small windows; with --columns use --sides b,t");
@@ -2532,6 +2644,13 @@ int main(int argc, char **argv) {
     if (o_nodes) printf("nodes=%" PRIu64, o_nodes); else printf("time_limit=%g", o_time);
     printf(" breaks=%d halo=%d swaps=%s ties=%d min_diff=%d rng_seed=%" PRIu64 "\n", o_breaks, o_halo,
            o_swaps && !o_breaks ? "on" : "off", o_ties, o_min_diff, o_seed);
+    if (o_nholes) {
+        int n = 0;
+        for (int x = 0; x < NC; x++) n += o_hole[x];
+        printf("[cfg] holes=");
+        for (int k = 0; k < o_nholes; k++) printf("%s%s", k ? " + " : "", o_holes[k]);
+        printf(" (%d cells); %s\n", n, o_holes_only ? "no other piece moves" : "other pieces may move too");
+    }
     if (o_slide) {
         printf("[cfg] sliding windows: strip_width=");
         for (int k = 0; k < o_nstrip; k++) printf("%s%d", k ? "," : "", o_strip[k]);
@@ -2606,6 +2725,8 @@ int main(int argc, char **argv) {
         printf("[sum] empty cells: %.1f -> %.2f per board (best of the board and its twins), closing score %.2f; %"
                PRIu64 " of %" PRIu64 " improved\n", (double)g_st.sum0 / n, (double)g_st.sum1 / n, g_st.sumc / n,
                g_st.gain, g_st.searched);
+        if (o_nholes)
+            printf("[sum] holes: %.1f pieces freed per board\n", (double)g_st.freed / n);
         printf("[sum] boards by empty cells:");
         for (int k = 0; k <= NC; k++) if (g_st.hist0[k]) printf(" %d:%" PRIu64, k, g_st.hist0[k]);
         printf("; %.1f groups of touching cells, %.1f shared edges per board\n", (double)g_st.groups / n,

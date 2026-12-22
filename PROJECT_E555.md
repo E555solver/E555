@@ -3408,6 +3408,19 @@ pieces as it can **without a broken edge**, leaves the other cells empty, and
 writes several different boards per input. No chain database. A row with breaks
 is accepted: the pieces that carry them are lifted first (greedily, few).
 
+**Holes** (`--holes SPEC`) frees more pieces: a 16x16 0/1 mask file
+(`data/holes_*.csv`, first data line = row 0), `top:K`, `bottom:K`, `left:K`,
+`right:K` or `box:R0-R1,C0-C1`, as in the diver; repeated, the cells add up. Every
+other try, the first one included, starts with the freed pieces in place, so no
+board ends with more empty cells than it had (a broken board: than it has once the
+pieces with breaks are lifted); the other tries (and the first one of every
+other copy) start without them. Twins are searched on the board without them:
+shorter columns and more unplaced pieces give more twins. The usual parts still
+move other pieces too (`--halo`, core swaps, twins, last check). `--holes_only`
+switches those off: only the freed and the empty cells change, as in the
+backtracker, plus pieces lifted for their breaks. Clue pieces kept by
+`--clue_center`/`--clue_corners` stay.
+
 **Per board**, each part on its share of `--time_limit`:
 
 1. **Fill.** Separate tries of at most 4 s. A try lifts a window of 6-9 cells at
@@ -3478,7 +3491,9 @@ machine and at any thread count.
 | `--nodes N` | off | counted work per board and copy instead of time |
 | `--copies K` | threads / boards, at least 1 | independent searches per board; fix it to compare thread counts |
 | `--breaks N` | 0 | allow up to N breaks a board where they place more pieces (an empty cell costs 3 breaks) |
-| `--halo N` | 2 | layers of placed cells around the empty ones that may move |
+| `--holes SPEC` | -- | free the pieces of these cells too: mask file, `top:K`/`bottom:K`/`left:K`/`right:K`, `box:R0-R1,C0-C1`; repeat it to add cells |
+| `--holes_only` | off | no other piece moves: `--halo 0 --no_swaps --no_twins --check_columns 0`; not with `--columns` |
+| `--halo N` | 2 | layers of placed cells around the empty ones (and the holes) that may move |
 | `--no_swaps` | off | tries start from the board as it is |
 | `--join_holes X` | 0 | an edge shared by two empty cells counts as X empty cells less, 0..0.4 |
 | `--columns [a,b,..]` | off | fill with sliding windows of whole columns; the list: only windows starting there |
@@ -3538,6 +3553,12 @@ break, no piece twice).
   On the 171 complete 462-465 boards that hold the centre clue, 4 s each,
   `--join_holes 0.35` and the diver mostly lead back to the input: 28 new boards
   at 464-465 against 38 without it, none at 466.
+- **Holes** bring other boards, not fuller ones. On 8 boards already filled to 9.9
+  empty cells, 28 s each, `--holes top:5` (72 pieces freed) and the plain run both
+  end at 9-10. With the holes 57 boards were as full as the input instead of 32, and
+  94 changed 10 or more cells of rows 0-8 (none without), with 14 or more empty
+  cells. Tries that all start without the freed pieces end 1.5 empty cells higher
+  after 20 s. A run with holes writes many twins: limit them with `--max_empty`.
 - **Complete boards are the best input.** All 185 boards at 462-465 of
   `data/best_463.csv`, `best_464.csv`, `best_465.csv` and `board_example_462.csv`,
   20 s each: lifting the pieces that carry the breaks leaves 11.6 empty cells, the
