@@ -298,24 +298,24 @@ if it beats the board, and start the next round from the better of the two.
 ```bash
 bash examples/12_reflow_quickstart.sh BOARDS=beam_out/beam_completions_random_11.csv CLUE_CENTER=1
 bash examples/12_reflow_quickstart.sh BOARDS=best.csv TIME_LIMIT=600 THREADS=20      # few, promising boards
-bash examples/12_reflow_quickstart.sh BOARDS=many.csv TIME_LIMIT=auto WALL_TIME=28800   # 8 h shared equally
+bash examples/12_reflow_quickstart.sh BOARDS=best.csv HOLES=top:6 CORE=3             # another deep core
 ```
 
 | setting | default | meaning |
 |---|---|---|
-| `BOARDS`, `OUT` | the row-12 partial, `reflowed.csv` | partial boards in; several break-free fills of each out |
-| `TIME_LIMIT`, `WALL_TIME` | 30, 0 | seconds per board and thread; `auto` shares `WALL_TIME` equally |
+| `BOARDS`, `OUT` | the row-12 partial, `reflowed.csv` | partial boards in; several fills of each out, without breaks |
+| `TIME_LIMIT`, `WALL_TIME` | 30, 0 | seconds per board and thread; `auto` shares `WALL_TIME` over the boards |
 | `TIES` | 4 | different fills per board; the best fill of every twin is written besides |
 | `MAX_EMPTY` | none | write only boards with at most this many empty cells |
 | `TOP` | 20 | the best boards of the run, best first, in `<OUT>_top.csv` |
-| `HOLES`, `HOLES_ONLY` | none, 0 | pieces to free as well: mask files or `top:K`, `left:K`, `box:R0-R1,C0-C1`, ...; 1 = no other piece moves |
-| `SLIDE` | 0 | 1 fills with sliding windows of whole columns: more empty cells, touching, in few groups |
-| `JOIN_HOLES` | off | 0.25 to 0.4 accepts more empty cells when they touch |
-| `TWIN_COLUMNS`, `SIDES` | 4 to 12, `auto` | widths of the groups of columns (or rows) re-tiled, and the sides they stand on |
+| `HOLES`, `HOLES_ONLY` | none, 0 | pieces to free: mask files or `top:K`, `left:K`, `box:R0-R1,C0-C1`, ...; 1 = no other piece moves |
+| `CORE` | 1 | twins change a cell at least this far from every empty cell; use 3 with `HOLES` |
+| `SLIDE`, `JOIN_HOLES` | 0, off | two ways to get empty cells that touch, at the price of more of them |
+| `TWIN_COLUMNS`, `SIDES` | 4 to 12, `auto` | widths of the column groups tiled anew; sides they (and the sliding columns) start from |
 | `CLUE_CENTER` | 0 | 1 keeps the centre clue on its cell |
 
-The output feeds any other tool: the diver, the backtracker and the ender close
-the empty cells with breaks. PROJECT_E555.md 9.6 has the stages and the numbers.
+The diver, the backtracker and the ender can close the empty cells with breaks.
+PROJECT_E555.md 9.6 says what to use when.
 
 ---
 

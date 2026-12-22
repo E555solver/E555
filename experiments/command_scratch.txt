@@ -124,37 +124,22 @@ for v in off on; do x=""; [ $v = on ] && x=--root_with_Maha
     --verbose --print_cmd --out_dir rm_$v > rm_$v.out 2>&1; done
 python3 tests/compare_sweeps.py --labels with_Maha,without rm_on.out rm_off.out
 
-# 2026-12-22: reflow (new tool), most pieces with no breaks: your promising beamer partials, 30 s a board and thread (500 boards ~13 min on 20 threads); 9-10 empty cells expected from 50, several different fills and other cores (twins) each; the best 50 in rf_partials_top.csv.
+# 2026-12-22: reflow, the most pieces with no breaks on your promising beamer partials (500 boards: ~13 min on 20 threads); the best 50 in rf_partials_top.csv.
 make reflow
-bin/E555_reflow data/seed_Edge5.txt my_partials.csv rf_partials.csv --clue_center --time_limit 30 --ties 4 --max_empty 10 \
-  --top 50 --twins_out rf_twins.csv --threads 20 --print_cmd > rf_partials.out 2>&1
+bin/E555_reflow data/seed_Edge5.txt my_partials.csv rf_partials.csv --clue_center --time_limit 30 --top 50 \
+  --threads 20 --print_cmd > rf_partials.out 2>&1
 
-# 2026-12-22: the same on a very large file (tens of thousands): a quick screening first, then the original partials of the best 500 (the awk line picks them) with the twins and more time.
-bin/E555_reflow data/seed_Edge5.txt many_partials.csv rf_scr.csv --clue_center --time_limit 5 --no_twins --check_columns 0 \
-  --ties 1 --top 500 --threads 20 --print_cmd > rf_scr.out 2>&1
-awk -F, 'NR==FNR{n=split($1,a,"_"); sub(/f.*/,"",a[n-1]); w[a[n-1]]; next} FNR in w' rf_scr_top.csv many_partials.csv > rf_sel.csv
-bin/E555_reflow data/seed_Edge5.txt rf_sel.csv rf_best.csv --clue_center --time_limit 120 --ties 8 --max_empty 9 \
-  --top 50 --twins_out rf_best_twins.csv --threads 20 --print_cmd > rf_best.out 2>&1
+# 2026-12-22: reflow on your best complete boards (463-465), 10 min each, looking for one with very few empty cells (~170 boards: ~1.5 h on 20 threads).
+grep -hv '^[#%]' data/best_46?.csv > best46.csv
+bin/E555_reflow data/seed_Edge5.txt best46.csv rf_46.csv --clue_center --time_limit 600 --ties 8 --max_empty 8 --top 100 \
+  --threads 20 --print_cmd > rf_46.out 2>&1
 
-# 2026-12-22: your best complete boards (463-465, centre clue kept) with the pieces that carry the breaks lifted: the best input found so far; 100 s each gave 8 empty cells on 1 board in 3 and never 7, so 10 minutes each looks for a 7 (~170 boards, ~1.5 h on 20 threads).
-cat data/best_46?.csv | grep -v '^[#%]' > best46.csv
-bin/E555_reflow data/seed_Edge5.txt best46.csv rf_46.csv --clue_center --time_limit 600 --halo 3 --ties 8 --max_empty 8 \
-  --top 100 --threads 20 --print_cmd > rf_46.out 2>&1
+# 2026-12-22: reflow, new deep cores for the same complete boards (top 6 rows freed), then the diver finishes the unfilled twins.
+bin/E555_reflow data/seed_Edge5.txt best46.csv rf_cores.csv --clue_center --holes top:6 --core 3 --time_limit 60 --max_empty 16 \
+  --twins_out rf_twins.csv --threads 20 --print_cmd > rf_cores.out 2>&1
+bin/E555_diver data/seed_Edge5.txt rf_twins.csv rf_twins_dived.csv --end_dive 20000 --end_polish 20000 --emit_score 455 \
+  --threads 20 --print_cmd > rf_twins_dived.out 2>&1
 
-# 2026-12-22: reflow, empty cells that touch each other: sliding windows of whole columns (--columns, ~14 empty cells in ~6 groups) and --join_holes (0.35: ~13-14 empty cells in ~7 groups) on the same partials; the diver then shows which finishes best.
-bin/E555_reflow data/seed_Edge5.txt my_partials.csv rf_slide.csv --clue_center --columns --time_limit 30 --ties 4 --top 50 \
+# 2026-12-22: reflow with sliding columns from the bottom and the top, for empty cells that touch each other.
+bin/E555_reflow data/seed_Edge5.txt my_partials.csv rf_slide.csv --clue_center --columns --sides b,t --time_limit 30 --top 50 \
   --threads 20 --print_cmd > rf_slide.out 2>&1
-bin/E555_reflow data/seed_Edge5.txt my_partials.csv rf_join.csv --clue_center --join_holes 0.35 --time_limit 30 --ties 4 --top 50 \
-  --threads 20 --print_cmd > rf_join.out 2>&1
-for f in rf_slide rf_join; do bin/E555_diver data/seed_Edge5.txt $f.csv ${f}_dived.csv --end_dive 20000 --end_polish 20000 \
-  --emit_score 455 --threads 20 | grep "scores written"; done
-
-# 2026-12-22: reflow with holes: new cores for boards that are already filled or complete (top 6 rows freed, --core 3); the unfilled twins go to the diver, which finishes them better than the filled boards.
-bin/E555_reflow data/seed_Edge5.txt rf_partials_top.csv rf_holes.csv --clue_center --holes top:6 --core 3 --time_limit 60 \
-  --max_empty 16 --twins_out rf_holes_twins.csv --threads 20 --print_cmd > rf_holes.out 2>&1
-bin/E555_diver data/seed_Edge5.txt rf_holes_twins.csv rf_holes_dived.csv --end_dive 20000 --end_polish 20000 --emit_score 455 \
-  --threads 20 --print_cmd > rf_holes_dived.out 2>&1
-
-# 2026-12-22: reflow with only the cells of a mask file free, every other piece stays: other fills of the same core.
-bin/E555_reflow data/seed_Edge5.txt rf_partials_top.csv rf_mask.csv --clue_center --holes data/holes_open_border_TR.csv --holes_only \
-  --time_limit 60 --max_empty 12 --top 50 --threads 20 --print_cmd > rf_mask.out 2>&1

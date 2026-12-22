@@ -3,19 +3,15 @@
 #
 #   bash examples/12_reflow_quickstart.sh
 #   bash examples/12_reflow_quickstart.sh BOARDS=beam_out/beam_completions_random_11.csv
-#   bash examples/12_reflow_quickstart.sh BOARDS=best.csv TIME_LIMIT=600 THREADS=20   # few, promising boards
-#   bash examples/12_reflow_quickstart.sh BOARDS=many.csv TIME_LIMIT=auto WALL_TIME=28800
-#   bash examples/12_reflow_quickstart.sh TWIN_COLUMNS=6,7,8 SIDES=l,r MAX_EMPTY=10
-#   bash examples/12_reflow_quickstart.sh SLIDE=1     # empty cells that touch each other
-#   bash examples/12_reflow_quickstart.sh HOLES="top:5 data/holes_open_border_TR.csv" MAX_EMPTY=12
+#   bash examples/12_reflow_quickstart.sh BOARDS=best.csv TIME_LIMIT=600 THREADS=20
+#   bash examples/12_reflow_quickstart.sh BOARDS=best.csv HOLES=top:6 CORE=3   # another deep core
+#   bash examples/12_reflow_quickstart.sh BOARDS=best.csv SLIDE=1      # empty cells that touch
 #
-# The reflow tool takes partial boards with one open region (some 40-60 empty
-# cells) and places as many pieces as it can without a single broken edge. It
-# also re-tiles groups of whole columns and rows down to the frame, with their
-# own and the unplaced pieces: each re-tiling is the same partial board with a
-# different core (a twin), and it is filled too. TIES different boards per
-# input are written, plus the best fill of every twin; <OUT>_top.csv holds the
-# best TOP boards of the run. What the stages do: PROJECT_E555.md 9.6.
+# The reflow tool takes partial boards (some 40-60 empty cells in one region) and
+# places as many pieces as it can without a break. It also looks for twins: the
+# same board with whole columns or rows of its core tiled by other pieces. TIES
+# fills per board are written, plus the best fill of every twin; <OUT>_top.csv
+# holds the best TOP boards of the run. What to use when: PROJECT_E555.md 9.6.
 set -euo pipefail
 
 # ---- settings: edit here, or pass NAME=value on the command line ------------
@@ -32,8 +28,9 @@ TOP=20                  # best boards of the run, in <OUT>_top.csv; 0 = off
 HOLES=                  # pieces to free as well: mask files (data/holes_*.csv), top:K,
                         # bottom:K, left:K, right:K, box:R0-R1,C0-C1; spaces between them
 HOLES_ONLY=0            # 1 = no other placed piece moves
+CORE=1                  # twins change a cell at least so far from every empty cell; 3 with HOLES
 SLIDE=0                 # 1 = fill with sliding windows of whole columns (--columns):
-                        # more empty cells (13-14), but touching, in few groups
+                        # more empty cells, but touching
 JOIN_HOLES=             # 0.25 to 0.4: accept more empty cells when they touch; empty = off
 TWIN_COLUMNS=           # widths of the groups re-tiled, e.g. 6,7,8; empty = 4 to 12
 SIDES=auto              # sides the groups (and the sliding columns) start from: b,l,t,r
@@ -63,5 +60,5 @@ for h in $HOLES; do OPT+=(--holes "$h"); done
 [ "$CLUE_CENTER" = 1 ]    && OPT+=(--clue_center)
 
 bin/E555_reflow "$SEED" "$BOARDS" "$OUT" --time_limit "$TIME_LIMIT" --wall_time "$WALL_TIME" \
-    --ties "$TIES" --top "$TOP" --sides "$SIDES" --num_rows "$NUM_ROWS" "${OPT[@]}" \
+    --ties "$TIES" --top "$TOP" --sides "$SIDES" --core "$CORE" --num_rows "$NUM_ROWS" "${OPT[@]}" \
     --threads "$THREADS" --rng_seed "$RNG_SEED" --print_cmd

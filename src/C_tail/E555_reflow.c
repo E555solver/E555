@@ -1,57 +1,74 @@
 /*
- * E555_reflow.c -- place as many pieces as possible with no breaks, and turn
- * one partial board into several different ones.
+ * E555_reflow.c -- places as many pieces as possible on partial boards, with no
+ * breaks, and turns one board into several different ones.
  *
  *   E555_reflow seed.txt boards.csv output.csv [options]
  *
- * INPUT. Any board CSV: the last 512 fields of a row are pos[256] and rot[256]
- * (999 = unplaced), a leading field is the board's id, '#' and '%' lines are
- * comments. Made for long beamer runs: boards with some 40-60 empty cells in
- * one region (top rows, left columns, sideburns, centre block, right side).
- * A broken board is accepted: the fewest pieces (greedily) that carry its
- * breaks are lifted first. --holes frees the pieces of chosen cells: every
- * other try starts with them in place, the rest without them, so the result is
- * never worse than the board as read; twins are searched without them. With
- * --holes_only no other piece moves.
+ * It works in two ways. The FILL places pieces in and around the empty cells.
+ * The TWIN search changes the core: a twin is the same partial board with a
+ * group of whole columns or rows tiled by other pieces. Twins are filled too.
  *
- * PER BOARD
- *   fill    Separate tries of a few seconds. A try walks: it lifts a small
- *           window (6-9 cells) at an empty cell, refills it exactly with the
- *           lifted and the unplaced pieces, and keeps a refill with the fewest
- *           empty cells, chosen at random among equals; now and then it accepts
- *           one empty cell more. Sides always match, so every state is a legal
- *           board with holes. --halo layers of placed cells around the empty
- *           region may move too, and each try starts from a random set of the
- *           board's small core swaps (1-3 placed pieces that unplaced ones can
- *           replace). --join_holes lets it leave a cell more empty when the
- *           empty cells then share more edges.
- *   columns (--columns, instead of the fill) Windows of a few whole columns
- *           slide across the board, on the sides given by --sides. Each one is
- *           emptied from its side up to the first empty cells and refilled by
- *           an exact search; the empty cells of a column stay one run at its
- *           end. A refill with as many pieces is accepted too, so the board
- *           keeps moving.
- *   twins   A twin is the same partial board with a different core: a block of
- *           whole lines (--twin_columns; rows from the left or right side) from the
- *           frame up to the empty region, re-tiled completely, no break, with
- *           its own and the unplaced pieces. The search is an exact depth-first
- *           one in random order. Blocks that fit in the time are searched to
- *           the end (done); the wide rest gets random starts (sampled).
- *   race    The board and its twins share the time left: every one gets a
- *           try, the better half goes on, until one is left.
- *   check   Every group of 1..--check_columns whole columns or rows of the best
- *           board is lifted, and all ways to place one more piece are searched.
- *   output  the best --ties different fills of the board, the best fill of
- *           every twin; never less than the board itself.
+ * INPUT. Any board CSV: the last 512 fields of a row are pos[256] and rot[256]
+ * (999 = unplaced), the first field is the board's id, '#' and '%' lines are
+ * comments. Meant for boards with one open region of some 40-60 cells. On a
+ * board with breaks, the pieces that carry them are lifted first, those with
+ * the most breaks first, until at most --breaks (default 0) are left.
+ *
+ * STEPS for each board (run_item). The fill has the first third of the time,
+ * the twin search the second, filling the twins the rest; the last tenth is
+ * kept for the check.
+ *
+ *   1. Fill, one of two:
+ *      small windows (default, src_try). Lift 6-9 cells at an empty cell,
+ *        search all refills with the lifted and the unplaced pieces, and keep
+ *        one with the fewest empty cells, at random among equals. Now and then
+ *        one empty cell more is accepted. Every state is a legal board without
+ *        breaks. --halo layers of placed cells around the empty ones may move.
+ *        --join_holes lets more cells stay empty when they share edges.
+ *      sliding columns (--columns, slide_try). A window of --strip_width whole
+ *        columns sweeps across the board. The ends of its columns are lifted
+ *        and refilled by an exact search; the empty cells of a column stay
+ *        together at its end. Each sweep draws its side from --sides, so the
+ *        columns grow from every side named there.
+ *      Both run in tries of a few seconds. Each try starts from the input
+ *      board, all but the first with a random set of small swaps applied (1-3
+ *      placed pieces that unplaced ones can replace; off with --no_swaps).
+ *   2. Twins (find_twins). Every group of --twin_columns neighbouring columns is
+ *      taken from the frame up to its first empty cells and tiled completely,
+ *      with its own and the unplaced pieces. All four sides are done; seen from
+ *      the left and right, a group is rows. Small groups are searched to the
+ *      end, shortest first. Wide ones are sampled from random starts, those
+ *      that gave most twins per second first. --core D keeps only twins that
+ *      change a cell at least D steps from every empty cell.
+ *   3. The board and its twins are filled in rounds; the better half goes on
+ *      until one is left.
+ *   4. Last check (group_pass). Every group of 1..--check_columns whole columns
+ *      or rows of the best board is lifted, and all ways to place one more
+ *      piece are searched. Off with --columns: it scatters the empty cells.
+ *
+ * HOLES. --holes frees the pieces of chosen cells (a 0/1 mask file, top:K,
+ * left:K, box:..). Every other try starts with them in place, so a board never
+ * ends with more empty cells than it had; the other tries and the twin search
+ * start without them. Shorter columns and more unplaced pieces give more
+ * twins: --holes top:6 --core 3 is a good start for a new core. --holes_only
+ * keeps every other piece where it is.
  *
  * ORDER OF BOARDS. Fewest empty cells, then fewest breaks, then the highest
- * closing score: the score of the full board if every empty cell took a leftover
- * piece, chosen together for the most matches (the best possible when no two
- * empty cells touch).
+ * closing score: the score once every empty cell takes a leftover piece, chosen
+ * together for the most matches (the best possible when no two empty cells
+ * touch).
  *
- * REPEATABILITY. Each board has its own random streams, keyed by the board and
+ * OUTPUT. Up to --ties fills per board, at least --min_diff cells apart, and the
+ * best fill of every twin; at least one row for every board searched, unless
+ * --max_empty or --dedup_diff drops it. --top N also writes the best N of the
+ * run, --twins_out the twins unfilled (the diver finishes those better).
+ *
+ * REPEATABILITY. Each board has its own random numbers, keyed by the board and
  * --rng_seed. With --nodes the work is counted, not timed, and the output does
  * not depend on --threads or on the machine.
+ *
+ * In the code a group of columns is a Block, a board or twin being filled a Src,
+ * and a finished fill a Cand. PROJECT_E555.md 9.6 says what to use when.
  */
 #define _GNU_SOURCE
 #include <errno.h>
@@ -75,7 +92,7 @@
 #define ANY          NUM_COLORS_TOTAL   /* a side with nothing to match */
 #define NCOL         (NUM_COLORS_TOTAL + 1)
 
-/* Tuning of the fill walk (measured: PROJECT_E555.md 9.6). */
+/* Tuning of the fill (measured). */
 #define GR_MAX       64                 /* cells of a group of whole columns */
 #define FL_CAP       20000              /* nodes of one window refill */
 #define FL_TIES      4                  /* equal refills seen before choosing */
@@ -1390,7 +1407,7 @@ static bool slide_window(Slide *s, int k, int c0, int W, int depth, int slack) {
 
 /* Without --sides the columns grow from the two sides that face each other
    across the short way of the empty region. Its empty cells then stay in few
-   groups; all four sides leave as many, scattered (PROJECT_E555.md 9.6). */
+   groups; all four sides leave as many, scattered. */
 static const char *slide_sides(const int16_t *g) {
     bool col[PUZZLE_SIDE] = { false }, row[PUZZLE_SIDE] = { false };
     int n = 0;
@@ -2391,8 +2408,8 @@ static void usage(const char *a0) {
         "  --holes SPEC        free the pieces of these cells too: a 16x16 0/1 mask file\n"
         "                      (first data line = row 0, data/holes_*.csv), top:K,\n"
         "                      bottom:K, left:K, right:K (K rows or columns) or\n"
-        "                      box:R0-R1,C0-C1. Repeat it to free more cells. Never worse\n"
-        "                      than the board as read\n"
+        "                      box:R0-R1,C0-C1. Repeat it to free more cells. For a new\n"
+        "                      core: --holes top:6 --core 3\n"
         "  --holes_only        no other piece moves (but those with breaks): no --halo,\n"
         "                      core swaps, twins or --check_columns\n"
         "  --halo N            also reopen the N layers of placed cells around the empty\n"
@@ -2402,7 +2419,7 @@ static void usage(const char *a0) {
         "                      --wall_time equally over the boards)\n"
         "  --nodes N           counted work per board instead of time: same output on any\n"
         "                      machine and thread count (about 5e7 a second)\n"
-        "  --copies K          independent searches per board, blocks dealt among them\n"
+        "  --copies K          independent searches per board, twin groups dealt among them\n"
         "                      (default: threads / boards, at least 1)\n"
         "  --breaks N          allow up to N breaks a board where they place more pieces\n"
         "                      (default 0)\n"
@@ -2420,8 +2437,9 @@ static void usage(const char *a0) {
         "                      cells of a column stay one run. With a list, only windows\n"
         "                      starting at those columns (rows for the sides l and r)\n"
         "  --strip_width LIST  columns of a window, 1..8 (default 2,3,4)\n"
-        "  --sides auto|LIST   sides the columns grow from: b,l,t,r (default auto = b,t\n"
-        "                      when the empty region is wider than high, else l,r)\n"
+        "  --sides auto|LIST   sides the columns grow from, b,l,t,r: each sweep takes one at\n"
+        "                      random (default auto = b,t when the empty region is wider\n"
+        "                      than high, else l,r)\n"
         "Twins (the same board with a different core)\n"
         "  --no_twins          fill only\n"
         "  --twin_columns LIST re-tile groups of so many neighbouring columns (rows, from\n"
@@ -2450,7 +2468,7 @@ static void usage(const char *a0) {
         "  --wall_time S       stop the run after S seconds (default 0 = never)\n"
         "  --rng_seed S        (default 1)\n"
         "  --print_cmd         print the full command first\n"
-        "  --verbose           one line per block searched\n", a0);
+        "  --verbose           one line per twin group searched\n", a0);
 }
 
 static void print_sides(void) {
