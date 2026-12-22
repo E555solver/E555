@@ -308,7 +308,9 @@ bash examples/12_reflow_quickstart.sh BOARDS=many.csv TIME_LIMIT=auto WALL_TIME=
 | `TIES` | 4 | different fills per board; the best fill of every twin is written besides |
 | `MAX_EMPTY` | none | write only boards with at most this many empty cells |
 | `TOP` | 20 | the best boards of the run, best first, in `<OUT>_top.csv` |
-| `COLUMNS_LIST`, `SIDES` | 4 to 12, `auto` | widths of the groups of columns (or rows) re-tiled, and the sides they stand on |
+| `SLIDE` | 0 | 1 fills with sliding windows of whole columns: more empty cells, touching, in few groups |
+| `JOIN_HOLES` | off | 0.25 to 0.4 accepts more empty cells when they touch |
+| `TWIN_COLUMNS`, `SIDES` | 4 to 12, `auto` | widths of the groups of columns (or rows) re-tiled, and the sides they stand on |
 | `CLUE_CENTER` | 0 | 1 keeps the centre clue on its cell |
 
 The output feeds any other tool: the diver, the backtracker and the ender close

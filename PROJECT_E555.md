@@ -3416,8 +3416,12 @@ is accepted: the pieces that carry them are lifted first (greedily, few).
    (some 300,000 windows a second). Now and then it accepts one empty cell more.
    The two layers of placed cells around the open region may move too
    (`--halo 2`), and each try starts from a random set of the board's small core
-   swaps (1-3 placed pieces that unplaced ones can replace).
-2. **Twins** (`--columns`, `--sides`). A twin is the same partial board with a
+   swaps (1-3 placed pieces that unplaced ones can replace). `--join_holes X`
+   looks for empty cells that touch: each edge two of them share (or one has on
+   the frame) counts as X empty cells less, so the board may keep more of them.
+   `--columns` replaces the small windows by **sliding windows of whole
+   columns**, below.
+2. **Twins** (`--twin_columns`, `--sides`). A twin is the same partial board with a
    different core: a group of 4 to 12 neighbouring columns, or rows from the
    left and right sides, taken from the frame up to the open region and re-tiled
    completely, with no break, by its own and the unplaced pieces. Every group is
@@ -3429,11 +3433,27 @@ is accepted: the pieces that carry them are lifted first (greedily, few).
 4. **Last check** (`--check_columns N`). Every group of 1 to N whole columns or
    rows of the best board is lifted, and all ways to place one more piece are
    searched. `checked=44/44` proves that no such group can hold another piece.
+   Off by default with `--columns`: it gains 1-2 pieces a board but scatters the
+   empty cells.
+
+**`--columns [a,b,..]`.** A window of `--strip_width` columns (at random 2, 3 or 4)
+sweeps across the board. Each time its columns are emptied from their side of the
+board up to their first empty cells (mostly only the last 1-5 pieces of a column,
+one time in ten all of them) and refilled by an exact search with those and the
+unplaced pieces; the empty cells of a column stay one run at its end. Unlike the
+roundhouse's `--columns` (7.6), it accepts a refill with as many pieces, a column
+may end lower when another gains, and it restarts every 2 s from the input board
+until the time is over. `--sides` picks the sides the columns grow from; `auto`
+takes the two that face each other across the short way of the empty region (`b,t`
+when it is wider than high). A list allows only windows that start at those
+columns of the board (at those rows for the sides l and r). The roundhouse's
+`--reflow` is `--twin_columns` here.
 
 **Boards are ranked** by fewest empty cells, fewest breaks, then the highest
 *closing score*: the score of the full board if every empty cell took a leftover
 piece, chosen together for the most matches (the best possible when no two empty
-cells touch).
+cells touch). `--join_holes` ranks by its own count of empty cells. The log gives
+the `groups` of touching empty cells and the edges `joined` inside them.
 
 **Output.** `--ties` fills per board, which differ in at least `--min_diff`
 cells, plus the best fill of **every** twin. Every searched board leaves at
@@ -3460,10 +3480,13 @@ machine and at any thread count.
 | `--breaks N` | 0 | allow up to N breaks a board where they place more pieces (an empty cell costs 3 breaks) |
 | `--halo N` | 2 | layers of placed cells around the empty ones that may move |
 | `--no_swaps` | off | tries start from the board as it is |
-| `--check_columns N` | 3 | the last check, groups of 1..N columns or rows (0 = off, at most 4) |
+| `--join_holes X` | 0 | an edge shared by two empty cells counts as X empty cells less, 0..0.4 |
+| `--columns [a,b,..]` | off | fill with sliding windows of whole columns; the list: only windows starting there |
+| `--strip_width LIST` | 2,3,4 | columns of a sliding window (1..8) |
+| `--check_columns N` | 3; 0 with `--columns` | the last check, groups of 1..N columns or rows (0 = off, at most 4) |
 | `--no_twins` | off | fill only |
-| `--columns LIST` | 4 to 12 | widths of the groups re-tiled (1..16) |
-| `--sides LIST` | auto = all | sides the groups' columns stand on: `b,l,t,r` |
+| `--twin_columns LIST` | 4 to 12 | widths of the groups re-tiled (1..16) |
+| `--sides LIST` | auto | sides the twins' groups stand on (auto = all four) and the sliding columns grow from: `b,l,t,r` |
 | `--core D` | 1 | a twin changes a cell at least D steps from every empty cell |
 | `--max_twins N` | 4 per second, at least 20 | twins kept and filled per board and copy |
 | `--twins_out FILE` | -- | the twins, unfilled |
@@ -3494,6 +3517,27 @@ break, no piece twice).
   empty cells, sideburns 40 -> 9.9, row 11 plus 2 left columns 51 -> 10.3, a
   centre block 47 -> 10.7, plain row 11 64 -> 10.8, an unlocked right side
   81 -> 12.5.
+- **Empty cells that touch.** The same 40 boards, 6 s each, fill only; then the diver
+  finishes the 4 boards written per input (`--end_dive 20000 --end_polish 20000`):
+
+| options | empty cells | groups | shared edges | final score |
+|---|---|---|---|---|
+| (default) | 9.8 | 9.3 | 0.5 | 458.3 |
+| `--join_holes 0.25` | 10.2 | 8.3 | 1.9 | 457.7 |
+| `--join_holes 0.35` | 13.5 | 6.7 | 7.1 | 456.6 |
+| `--join_holes 0.4` | 19.4 | 4.5 | 18.1 | 456.9 |
+| `--columns` | 14.0 | 6.1 | 7.9 | 455.9 |
+| `--columns --sides b,l,t,r` | 13.5 | 10.7 | 2.8 | 452.5 |
+
+  With as many empty cells, joined ones finish better: 3.4 points between the last
+  two rows, about 1 point per shared edge on boards with 11 empty cells. But a
+  joined board needs more empty cells, about 2 points each, which costs more than
+  the joined edges give back: every row ends below the default.
+  Neither a pull of the empty cells toward one point nor choosing joined refills
+  among equals joined them without that price.
+  On the 171 complete 462-465 boards that hold the centre clue, 4 s each,
+  `--join_holes 0.35` and the diver mostly lead back to the input: 28 new boards
+  at 464-465 against 38 without it, none at 466.
 - **Complete boards are the best input.** All 185 boards at 462-465 of
   `data/best_463.csv`, `best_464.csv`, `best_465.csv` and `board_example_462.csv`,
   20 s each: lifting the pieces that carry the breaks leaves 11.6 empty cells, the

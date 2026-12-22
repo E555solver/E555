@@ -140,3 +140,11 @@ bin/E555_reflow data/seed_Edge5.txt rf_sel.csv rf_best.csv --clue_center --time_
 cat data/best_46?.csv | grep -v '^[#%]' > best46.csv
 bin/E555_reflow data/seed_Edge5.txt best46.csv rf_46.csv --clue_center --time_limit 600 --halo 3 --ties 8 --max_empty 8 \
   --top 100 --threads 20 --print_cmd > rf_46.out 2>&1
+
+# 2026-12-22: reflow, empty cells that touch each other: sliding windows of whole columns (--columns, ~14 empty cells in ~6 groups) and --join_holes (0.35: ~13-14 empty cells in ~7 groups) on the same partials; the diver then shows which finishes best.
+bin/E555_reflow data/seed_Edge5.txt my_partials.csv rf_slide.csv --clue_center --columns --time_limit 30 --ties 4 --top 50 \
+  --threads 20 --print_cmd > rf_slide.out 2>&1
+bin/E555_reflow data/seed_Edge5.txt my_partials.csv rf_join.csv --clue_center --join_holes 0.35 --time_limit 30 --ties 4 --top 50 \
+  --threads 20 --print_cmd > rf_join.out 2>&1
+for f in rf_slide rf_join; do bin/E555_diver data/seed_Edge5.txt $f.csv ${f}_dived.csv --end_dive 20000 --end_polish 20000 \
+  --emit_score 455 --threads 20 | grep "scores written"; done

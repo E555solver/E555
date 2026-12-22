@@ -5,7 +5,8 @@
 #   bash examples/12_reflow_quickstart.sh BOARDS=beam_out/beam_completions_random_11.csv
 #   bash examples/12_reflow_quickstart.sh BOARDS=best.csv TIME_LIMIT=600 THREADS=20   # few, promising boards
 #   bash examples/12_reflow_quickstart.sh BOARDS=many.csv TIME_LIMIT=auto WALL_TIME=28800
-#   bash examples/12_reflow_quickstart.sh COLUMNS_LIST=6,7,8 SIDES=l,r MAX_EMPTY=10
+#   bash examples/12_reflow_quickstart.sh TWIN_COLUMNS=6,7,8 SIDES=l,r MAX_EMPTY=10
+#   bash examples/12_reflow_quickstart.sh SLIDE=1     # empty cells that touch each other
 #
 # The reflow tool takes partial boards with one open region (some 40-60 empty
 # cells) and places as many pieces as it can without a single broken edge. It
@@ -27,8 +28,11 @@ WALL_TIME=0             # seconds for the whole run; 0 = no limit
 TIES=4                  # different fills written per board
 MAX_EMPTY=              # write only boards with at most this many empty cells; empty = all
 TOP=20                  # best boards of the run, in <OUT>_top.csv; 0 = off
-COLUMNS_LIST=           # widths of the groups re-tiled, e.g. 6,7,8; empty = 4 to 12
-SIDES=auto              # sides the groups start from: b,l,t,r; auto = all
+SLIDE=0                 # 1 = fill with sliding windows of whole columns (--columns):
+                        # more empty cells (13-14), but touching, in few groups
+JOIN_HOLES=             # 0.25 to 0.4: accept more empty cells when they touch; empty = off
+TWIN_COLUMNS=           # widths of the groups re-tiled, e.g. 6,7,8; empty = 4 to 12
+SIDES=auto              # sides the groups (and the sliding columns) start from: b,l,t,r
 CLUE_CENTER=0           # 1 = the centre clue piece stays on its cell
 NUM_ROWS=0              # boards read; 0 = all
 THREADS=8
@@ -47,7 +51,9 @@ cd "$REPO"
 
 OPT=()
 [ -n "$MAX_EMPTY" ]       && OPT+=(--max_empty "$MAX_EMPTY")
-[ -n "$COLUMNS_LIST" ]    && OPT+=(--columns "$COLUMNS_LIST")
+[ "$SLIDE" = 1 ]          && OPT+=(--columns)
+[ -n "$JOIN_HOLES" ]      && OPT+=(--join_holes "$JOIN_HOLES")
+[ -n "$TWIN_COLUMNS" ]    && OPT+=(--twin_columns "$TWIN_COLUMNS")
 [ "$CLUE_CENTER" = 1 ]    && OPT+=(--clue_center)
 
 bin/E555_reflow "$SEED" "$BOARDS" "$OUT" --time_limit "$TIME_LIMIT" --wall_time "$WALL_TIME" \

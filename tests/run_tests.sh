@@ -123,7 +123,7 @@ ALL_STEPS=(
     "diver|core|diver|E555_diver finishes held boards: identical at 1 and 4 threads, scores recount, placed cells untouched"
     "diver_reopen|extra|diver|E555_diver --reopen: never worse, one row per board, only the band changes; scrambled top rows come back 480/480; copies differ"
     "diver_prepare|extra|diver|E555_diver --holes/--pin_clue/--stop_row: lifted rows rebuilt with zero breaks, kept rows untouched, thread-independent; clue conflicts dropped; --prefix ids frame"
-    "reflow|extra|reflow|E555_reflow fills lifted regions back to 480/480 and finds a known second core; no breaks, repeats searched once, identical at 1 and 4 threads"
+    "reflow|extra|reflow|E555_reflow fills lifted regions back to 480/480 and finds a known second core; --columns keeps one run of holes a column; no breaks, repeats searched once, identical at 1 and 4 threads"
     "whirlpool_lap|extra|backtracker,finalizer,tools|one whirlpool lap: turn, re-cut rows 0..5, re-grow to row 11"
     "clue_orient|extra|finalizer|a band carrying no clue is searched at all four orientations"
     "band_with_frame|extra|backtracker,finalizer|--with_frame carries all 60 frame cells, so the finalizer fixes the sides"
@@ -3301,7 +3301,8 @@ EOF
 # columns lifted comes back complete. A real 464 cut to rows 0-10 plus columns
 # 0-5 has a known second core in those six columns (93 cells differ): the search
 # of 6-wide groups must find it and run that group to the end; the same board
-# repeated or turned is searched once. Every row is recounted: legal seats, no
+# repeated or turned is searched once. --columns must fill half of its empty
+# cells and leave the rest of each column in one run. Every row is recounted: legal seats, no
 # piece twice, no break. --nodes makes 1 and 4 threads write the same bytes.
 step_reflow() {
     python3 - "$OUT" <<'EOF' || fail "could not build the reflow fixtures"
@@ -3332,13 +3333,21 @@ EOF
             --nodes 50000000 --threads $th --rng_seed 3 > "$OUT/rfl_synth_$th.log" \
             || fail "E555_reflow failed on the synthetic boards"
         bin/E555_reflow data/seed_Edge5.txt "$OUT/rfl_real.csv" "$OUT/rfl_real_$th.csv" \
-            --clue_center --columns 6 --sides b --nodes 50000000 --copies 2 --threads $th \
+            --clue_center --twin_columns 6 --sides b --nodes 50000000 --copies 2 --threads $th \
             --twins_out "$OUT/rfl_twins_$th.csv" --verbose > "$OUT/rfl_real_$th.log" \
             || fail "E555_reflow failed on the cut 464"
+        bin/E555_reflow data/seed_Edge5.txt "$OUT/rfl_real.csv" "$OUT/rfl_slide_$th.csv" --columns \
+            --clue_center --no_twins --nodes 50000000 --copies 2 --threads $th > "$OUT/rfl_slide_$th.log" \
+            || fail "E555_reflow --columns failed on the cut 464"
+        bin/E555_reflow data/seed_Edge5.txt "$OUT/rfl_real.csv" "$OUT/rfl_join_$th.csv" --join_holes 0.35 \
+            --clue_center --no_twins --nodes 50000000 --copies 2 --threads $th > "$OUT/rfl_join_$th.log" \
+            || fail "E555_reflow --join_holes failed on the cut 464"
     done
     cmp "$OUT/rfl_synth_1.csv" "$OUT/rfl_synth_4.csv" || fail "synthetic boards: 1 and 4 threads differ"
     cmp "$OUT/rfl_real_1.csv" "$OUT/rfl_real_4.csv" || fail "cut 464: 1 and 4 threads differ"
     cmp "$OUT/rfl_twins_1.csv" "$OUT/rfl_twins_4.csv" || fail "--twins_out: 1 and 4 threads differ"
+    cmp "$OUT/rfl_slide_1.csv" "$OUT/rfl_slide_4.csv" || fail "--columns: 1 and 4 threads differ"
+    cmp "$OUT/rfl_join_1.csv" "$OUT/rfl_join_4.csv" || fail "--join_holes: 1 and 4 threads differ"
     python3 - "$OUT" <<'EOF' || exit 1
 import sys
 out = sys.argv[1]
@@ -3381,6 +3390,13 @@ apart = [sum(base[x] != g.get(x) for x in base)
 if 93 not in apart: sys.exit("!!! the known second core (93 cells) was not found: %s" % apart)
 if not any("side=b lines=0-5" in l and "done=1" in l for l in open(out + "/rfl_real_1.log")):
     sys.exit("!!! columns 0-5 were not searched to the end")
+base_open = 256 - len(base)
+for g in (g for n, g in load(out + "/rfl_slide_1.csv", "data/seed_Edge5.txt")):
+    if 256 - len(g) > base_open // 2: sys.exit("!!! --columns left %d of %d cells empty" % (256 - len(g), base_open))
+    for c in range(16):                         # one run of empty cells a column
+        rows = [r for r in range(16) if r * 16 + c not in g]
+        if rows and rows[-1] - rows[0] >= len(rows): sys.exit("!!! --columns: column %d has two holes" % c)
+load(out + "/rfl_join_1.csv", "data/seed_Edge5.txt")
 print("ok: 480/480 twice; the second core found; %d legal rows without a break, best %d empty; "
       "1 and 4 threads agree" % (len(synth) + len(real), min(256 - len(g) for n, g in real)))
 EOF

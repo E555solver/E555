@@ -20,9 +20,16 @@
  *           board with holes. --halo layers of placed cells around the empty
  *           region may move too, and each try starts from a random set of the
  *           board's small core swaps (1-3 placed pieces that unplaced ones can
- *           replace).
+ *           replace). --join_holes lets it leave a cell more empty when the
+ *           empty cells then share more edges.
+ *   columns (--columns, instead of the fill) Windows of a few whole columns
+ *           slide across the board, on the sides given by --sides. Each one is
+ *           emptied from its side up to the first empty cells and refilled by
+ *           an exact search; the empty cells of a column stay one run at its
+ *           end. A refill with as many pieces is accepted too, so the board
+ *           keeps moving.
  *   twins   A twin is the same partial board with a different core: a block of
- *           whole lines (--columns; rows from the left or right side) from the
+ *           whole lines (--twin_columns; rows from the left or right side) from the
  *           frame up to the empty region, re-tiled completely, no break, with
  *           its own and the unplaced pieces. The search is an exact depth-first
  *           one in random order. Blocks that fit in the time are searched to
@@ -74,6 +81,15 @@
 #define FL_BACK      3                  /* ... while within this many of the best */
 #define FL_TRY_SEC   4.0                /* one try */
 #define FL_BRK_COST  3                  /* --breaks: an empty cell costs 3 breaks */
+#define JN_TIES      2                  /* --join_holes: equal refills seen, */
+#define JN_WORSE     0.02               /* chance to allow a worse one, */
+#define JN_SLACK     133                /* by at most so many hundredths of a cell */
+#define SL_MAX_W     8                  /* --columns: columns of a window, at most */
+#define SL_CAP       2000               /* nodes of one window */
+#define SL_TIES      4
+#define SL_DEPTH     5                  /* most windows free at most so many pieces a */
+#define SL_FULL      0.1                /* column, this share of them all */
+#define SL_TRY_SEC   2.0
 #ifndef RF_FILL_SHARE
 #define RF_FILL_SHARE (1.0 / 3)       /* of a board's time: fills first, */
 #define RF_BLOCK_SHARE (2.0 / 3)      /* the blocks up to here, the race, */
@@ -88,6 +104,7 @@
 #define RF_WORK_SEC  5e7                /* --nodes: work counted as one second */
 #define RF_WORK_GROUP 5
 #define RF_WORK_FILL 20                 /* ... of one fill node (a block's: 1) */
+#define RF_WORK_SLIDE 3                 /* ... of a sliding window's */
 
 /* -- Options ---------------------------------------------------------------- */
 static double   o_time      = 30.0;     /* --time_limit S */
@@ -102,10 +119,14 @@ static bool     o_twins     = true;
 static const char *o_twins_out = NULL;
 static int      o_widths[16] = { 4, 5, 6, 7, 8, 9, 10, 11, 12 }, o_nwidths = 9;
 static char     o_sides[8]  = "";       /* "" = auto */
-static int      o_check     = 3;        /* --check_columns N */
+static int      o_check     = -1;       /* --check_columns N; -1 = 3, or 0 with --columns */
 static int      o_core      = 1;
 static int      o_max_twins = 0;        /* 0 = auto */
 static int      o_halo      = 2;
+static int      o_join      = 0;        /* --join_holes, in hundredths of a cell */
+static bool     o_slide     = false;    /* --columns */
+static int      o_starts[64], o_nstarts = 0;    /* its list; none = every column */
+static int      o_strip[SL_MAX_W] = { 2, 3, 4 }, o_nstrip = 3;
 static bool     o_swaps     = true;
 static int      o_breaks    = 0;
 static int      o_dedup     = 2;        /* -1 = no duplicate removal at all */
@@ -164,6 +185,7 @@ static void turns(const int16_t *a, int k, int16_t *b) {
     memcpy(b, a, sizeof t);
     for (; k > 0; k--) { memcpy(t, b, sizeof t); turn(t, b); }
 }
+static inline int side_turns(char c) { return c == 'b' ? 0 : c == 'l' ? 1 : c == 't' ? 2 : 3; }
 static int cell_back(int x, int k) {            /* turned cell -> the input's */
     for (; k > 0; k--) {
         const int r = x / PUZZLE_SIDE, c = x % PUZZLE_SIDE;
@@ -356,7 +378,17 @@ typedef struct { Cand *c; int n, cap; } CandList;
 static inline int64_t cand_key(int empty, int breaks, int close) {
     return (int64_t)empty * 1000000 + breaks * 1000 - close;
 }
-static inline int64_t key_of(const Cand *c) { return cand_key(c->empty, c->breaks, c->close); }
+/* Empty cells, in hundredths under --join_holes: there every joint two of them
+   share, or one has on the frame, counts o_join less. (Of a cell's 4 sides the
+   others are loose joints, counted once.) */
+static inline int cost_of(int empty, int loose) {
+    return o_join ? (100 - 4 * o_join) * empty + o_join * loose : empty;
+}
+#define ALL_JOINTS (2 * PUZZLE_SIDE * (PUZZLE_SIDE - 1))
+static inline int64_t key_part(const Cand *c, int close) {      /* a placed joint is not loose */
+    return cand_key(cost_of(c->empty, ALL_JOINTS - c->score - c->breaks), c->breaks, close);
+}
+static inline int64_t key_of(const Cand *c) { return key_part(c, c->close); }
 
 static int cells_apart(const int16_t *a, const int16_t *b, int most) {
     int n = 0;
@@ -390,6 +422,28 @@ static void cand_make(Cand *c, const int16_t *g) {
     const Count k = count_board(g);
     c->empty = k.empty; c->breaks = k.breaks; c->score = k.score;
     c->close = closing_score(g, k.score);
+}
+
+/* The groups of touching empty cells, and the joints inside them. */
+static int hole_groups(const int16_t *g, int *joined) {
+    bool seen[NC] = { false };
+    int n = 0, queue[NC];
+    *joined = 0;
+    for (int x = 0; x < NC; x++) {
+        if (g[x] >= 0 || seen[x]) continue;
+        int head = 0, tail = 0;
+        queue[tail++] = x; seen[x] = true; n++;
+        while (head < tail) {
+            const int y = queue[head++];
+            for (int d = 0; d < 4; d++) {
+                const int z = cell_at(y, d);
+                if (z < 0 || g[z] >= 0) continue;
+                *joined += d < 2;
+                if (!seen[z]) { seen[z] = true; queue[tail++] = z; }
+            }
+        }
+    }
+    return n;
 }
 
 /* -- Clues ------------------------------------------------------------------ */
@@ -446,6 +500,7 @@ typedef struct {
     int16_t  st[NC];
     uint64_t av[FL_W];                          /* unused pieces */
     int      empty, brk, fixed_brk;             /* brk: breaks touching the region */
+    int      loose;                             /* --join_holes: joints with an empty side */
     uint64_t hash;
     RNG      r;
     /* the window being refilled */
@@ -543,6 +598,12 @@ static void walk_init(Walk *w, const int16_t *g, const bool *open, const Clues *
     int16_t f[NC];
     for (int x = 0; x < NC; x++) f[x] = open[x] ? -1 : g[x];
     w->fixed_brk = count_board(f).breaks;
+    w->loose = 0;
+    for (int i = 0; i < P->n && o_join; i++)
+        for (int d = 0; d < 4 && w->st[i] < 0; d++) {
+            const int j = P->nb[i][d];
+            w->loose += cell_at(P->cell[i], d) >= 0 && !(j >= 0 && j < i && w->st[j] < 0);
+        }
 }
 
 static void walk_board(const Walk *w, const int16_t *g, const bool *open, int16_t *out) {
@@ -576,7 +637,7 @@ static void refill_leaf(Walk *w, int cost) {
     if (cost < w->best) { w->best = cost; w->ties = 0; }
     w->ties++;
     if (below(&w->r, (uint32_t)w->ties) == 0) memcpy(w->bs, w->cur, sizeof w->bs);
-    if (w->ties >= FL_TIES) w->stop = true;
+    if (w->ties >= (o_join ? JN_TIES : FL_TIES)) w->stop = true;
 }
 
 /* The window's cells in order, pieces in random order, an empty cell last.
@@ -615,6 +676,70 @@ static void refill_dfs(Walk *w, int k, int empty, uint32_t dead) {
         w->cur[k] = -1;
         refill_dfs(w, k + 1, empty + 1, dead);
     }
+}
+
+/* --join_holes: the joints that window cell k makes loose, given the window's
+   cells before it. */
+static int loosened(const Walk *w, int k, bool hole) {
+    const int i = w->w[k];
+    int n = 0;
+    for (int d = 0; d < 4; d++) {
+        const int j = w->P.nb[i][d];
+        if (j < 0)              n += hole && w->P.out[i][d] >= 0;
+        else if (w->pos[j] < 0) n += hole && w->st[j] >= 0;
+        else if (w->pos[j] < k) n += hole || w->cur[w->pos[j]] < 0;
+    }
+    return n;
+}
+
+/* The same search for the smallest cost_of. A cell of `dead` has paid for being
+   empty, not yet for its joints. above: the most that the cells left can still
+   gain (an empty cell with 3 or 4 empty neighbours may cost less than nothing). */
+static void refill_dfs_join(Walk *w, int k, int cost, uint32_t dead) {
+    const int hole = 100 - 4 * o_join;
+    if (k == w->m) { if (cost <= w->best) refill_leaf(w, cost); return; }
+    const int above = hole < 0 ? -hole * (w->m - k - 1) : 0;
+    const Prob *P = &w->P;
+    const int i = w->w[k], lo = P->lo[i], span = P->hi[i] - lo;
+    const int empty = cost + o_join * loosened(w, k, true) + (dead >> k & 1 ? 0 : hole);
+    if (!(dead >> k & 1)) {
+        if (++w->nodes > FL_CAP) { w->stop = true; return; }
+        const int full = cost + o_join * loosened(w, k, false);
+        uint64_t D[FL_W];
+        if (full <= w->best + above) domain(w, i, D); else memset(D, 0, sizeof D);
+        const int w0 = (int)below(&w->r, (uint32_t)span), b0 = (int)below(&w->r, 64);
+        for (int q = 0; q <= span && !w->stop; q++) {
+            const int word = lo + (w0 + q) % span;
+            uint64_t x = D[word];
+            if (q == 0) x &= ~0ULL << b0; else if (q == span) x &= ~(~0ULL << b0);
+            for (; x && !w->stop; x &= x - 1) {
+                const int o = word * 64 + __builtin_ctzll(x);
+                w->st[i] = w->cur[k] = (int16_t)o;
+                take(w, o);
+                uint32_t dd = dead;
+                int e = full;
+                for (int d = 0; d < 4; d++) {
+                    const int j = P->nb[i][d];
+                    if (j < 0 || w->pos[j] <= k || (dd >> w->pos[j] & 1)) continue;
+                    uint64_t T[FL_W];
+                    if (!domain(w, j, T)) { dd |= 1u << w->pos[j]; e += hole; }
+                }
+                if (e <= w->best + above) refill_dfs_join(w, k + 1, e, dd);
+                give(w, o);
+                w->st[i] = -1;
+            }
+        }
+    }
+    if (!w->stop && empty <= w->best + above) {
+        w->cur[k] = -1;
+        refill_dfs_join(w, k + 1, empty, dead);
+    }
+}
+
+static int window_loose(const Walk *w) {        /* joints of w->cur with an empty side */
+    int n = 0;
+    for (int k = 0; k < w->m; k++) n += loosened(w, k, w->cur[k] < 0);
+    return n;
 }
 
 /* The same with breaks: pieces in order of their mismatches, the cost
@@ -666,7 +791,7 @@ static void refill_dfs_brk(Walk *w, int k, int empty, int brk) {
 }
 
 /* Lifts the hh x ww window at (r, c) and puts back the best refill found;
-   slack = 1 allows one unit of cost more than before. True if it moved. */
+   slack: how much more it may cost than before. True if it moved. */
 static bool refill(Walk *w, int r, int c, int hh, int ww, int slack) {
     const Prob *P = &w->P;
     const uint32_t ord = below(&w->r, 4);
@@ -684,7 +809,12 @@ static bool refill(Walk *w, int r, int c, int hh, int ww, int slack) {
         }
     if (!m) return false;
     int16_t old[FL_WIN];
-    int empty0 = 0, brk0 = 0;
+    int empty0 = 0, brk0 = 0, loose0 = 0;
+    w->m = m;
+    if (o_join) {
+        for (int k = 0; k < m; k++) w->cur[k] = w->st[w->w[k]];
+        loose0 = window_loose(w);
+    }
     for (int k = 0; k < m; k++) {
         const int i = w->w[k];
         old[k] = w->st[i];
@@ -693,7 +823,7 @@ static bool refill(Walk *w, int r, int c, int hh, int ww, int slack) {
         give(w, old[k]);
         w->st[i] = -1;
     }
-    w->m = m; w->ties = 0; w->nodes = 0; w->stop = false;
+    w->ties = 0; w->nodes = 0; w->stop = false;
     if (o_breaks) {
         w->best = empty0 * FL_BRK_COST + brk0 + slack;
         w->room = o_breaks - w->fixed_brk - (w->brk - brk0);
@@ -703,11 +833,20 @@ static bool refill(Walk *w, int r, int c, int hh, int ww, int slack) {
         int e = 0;
         uint64_t T[FL_W];
         for (int k = 0; k < m; k++) if (!domain(w, w->w[k], T)) { dead |= 1u << k; e++; }
-        w->best = empty0 + slack;
-        if (e <= w->best) refill_dfs(w, 0, e, dead);
+        if (o_join) {
+            w->best = cost_of(empty0, loose0) + slack;
+            refill_dfs_join(w, 0, cost_of(e, 0), dead);
+        } else {
+            w->best = empty0 + slack;
+            if (e <= w->best) refill_dfs(w, 0, e, dead);
+        }
     }
     w->total += w->nodes + 1;
     const int16_t *u = w->ties ? w->bs : old;
+    if (o_join) {
+        memcpy(w->cur, u, (size_t)m * sizeof *u);
+        w->loose += window_loose(w) - loose0;
+    }
     int empty1 = 0, brk1 = 0;
     bool moved = false;
     for (int k = 0; k < m; k++) {
@@ -728,6 +867,10 @@ static bool refill(Walk *w, int r, int c, int hh, int ww, int slack) {
     return moved;
 }
 
+static inline int walk_cost(const Walk *w) {
+    return o_breaks ? w->empty * FL_BRK_COST + w->brk : cost_of(w->empty, w->loose);
+}
+
 /* One window: on a random empty cell mostly, else anywhere in the region. With
    nothing empty (--breaks), on a cell with a break. */
 static bool walk_step(Walk *w, int best_cost) {
@@ -746,9 +889,10 @@ static bool walk_step(Walk *w, int best_cost) {
             }
     }
     if (i < 0) i = (int)below(&w->r, (uint32_t)P->n);
-    const int cost = o_breaks ? w->empty * FL_BRK_COST + w->brk : w->empty;
-    const int slack = cost < best_cost + FL_BACK &&
-                      below(&w->r, 1000000) < (uint32_t)(FL_WORSE * 1e6);
+    const int cost = walk_cost(w);
+    int slack = cost < best_cost + (o_join ? FL_BACK * JN_SLACK : FL_BACK) &&
+                below(&w->r, 1000000) < (uint32_t)((o_join ? JN_WORSE : FL_WORSE) * 1e6);
+    if (o_join && slack) slack += (int)below(&w->r, JN_SLACK);
     return refill(w, P->cell[i] / PUZZLE_SIDE - (int)below(&w->r, (uint32_t)s[0]),
                   P->cell[i] % PUZZLE_SIDE - (int)below(&w->r, (uint32_t)s[1]), s[0], s[1], slack);
 }
@@ -1025,7 +1169,7 @@ static void src_try(Src *s, Walk *w, const Clues *q, Clk *ck, double sec, RNG r,
     walk_init(w, g, open, q, r);
     Cand c;
     if (s->tries == 1) { cand_make(&c, g); cand_add(&s->l, &c); }
-    int best = o_breaks ? w->empty * FL_BRK_COST + w->brk : w->empty;
+    int best = walk_cost(w);
     int64_t mine = INT64_MAX;
     int16_t *bst = b;
     bool have = false;
@@ -1039,12 +1183,12 @@ static void src_try(Src *s, Walk *w, const Clues *q, Clk *ck, double sec, RNG r,
         }
         steps++;
         if (!walk_step(w, best)) continue;
-        const int cost = o_breaks ? w->empty * FL_BRK_COST + w->brk : w->empty;
+        const int cost = walk_cost(w);
         if (cost < best) best = cost;
         const int brk = w->brk + w->fixed_brk;
-        const int64_t k = cand_key(w->empty, brk, 0);
+        const int64_t k = cand_key(cost_of(w->empty, w->loose), brk, 0);
         const Cand *top = s->l.n ? &s->l.c[0] : NULL;
-        if (top && k <= cand_key(top->empty, top->breaks, 0)) {
+        if (top && k <= key_part(top, 0)) {
             uint64_t *z = &seen[w->hash >> 54];
             if (*z != w->hash) {
                 *z = w->hash;
@@ -1059,6 +1203,226 @@ static void src_try(Src *s, Walk *w, const Clues *q, Clk *ck, double sec, RNG r,
             mine = k; have = true;
             walk_board(w, g, open, bst);
         }
+    }
+    if (have) { cand_make(&c, bst); cand_add(&s->l, &c); }
+    fs->steps += steps; fs->tries++; fs->sec += clk(ck) - t0;
+}
+
+/* -- Sliding windows: whole columns grown from a side ------------------------- */
+
+/* Orientations by the kind of cell (which frame sides it touches), the colour
+   below, and the colour beside it (ANY = nothing there): beside = the left in
+   half 0, the right in half 1, for windows searched right to left. */
+static uint16_t *g_sl;
+static uint32_t  g_sl_off[2][16][NUM_COLORS_TOTAL][NCOL + 1];
+static uint8_t   g_sl_cell[4][NC];              /* a cell of the turned board -> the board's */
+
+static inline int sl_kind(int r, int c) {
+    return (r == 0) | (r == PUZZLE_SIDE - 1) << 1 | (c == 0) << 2 | (c == PUZZLE_SIDE - 1) << 3;
+}
+
+static void sl_build(void) {
+    for (int k = 0; k < 4; k++) for (int x = 0; x < NC; x++) g_sl_cell[k][x] = (uint8_t)cell_back(x, k);
+    static const int line[3] = { PUZZLE_SIDE / 2, 0, PUZZLE_SIDE - 1 };
+    for (int fill = 0; fill < 2; fill++) {
+        uint32_t at = 0;
+        for (int u = 0; u < 2 * 9; u++) {
+            const int back = u / 9, r = line[u % 9 / 3], c = line[u % 3];
+            for (int b = 0; b < NUM_COLORS_TOTAL; b++) {
+                uint32_t *off = g_sl_off[back][sl_kind(r, c)][b];
+                for (int l = 0; l < NCOL; l++) {
+                    off[l] = at;
+                    for (int o = 0; o < NC * 4; o++) {
+                        if (g_side[o][2] != b || (l != ANY && g_side[o][back ? 1 : 3] != l) ||
+                            !seats(o, r * PUZZLE_SIDE + c)) continue;
+                        if (fill) g_sl[at] = (uint16_t)o;
+                        at++;
+                    }
+                }
+                off[NCOL] = at;
+            }
+        }
+        if (!fill) g_sl = xmalloc((at + 1) * sizeof *g_sl);
+    }
+}
+
+typedef struct {
+    int16_t  g[NC], need[NC];                   /* the board; the clue a cell must take, or -1 */
+    uint64_t used[4];                           /* pieces on the board, and the clues */
+    int      empty;
+    uint64_t hash;
+    RNG      r;
+    /* the window, on the board turned so that its columns grow upward */
+    int      k, c0, W, rows, best, ties;
+    bool     back, stop, ended[SL_MAX_W];       /* back: rows searched right to left */
+    int      lo[SL_MAX_W], hi[SL_MAX_W];        /* rows of a column that are open */
+    int16_t  a[PUZZLE_SIDE][SL_MAX_W + 2];      /* with the columns beside it; -2 = the frame */
+    int16_t  keep[PUZZLE_SIDE][SL_MAX_W];
+    uint64_t nodes, total;
+} Slide;
+
+static inline int turned(int o, int k) { return o < 0 ? -1 : (o & ~3) | ((o + k) & 3); }
+
+static void slide_leaf(Slide *s, int empty) {
+    if (empty < s->best) { s->best = empty; s->ties = 0; }
+    s->ties++;
+    if (below(&s->r, (uint32_t)s->ties) == 0)
+        for (int j = 0; j < s->W; j++)
+            for (int r = s->lo[j]; r < s->hi[j]; r++) s->keep[r][j] = s->a[r][j + 1];
+    if (s->ties >= SL_TIES) s->stop = true;
+}
+
+/* Row by row, pieces from a random one on, ending the column last: all its
+   cells from there on stay empty. */
+static void slide_dfs(Slide *s, int r, int jj, int empty) {
+    int j;
+    for (;; jj++) {
+        if (jj == s->W) { jj = 0; if (++r >= s->rows) { slide_leaf(s, empty); return; } }
+        j = s->back ? s->W - 1 - jj : jj;
+        if (!s->ended[j] && r >= s->lo[j] && r < s->hi[j]) break;
+    }
+    if (++s->nodes > SL_CAP) { s->stop = true; return; }
+    const int prev = s->back ? 1 : 3, next = prev ^ 2;
+    const int p = s->a[r][s->back ? j + 2 : j], n = s->a[r][s->back ? j : j + 2];
+    const int cb = r ? g_side[s->a[r - 1][j + 1]][0] : 0;
+    const int cp = p == -2 ? 0 : p < 0 ? ANY : g_side[p][next];
+    const int cn = n < 0 ? -1 : g_side[n][prev];
+    const int ct = r + 1 == s->hi[j] && r + 1 < PUZZLE_SIDE ? g_side[s->a[r + 1][j + 1]][2] : -1;
+    const uint32_t *off = g_sl_off[s->back][sl_kind(r, s->c0 + j)][cb];
+    const uint32_t m = off[cp + 1] - off[cp], at = m ? below(&s->r, m) : 0;
+    const int need = s->need[g_sl_cell[s->k][r * PUZZLE_SIDE + s->c0 + j]];
+    for (uint32_t i = 0; i < m && !s->stop; i++) {
+        const int o = g_sl[off[cp] + (at + i) % m];
+        if ((cn >= 0 && g_side[o][next] != cn) || (ct >= 0 && g_side[o][0] != ct)) continue;
+        if (need >= 0 ? o != turned(need, s->k) : s->used[o >> 8] >> (o >> 2 & 63) & 1) continue;
+        s->used[o >> 8] |= 1ULL << (o >> 2 & 63);
+        s->a[r][j + 1] = (int16_t)o;
+        slide_dfs(s, r, jj + 1, empty);
+        s->a[r][j + 1] = -1;
+        if (need < 0) s->used[o >> 8] &= ~(1ULL << (o >> 2 & 63));
+    }
+    const int more = s->hi[j] - r;
+    if (s->stop || empty + more > s->best) return;
+    for (int y = r; y < s->hi[j]; y++)          /* a clue is never left out */
+        if (s->need[g_sl_cell[s->k][y * PUZZLE_SIDE + s->c0 + j]] >= 0) return;
+    s->ended[j] = true;
+    slide_dfs(s, r, jj + 1, empty + more);
+    s->ended[j] = false;
+}
+
+/* Frees columns c0..c0+W-1 of the board turned k times, each from the frame to
+   its first empty cells (depth > 0: only the last `depth` pieces of them), and
+   puts back the best refill, at most `slack` pieces fewer. True if it moved. */
+static bool slide_window(Slide *s, int k, int c0, int W, int depth, int slack) {
+    const uint8_t *X = g_sl_cell[k];
+    int empty0 = 0, empty1 = 0, first = PUZZLE_SIDE;
+    s->k = k; s->c0 = c0; s->W = W; s->rows = 0;
+    s->back = rng_next(&s->r) >> 63;
+    for (int r = 0; r < PUZZLE_SIDE; r++)
+        for (int c = c0 - 1; c <= c0 + W; c++)
+            s->a[r][c - c0 + 1] = (int16_t)(c < 0 || c >= PUZZLE_SIDE ? -2 : turned(s->g[X[r * PUZZLE_SIDE + c]], k));
+    for (int j = 0; j < W; j++) {
+        int h = 0;
+        while (h < PUZZLE_SIDE && s->a[h][j + 1] >= 0) h++;
+        s->lo[j] = depth && h > depth ? h - depth : 0;
+        for (s->hi[j] = h; s->hi[j] < PUZZLE_SIDE && s->a[s->hi[j]][j + 1] < 0; s->hi[j]++) empty0++;
+        s->ended[j] = false;
+        if (s->hi[j] > s->rows) s->rows = s->hi[j];
+        if (s->lo[j] < first) first = s->lo[j];
+    }
+    s->total += 20;
+    if (!empty0) return false;
+#define OPEN_CELLS for (int j = 0; j < W; j++) for (int r = s->lo[j]; r < s->hi[j]; r++)
+    OPEN_CELLS {
+        const int o = s->a[r][j + 1];
+        if (o >= 0 && s->need[X[r * PUZZLE_SIDE + c0 + j]] < 0) s->used[o >> 8] &= ~(1ULL << (o >> 2 & 63));
+        s->a[r][j + 1] = -1;
+    }
+    s->best = empty0 + slack; s->ties = 0; s->nodes = 0; s->stop = false;
+    slide_dfs(s, first, 0, 0);
+    s->total += s->nodes;
+    bool moved = false;
+    OPEN_CELLS {
+        const int x = X[r * PUZZLE_SIDE + c0 + j], old = s->g[x];
+        const int o = s->ties ? turned(s->keep[r][j], 4 - k) : old;
+        if (o != old) {
+            moved = true;
+            if (old >= 0) s->hash ^= z_hash(x, old);
+            if (o >= 0) s->hash ^= z_hash(x, o);
+            s->g[x] = (int16_t)o;
+        }
+        if (o >= 0) s->used[o >> 8] |= 1ULL << (o >> 2 & 63); else empty1++;
+    }
+#undef OPEN_CELLS
+    s->empty += empty1 - empty0;
+    return moved;
+}
+
+/* Without --sides the columns grow from the two sides that face each other
+   across the short way of the empty region. Its empty cells then stay in few
+   groups; all four sides leave as many, scattered (PROJECT_E555.md 9.6). */
+static const char *slide_sides(const int16_t *g) {
+    bool col[PUZZLE_SIDE] = { false }, row[PUZZLE_SIDE] = { false };
+    int n = 0;
+    if (*o_sides) return o_sides;
+    for (int x = 0; x < NC; x++) if (g[x] < 0) row[x / PUZZLE_SIDE] = col[x % PUZZLE_SIDE] = true;
+    for (int k = 0; k < PUZZLE_SIDE; k++) n += col[k] - row[k];
+    return n >= 0 ? "bt" : "lr";
+}
+
+/* One try of `sec` seconds: sweeps with a random width, side and direction, or
+   the windows of --columns in their order. */
+static void slide_try(Src *s, Slide *S, const Clues *q, Clk *ck, double sec, RNG r, FillStat *fs) {
+    const double t0 = clk(ck);
+    memset(S, 0, sizeof *S);
+    memcpy(S->g, s->g, sizeof S->g);
+    if (s->tries++ && s->nsw) apply_swaps(S->g, s->sw, s->nsw, &r);
+    S->r = r;
+    for (int x = 0; x < NC; x++) {
+        S->need[x] = (int16_t)clue_cell(q, x);
+        if (S->g[x] < 0) S->empty++; else S->used[S->g[x] >> 8] |= 1ULL << (S->g[x] >> 2 & 63);
+    }
+    for (int k = 0; k < q->n; k++) S->used[q->o[k] >> 8] |= 1ULL << (q->o[k] >> 2 & 63);
+    Cand c;
+    if (s->tries == 1) { cand_make(&c, S->g); cand_add(&s->l, &c); }
+    const char *sides = slide_sides(s->g);
+    const uint32_t ns = (uint32_t)strlen(sides);
+    int best = S->empty, k = 0, W = 0, n = 0, at = 0, step = 0;
+    int64_t mine = INT64_MAX;
+    int16_t bst[NC];
+    bool have = false;
+    uint64_t seen[1024], steps = 0, work = 0;
+    memset(seen, 0, sizeof seen);
+    while (S->empty) {
+        if ((steps & 15) == 0) {
+            ck->work += (S->total - work) * RF_WORK_SLIDE; work = S->total;
+            if (clk(ck) - t0 >= sec || halted()) break;
+        }
+        steps++;
+        if (!n) {                               /* a new sweep */
+            k = side_turns(sides[below(&S->r, ns)]);
+            W = o_strip[below(&S->r, (uint32_t)o_nstrip)];
+            n = o_nstarts ? o_nstarts : PUZZLE_SIDE - W + 1;
+            step = o_nstarts || below(&S->r, 2) ? 1 : -1;
+            at = step > 0 ? 0 : n - 1;
+        }
+        int c0 = o_nstarts ? o_starts[at] : at;
+        at += step; n--;
+        if (o_nstarts) {                        /* the board's own columns (rows) */
+            if (c0 + W > PUZZLE_SIDE) c0 = PUZZLE_SIDE - W;
+            const int x = cell_back(0, k);
+            if ((k & 1 ? x / PUZZLE_SIDE : x % PUZZLE_SIDE) != 0) c0 = PUZZLE_SIDE - W - c0;
+        }
+        const int depth = below(&S->r, 1000000) < (uint32_t)(SL_FULL * 1e6) ? 0 : 1 + (int)below(&S->r, SL_DEPTH);
+        const int slack = S->empty < best + FL_BACK && below(&S->r, 1000000) < (uint32_t)(FL_WORSE * 1e6);
+        if (!slide_window(S, k, c0, W, depth, slack)) continue;
+        if (S->empty < best) best = S->empty;
+        const int64_t v = cand_key(S->empty, 0, 0);
+        if (v <= key_part(&s->l.c[0], 0)) {
+            uint64_t *z = &seen[S->hash >> 54];
+            if (*z != S->hash) { *z = S->hash; cand_make(&c, S->g); cand_add(&s->l, &c); }
+            have = false; mine = v;
+        } else if (v < mine) { mine = v; have = true; memcpy(bst, S->g, sizeof bst); }
     }
     if (have) { cand_make(&c, bst); cand_add(&s->l, &c); }
     fs->steps += steps; fs->tries++; fs->sec += clk(ck) - t0;
@@ -1276,7 +1640,7 @@ static int list_blocks(const int16_t *g, Block *out) {
     uint64_t seen[RF_MAX_BLOCKS];
     const char *sides = *o_sides ? o_sides : "blrt";
     for (const char *s = sides; *s; s++) {
-        const int k = *s == 'b' ? 0 : *s == 'l' ? 1 : *s == 't' ? 2 : 3;
+        const int k = side_turns(*s);
         int16_t t[NC];
         bool deep[NC];
         turns(g, k, t);
@@ -1338,7 +1702,7 @@ static size_t  g_nin;
 static Result *g_res, *g_part;                  /* per board; per board and copy */
 static const char SIDE_NAME[4] = { 'b', 'l', 't', 'r' };
 
-typedef struct { Walk w; Bk b; } Work;                  /* one per thread */
+typedef struct { Walk w; Bk b; Slide sl; } Work;        /* one per thread */
 
 typedef struct { uint64_t *h; size_t cap, n; } HashSet;
 static bool set_has(const HashSet *s, uint64_t h) {
@@ -1505,9 +1869,14 @@ static void run_item(size_t i, int copy, Work *W) {
     const double fill_until = o_twins ? T * RF_FILL_SHARE : T;
     const double twin_until = T * RF_BLOCK_SHARE;
     TwinRun t = { in, &q, &W->b, &ck, &r, NULL, &R, { NULL, 0, 0 } };
-#define TRY(s, sec) src_try(s, &W->w, &q, &ck, sec, (RNG){ { rng_next(&r), rng_next(&r) } }, &R.fs)
+    const double try_sec = o_slide ? SL_TRY_SEC : FL_TRY_SEC;
+#define TRY(src, t) do {                                                                  \
+        const RNG own = { { rng_next(&r), rng_next(&r) } };                               \
+        if (o_slide) slide_try(src, &W->sl, &q, &ck, t, own, &R.fs);                      \
+        else         src_try(src, &W->w, &q, &ck, t, own, &R.fs);                         \
+    } while (0)
     if (empty) {
-        do { TRY(&me, fmin(FL_TRY_SEC, fmax(fill_until - clk(&ck), 0.01))); }
+        do { TRY(&me, fmin(try_sec, fmax(fill_until - clk(&ck), 0.01))); }
         while (clk(&ck) < fill_until && !halted() && me.l.c[0].empty + me.l.c[0].breaks > 0);
     } else {
         Cand c;
@@ -1529,7 +1898,7 @@ static void run_item(size_t i, int copy, Work *W) {
             if (left <= 0 && !first) break;
             int rounds = 1;
             for (int k = n; k > 1; k = (k + 1) / 2) rounds++;
-            const double each = fmin(FL_TRY_SEC, fmax(left / rounds / n, 0.02));
+            const double each = fmin(try_sec, fmax(left / rounds / n, 0.02));
             for (int k = 0; k < n && !halted(); k++) TRY(a[k], each);
             qsort(a, (size_t)n, sizeof *a, src_cmp);
             if (n > 1) n = (n + 1) / 2;
@@ -1691,6 +2060,7 @@ static struct {
     uint64_t steps, tries, blocks, full, gain, twin_win, twin_tie, swaps, checked, proven, cgain;
     double   sec, bsec, fsec;
     uint64_t hist[NC + 1], hist0[NC + 1];
+    uint64_t groups, joined;
     uint64_t sum0, sum1;
     double   sumc;
     int64_t  best_key;
@@ -1748,6 +2118,9 @@ static void finish_board(size_t i) {
     }
     printf("[board] line=%" PRIu64 " id=%s empty=%d->%d", in->line, in->id, k0.empty, b->empty);
     if (o_breaks) printf(" breaks=%d->%d", k0.breaks, b->breaks);
+    int joined;
+    const int groups = hole_groups(b->g, &joined);
+    printf(" groups=%d joined=%d", groups, joined);
     printf(" close=%d ties=%d tries=%" PRIu64 " swaps=%d", b->close, R->nbest, R->fs.tries, R->nswap);
     if (o_twins) {
         printf(" blocks=%d/%d starts=%" PRIu64 " combos=%.2g twins=%d", R->nfull, R->nblock, R->starts,
@@ -1767,6 +2140,7 @@ static void finish_board(size_t i) {
         if (key_of(tb) < key_of(b)) b = tb;
     }
     g_st.hist0[b->empty]++;
+    g_st.groups += (uint64_t)hole_groups(b->g, &joined); g_st.joined += (uint64_t)joined;
     g_st.sum0 += (uint64_t)k0.empty; g_st.sum1 += (uint64_t)b->empty; g_st.sumc += b->close;
     g_st.gain += b->empty < k0.empty;
     g_st.twins += (uint64_t)R->ntwin; g_st.found += R->found;
@@ -1925,15 +2299,27 @@ static void usage(const char *a0) {
         "  --halo N            also reopen the N layers of placed cells around the empty\n"
         "                      ones (default 2; small regions grow by themselves)\n"
         "  --no_swaps          do not start tries from small core swaps\n"
+        "  --join_holes X      an edge that two empty cells share (or one has on the\n"
+        "                      frame) counts as X empty cells less, 0..0.4: more empty\n"
+        "                      cells, joined (default 0 = off)\n"
         "  --check_columns N   last, lift every group of 1..N whole columns or rows of\n"
         "                      the best board and search all ways to place one more\n"
-        "                      piece (default 3, at most 4; 0 = off)\n"
+        "                      piece (default 3, at most 4; 0 = off, the default with\n"
+        "                      --columns: it scatters the empty cells)\n"
+        "Sliding windows of whole columns, instead of the small windows\n"
+        "  --columns [a,b,..]  slide a window across the columns; each time, refill them\n"
+        "                      from their side of the board, all ways searched; the empty\n"
+        "                      cells of a column stay one run. With a list, only windows\n"
+        "                      starting at those columns (rows for the sides l and r)\n"
+        "  --strip_width LIST  columns of a window, 1..8 (default 2,3,4)\n"
+        "  --sides auto|LIST   sides the columns grow from: b,l,t,r (default auto = b,t\n"
+        "                      when the empty region is wider than high, else l,r)\n"
         "Twins (the same board with a different core)\n"
         "  --no_twins          fill only\n"
-        "  --columns LIST      re-tile groups of so many neighbouring columns (rows, from\n"
+        "  --twin_columns LIST re-tile groups of so many neighbouring columns (rows, from\n"
         "                      the left and right sides) with no hole, 1..16 (default\n"
         "                      4 to 12)\n"
-        "  --sides auto|LIST   sides the blocks start from: b,l,t,r (default auto = all)\n"
+        "  --sides auto|LIST   sides the groups start from: b,l,t,r (default auto = all)\n"
         "  --core D            a twin changes a cell at least D steps from every empty\n"
         "                      cell (default 1 = any change)\n"
         "  --max_twins N       twins kept and filled per board and copy (default:\n"
@@ -1959,6 +2345,11 @@ static void usage(const char *a0) {
         "  --verbose           one line per block searched\n", a0);
 }
 
+static void print_sides(void) {
+    if (!*o_sides) printf("auto");
+    for (int k = 0; o_sides[k]; k++) printf("%s%c", k ? "," : "", o_sides[k]);
+}
+
 static void print_cmd(const char *a0, const char *seed, const char *in, const char *out) {
     printf("[cmd] %s %s %s %s", a0, seed, in, out);
     if (o_nodes)          printf(" --nodes %" PRIu64, o_nodes);
@@ -1966,14 +2357,22 @@ static void print_cmd(const char *a0, const char *seed, const char *in, const ch
     else                  printf(" --time_limit %g", o_time);
     printf(" --copies %d --breaks %d --halo %d", o_copies, o_breaks, o_halo);
     if (!o_swaps) printf(" --no_swaps");
+    if (o_join) printf(" --join_holes %g", o_join / 100.0);
+    if (o_slide) {
+        printf(" --columns");
+        for (int k = 0; k < o_nstarts; k++) printf("%c%d", k ? ',' : ' ', o_starts[k]);
+        printf(" --strip_width");
+        for (int k = 0; k < o_nstrip; k++) printf("%c%d", k ? ',' : ' ', o_strip[k]);
+    }
+    if (o_twins || o_slide) {
+        printf(" --sides ");
+        print_sides();
+    }
     printf(" --check_columns %d", o_check);
     if (!o_twins) printf(" --no_twins");
     else {
-        printf(" --columns ");
+        printf(" --twin_columns ");
         for (int k = 0; k < o_nwidths; k++) printf("%s%d", k ? "," : "", o_widths[k]);
-        printf(" --sides ");
-        if (!*o_sides) printf("auto");
-        for (int k = 0; o_sides[k]; k++) printf("%s%c", k ? "," : "", o_sides[k]);
         printf(" --core %d --max_twins %d", o_core, o_max_twins);
         if (o_twins_out) printf(" --twins_out %s", o_twins_out);
     }
@@ -1999,6 +2398,17 @@ static long arg_int(const char *flag, const char *s, long lo, long hi) {
     const long v = strtol(s, &e, 10);
     if (errno || e == s || *e || v < lo || v > hi) fatal("%s expects an integer in %ld..%ld, got '%s'", flag, lo, hi, s);
     return v;
+}
+static int arg_list(const char *flag, const char *s, long lo, long hi, int *out, int most) {
+    char buf[256];
+    int n = 0;
+    snprintf(buf, sizeof buf, "%s", s);
+    for (char *t = strtok(buf, ","); t; t = strtok(NULL, ",")) {
+        if (n == most) fatal("%s takes at most %d numbers", flag, most);
+        out[n++] = (int)arg_int(flag, t, lo, hi);
+    }
+    if (!n) fatal("%s needs at least one number", flag);
+    return n;
 }
 static uint64_t arg_u64(const char *flag, const char *s) {
     unsigned long long v;
@@ -2040,15 +2450,20 @@ int main(int argc, char **argv) {
         else if (!strcmp(argv[i], "--halo") && v)       o_halo = (int)arg_int("--halo", argv[++i], 0, 30);
         else if (!strcmp(argv[i], "--no_swaps"))        o_swaps = false;
         else if (!strcmp(argv[i], "--no_twins"))        o_twins = false;
-        else if (!strcmp(argv[i], "--columns") && v) {
-            char buf[128];
-            snprintf(buf, sizeof buf, "%s", argv[++i]);
-            o_nwidths = 0;
-            for (char *t = strtok(buf, ","); t; t = strtok(NULL, ",")) {
-                if (o_nwidths == 16) fatal("--columns: too many entries");
-                o_widths[o_nwidths++] = (int)arg_int("--columns", t, 1, PUZZLE_SIDE);
-            }
-            if (!o_nwidths) fatal("--columns needs at least one width");
+        else if (!strcmp(argv[i], "--twin_columns") && v)
+            o_nwidths = arg_list("--twin_columns", argv[++i], 1, PUZZLE_SIDE, o_widths, 16);
+        else if (!strcmp(argv[i], "--columns")) {
+            o_slide = true;
+            if (v && argv[i + 1][0] >= '0' && argv[i + 1][0] <= '9')
+                o_nstarts = arg_list("--columns", argv[++i], 0, PUZZLE_SIDE - 1, o_starts, 64);
+        }
+        else if (!strcmp(argv[i], "--strip_width") && v)
+            o_nstrip = arg_list("--strip_width", argv[++i], 1, SL_MAX_W, o_strip, SL_MAX_W);
+        else if (!strcmp(argv[i], "--join_holes") && v) {
+            char *e;
+            const double x = strtod(argv[++i], &e);
+            if (e == argv[i] || *e || !(x >= 0 && x <= 0.4)) fatal("--join_holes expects 0..0.4, got '%s'", argv[i]);
+            o_join = (int)(100 * x + 0.5);
         }
         else if (!strcmp(argv[i], "--sides") && v) {
             const char *s = argv[++i];
@@ -2092,6 +2507,10 @@ int main(int argc, char **argv) {
             fatal("%s is the input file: write to another one", f);
     }
     if (o_time_auto && o_wall <= 0) fatal("--time_limit auto shares --wall_time: give that too");
+    if (o_check < 0) o_check = o_slide ? 0 : 3;
+    if (o_slide && o_breaks) fatal("--columns places pieces without breaks: leave --breaks out");
+    if (o_slide && o_join) fatal("--join_holes is for the small windows; with --columns use --sides b,t");
+    if (o_join && o_breaks) fatal("--join_holes places pieces without breaks: leave --breaks out");
     if (o_twins_out && !o_twins) fatal("--twins_out needs the twins (--no_twins given)");
     if (g_nthreads <= 0) g_nthreads = omp_get_max_threads();
     omp_set_num_threads(g_nthreads);
@@ -2099,6 +2518,7 @@ int main(int argc, char **argv) {
     if (o_wall > 0) g_deadline = g_t0 + o_wall;
     load_seed_and_catalog(seed_path);
     build_sides();
+    if (o_slide) sl_build();
     read_boards(in_path);
     if (!o_copies) o_copies = o_nodes || !g_nin || (size_t)g_nthreads <= g_nin ? 1 : (int)((size_t)g_nthreads / g_nin);
     if (o_nodes) o_time = (double)o_nodes / RF_WORK_SEC;
@@ -2112,6 +2532,14 @@ int main(int argc, char **argv) {
     if (o_nodes) printf("nodes=%" PRIu64, o_nodes); else printf("time_limit=%g", o_time);
     printf(" breaks=%d halo=%d swaps=%s ties=%d min_diff=%d rng_seed=%" PRIu64 "\n", o_breaks, o_halo,
            o_swaps && !o_breaks ? "on" : "off", o_ties, o_min_diff, o_seed);
+    if (o_slide) {
+        printf("[cfg] sliding windows: strip_width=");
+        for (int k = 0; k < o_nstrip; k++) printf("%s%d", k ? "," : "", o_strip[k]);
+        printf(" sides=");
+        print_sides();
+        printf("\n");
+    }
+    if (o_join) printf("[cfg] join_holes=%g\n", o_join / 100.0);
     if (o_twins) {
         printf("[cfg] twins: columns=");
         for (int k = 0; k < o_nwidths; k++) printf("%s%d", k ? "," : "", o_widths[k]);
@@ -2180,7 +2608,8 @@ int main(int argc, char **argv) {
                g_st.gain, g_st.searched);
         printf("[sum] boards by empty cells:");
         for (int k = 0; k <= NC; k++) if (g_st.hist0[k]) printf(" %d:%" PRIu64, k, g_st.hist0[k]);
-        printf("\n");
+        printf("; %.1f groups of touching cells, %.1f shared edges per board\n", (double)g_st.groups / n,
+               (double)g_st.joined / n);
         printf("[sum] fill: %" PRIu64 " tries, %.0f windows/s, %.1f swaps per board\n", g_st.tries,
                g_st.fsec > 0 ? (double)g_st.steps / g_st.fsec : 0.0, (double)g_st.swaps / n);
         if (o_twins)
