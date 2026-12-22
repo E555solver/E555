@@ -72,6 +72,8 @@ Stage B  E555_beamer             beam rows 1..N, exhaustive search to the stop r
 Stage C  E555_distiller.py       screen a corpus with dives, keep the N best
          E555_diver              holes, clues, zero-break rebuild to a stop row, then
                                  end dives + polish on any board; --reopen re-dives
+         E555_reflow             the most pieces with no breaks, several fills per
+                                 board, and boards with another core
          E555_ender.py           exact CP-SAT regions + redive; never returns worse
          E555_topper.py          CP-SAT break minimizer over border bands
          E555_backtracker        exact / bounded-mismatch DFS; band enumeration
@@ -3394,6 +3396,123 @@ the identifier third; the run ends with the min/max/mean/std/median score), plus
 `.best_mismatch.csv` and the stop-band files. The gate rebuilds the solver with
 `-DVERIFY_BREAKCOUNT` to check the break counters against a full scan.
 
+### 9.6 `E555_reflow` -- the most pieces with no breaks, and boards with another core
+
+```bash
+bin/E555_reflow seed.txt boards.csv output.csv [options]
+```
+
+For partial boards with one open region (some 40-60 empty cells: top rows, left
+columns, sideburns, a centre block, an open right side). It places as many
+pieces as it can **without a broken edge**, leaves the other cells empty, and
+writes several different boards per input. No chain database. A row with breaks
+is accepted: the pieces that carry them are lifted first (greedily, few).
+
+**Per board**, each part on its share of `--time_limit`:
+
+1. **Fill.** Separate tries of at most 4 s. A try lifts a window of 6-9 cells at
+   an empty cell, searches all its refills with the lifted and the unplaced
+   pieces, and keeps one with the fewest empty cells, at random among equals
+   (some 300,000 windows a second). Now and then it accepts one empty cell more.
+   The two layers of placed cells around the open region may move too
+   (`--halo 2`), and each try starts from a random set of the board's small core
+   swaps (1-3 placed pieces that unplaced ones can replace).
+2. **Twins** (`--columns`, `--sides`). A twin is the same partial board with a
+   different core: a group of 4 to 12 neighbouring columns, or rows from the
+   left and right sides, taken from the frame up to the open region and re-tiled
+   completely, with no break, by its own and the unplaced pieces. Every group is
+   probed; those that fit in the time are searched **to the end** (all their
+   re-tilings), shortest first; the wide rest is sampled from random starts, the
+   group that gave most twins per second first. The log counts groups searched
+   to the end (`blocks=done/all`), random starts and combinations tried.
+3. **Race.** The board and its twins are filled in rounds; the better half goes on.
+4. **Last check** (`--check_columns N`). Every group of 1 to N whole columns or
+   rows of the best board is lifted, and all ways to place one more piece are
+   searched. `checked=44/44` proves that no such group can hold another piece.
+
+**Boards are ranked** by fewest empty cells, fewest breaks, then the highest
+*closing score*: the score of the full board if every empty cell took a leftover
+piece, chosen together for the most matches (the best possible when no two empty
+cells touch).
+
+**Output.** `--ties` fills per board, which differ in at least `--min_diff`
+cells, plus the best fill of **every** twin. Every searched board leaves at
+least one row. Ids are `<input id>_<input row>f<empty>_<k>` for fills and
+`<input id>_<input row>t<side><first column>w<width>_<empty>_<k>` for twins (side
+b, l, t, r = the side its columns stand on). `--top N` also writes the best N of
+the run to `<output>_top.csv`; `--twins_out` writes the twins unfilled, for the
+diver or the backtracker.
+
+**Repeats.** A board repeated in the input, turned or not, is searched once. A
+board at most `--dedup_diff` cells from one already written is dropped.
+
+**Time.** Flat 30 s per board and thread. `--time_limit auto --wall_time S`
+shares S equally over the boards. With more threads than boards, each board gets
+several independent copies that deal the groups among them. `--nodes N` counts
+work instead of time (about 5e7 a second): the output is then the same on any
+machine and at any thread count.
+
+| option | default | meaning |
+|---|---|---|
+| `--time_limit S` | 30 | seconds per board and copy; `auto` = share `--wall_time` equally |
+| `--nodes N` | off | counted work per board and copy instead of time |
+| `--copies K` | threads / boards, at least 1 | independent searches per board; fix it to compare thread counts |
+| `--breaks N` | 0 | allow up to N breaks a board where they place more pieces (an empty cell costs 3 breaks) |
+| `--halo N` | 2 | layers of placed cells around the empty ones that may move |
+| `--no_swaps` | off | tries start from the board as it is |
+| `--check_columns N` | 3 | the last check, groups of 1..N columns or rows (0 = off, at most 4) |
+| `--no_twins` | off | fill only |
+| `--columns LIST` | 4 to 12 | widths of the groups re-tiled (1..16) |
+| `--sides LIST` | auto = all | sides the groups' columns stand on: `b,l,t,r` |
+| `--core D` | 1 | a twin changes a cell at least D steps from every empty cell |
+| `--max_twins N` | 4 per second, at least 20 | twins kept and filled per board and copy |
+| `--twins_out FILE` | -- | the twins, unfilled |
+| `--ties N` | 4 | fills written per board |
+| `--min_diff D` | 4 | cells in which they differ, at least |
+| `--max_empty N` | all | write only boards with at most N empty cells |
+| `--top N` | off | also write the best N boards, best first |
+| `--dedup_diff D` | 2 | drop a board at most D cells from one written (0 = exact repeats, -1 = keep all) |
+| `--clue_center`, `--clue_corners` | off | the clue pieces stay on their cells; a board without them is dropped and counted |
+| `--start_row R`, `--num_rows N` | 0, 0 (all) | input rows |
+| `--threads N`, `--wall_time S`, `--rng_seed S` | all, none, 1 | Ctrl-C or `--wall_time` ends cleanly: finished boards are on disk, boards in progress write their best |
+| `--print_cmd`, `--verbose` | off | `--verbose`: one line per group searched |
+
+**Measured** (centre clue kept; every row recounted by a separate script: no
+break, no piece twice).
+
+- 40 beamer boards at row 10 plus 5 left columns, 50 empty cells, 30 s of one
+  thread per board (`--columns`: until every window was done or 1 s had passed):
+
+| tool | empty cells, mean | boards at 9 / 10 / 11 / 12+ |
+|---|---|---|
+| roundhouse `--columns`, best of 4 sides and widths 3, 4 | 17.5 | 0 / 0 / 0 / 40 |
+| backtracker `--breaks 0 --jump --order mrv` | 11.1 | 0 / 8 / 22 / 10 |
+| reflow | 9.5 | 19 / 21 / 0 / 0 |
+| reflow `--no_twins` | 9.5 | 21 / 19 / 0 / 0 |
+
+- Other shapes, 16 boards each, 10 s: row 11 plus 3 left columns 47 -> 9.8
+  empty cells, sideburns 40 -> 9.9, row 11 plus 2 left columns 51 -> 10.3, a
+  centre block 47 -> 10.7, plain row 11 64 -> 10.8, an unlocked right side
+  81 -> 12.5.
+- **A board has its own floor.** Runs with different parts switched off end at
+  the same count on 33-34 of the 40 boards, and 15 s more on the filled boards
+  gained nothing on any of them. The expected number of fillings under random
+  colours says the same: 9-10 empty cells is the best that a region of 50 to 80
+  cells typically allows, and one cell fewer is some thousand times rarer. Fewer
+  empty cells come from **more boards**, not from more time on one: screen a
+  large file with `--time_limit 5 --no_twins --top N` first.
+- **Twins** fill no better on average (above); they add different cores. The
+  groups searched to the end give exactly the re-tilings of the roundhouse's
+  `--reflow` (897 of 897 groups of width 5 and 6, 159 re-tilings). Narrow groups
+  finish in milliseconds because few combinations fit; a new core mostly needs a
+  width whose full search would take minutes to days, hence the random starts.
+- **The last check** has not gained a piece yet. On 31 of the 40 boards it proved,
+  in about 3 s, that no group of 1-3 columns or rows can hold one more.
+- **Complete boards are the diver's job.** On 16 of the boards `--breaks 40` ends at
+  453.3, the diver from the same partials at 459.8 in a second each. Diving or
+  polishing the reflowed boards instead of the partials gave the same scores
+  (460.6 and 460.7 at 4 s a board).
+
 ---
 
 ## 10. Tools
@@ -3502,7 +3621,7 @@ the identifier third; the run ends with the min/max/mean/std/median score), plus
 ## 12. Build and test
 
 ```bash
-make                  # bin/E555_beamer, E555_finalizer, E555_roundhouse, E555_backtracker, E555_diver
+make                  # bin/E555_beamer, E555_finalizer, E555_roundhouse, E555_backtracker, E555_diver, E555_reflow
 make ARCH=v3          # x86-64-v3 (AVX2): one binary for a mixed cluster
 make ARCH=generic     # CI, containers, cloud sandboxes
 pip install ortools   # topper and ender only
@@ -3529,6 +3648,7 @@ the roundhouse must rediscover `data/synth_solution_480.csv` from
 | `src/B_beam/E555_roundhouse.c` | strip search: width-W database, oracles, spiral geometry |
 | `src/C_tail/E555_dive.{c,h}` | end-dive engine: dives, cross-entropy rounds, polish, corner seeds, copies and incumbents, job queue |
 | `src/C_tail/E555_diver.c` | the dive engine on any board file; `--holes`, `--pin_clue`, `--stop_row`, `--reopen`, `--local_search` |
+| `src/C_tail/E555_reflow.c` | break-free fills by window refills, twins (groups of columns or rows re-tiled), duplicates |
 | `src/C_tail/E555_ender.py` | exact region re-solves and redive |
 | `src/C_tail/E555_topper.py` | CP-SAT band minimizer |
 | `src/C_tail/E555_backtracker.c` | exact / mismatch DFS, stop bands |

@@ -142,6 +142,7 @@ ALL_STEPS=(
     "example_backtracker|extra|backtracker,scripts|examples/05 dives on the example board"
     "example_diver|extra|diver,scripts|examples/10 finishes the row-12 partial into a complete board"
     "example_diver_reopen|extra|diver,scripts|examples/11 re-dives the seven 463s: one row each, none worse; unknown settings refused"
+    "example_reflow|extra|reflow,scripts|examples/12 fills the row-12 partial to at most 14 empty cells"
     "pipeline_topper_sweep|extra|cpsat,scripts|pipeline/topper_sweep.sh through a two-pass plan"
     "example_beamer|extra|beamer,annealer,scripts|examples/01 both ways, random and annealed borders"
     "pipeline_full|extra|pipeline,scripts|pipeline/run_pipeline.sh, all seven stages"
@@ -4555,6 +4556,14 @@ step_example_diver() {
     [ "$nf" = "514" ] || fail "examples/10 wrote $nf fields, want 514"
     grep -q "placed=256" "$OUT/ex10.log" || fail "examples/10 did not finish the board"
     echo "ok: examples/10 finished the partial into a canonical 256-piece board"
+}
+
+# examples/12 on its default board, 3 s: under 15 empty cells, a best-of file.
+step_example_reflow() {
+    bash examples/12_reflow_quickstart.sh OUT="$OUT/ex12.csv" TIME_LIMIT=3 MAX_EMPTY=14 TOP=2 THREADS=2 \
+        > "$OUT/ex12.log" || fail "examples/12 failed"
+    [ "$(grep -vc '^[#%]' "$OUT/ex12_top.csv")" = 2 ] || fail "examples/12: --top 2 did not write 2 boards"
+    grep "\[sum\] best" "$OUT/ex12.log"
 }
 
 step_example_diver_reopen() {

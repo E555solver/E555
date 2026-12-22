@@ -9,15 +9,15 @@ E555 is a pipeline of solvers for Eternity II (16x16 edge-matching puzzle, 256 p
 ## Build
 
 ```bash
-make                      # bin/E555_beamer, E555_finalizer, E555_roundhouse, E555_backtracker, E555_diver
+make                      # bin/E555_beamer, E555_finalizer, E555_roundhouse, E555_backtracker, E555_diver, E555_reflow
 make ARCH=generic         # use this in containers / CI / cloud sandboxes (default is -march=native)
-make beamer               # single target; also finalizer | roundhouse | backtracker | diver | clean
+make beamer               # single target; also finalizer | roundhouse | backtracker | diver | reflow | clean
 pip install ortools       # only needed for src/C_tail/E555_topper.py and E555_ender.py
 ```
 
 - Flags are `-Wall -Wextra -O3 -fopenmp`. The test gate fails on **any** compiler warning.
 - Changing `ARCH`/`OPT`/`CC` forces a rebuild through `bin/.buildflags`. A binary built with `-march=native` dies with SIGILL on an older CPU.
-- beamer, finalizer and roundhouse all link `src/B_beam/E555_database.c`; the beamer, the finalizer and the diver also link `src/C_tail/E555_dive.c` (the end-dive engine, no argv of its own), and the diver links `E555_database.c` too. The backtracker is standalone.
+- beamer, finalizer and roundhouse all link `src/B_beam/E555_database.c`; the beamer, the finalizer and the diver also link `src/C_tail/E555_dive.c` (the end-dive engine, no argv of its own), and the diver and the reflow tool link `E555_database.c` too (seed, clue table and random numbers only: no chain database). The backtracker is standalone.
 - `experiments/` holds old experiments, each with its own Makefile (`cd experiments/<name> && make ARCH=generic`) and no check: `datadriven/` (a beamer fork) compiles `E555_database.c` unmodified, `soft/` (needs NLopt) also `E555_dive.c`. After changing those files or their headers, build them by hand.
 
 ## Tests
@@ -32,8 +32,8 @@ bash tests/run_tests.sh --list                          # numbered list: tier, n
 bash tests/run_tests.sh 6 8-11 roundhouse_cache         # by number, range or name
 ```
 
-- After a change, run the core set plus the tags of the tools you touched: `tools` (Python tools), `annealer`, `finalizer`, `roundhouse`, `backtracker`, `diver`, `beamer`, `cpsat`, `scripts`, `pipeline`. Shared sources: `E555_database.c` -> `beamer finalizer roundhouse diver`; `E555_dive.c` -> `beamer finalizer diver`. Run `--all` only before a release or when asked.
-- Selection pitfalls: `core` is not a tag (the no-argument run is the core set), so run it as a separate invocation from a tag run. A word that is both a check name and a tag selects only the check: `diver` and `annealer` run one check each, not their tags. For those tags, pass the numbers that `--list` shows.
+- After a change, run the core set plus the tags of the tools you touched: `tools` (Python tools), `annealer`, `finalizer`, `roundhouse`, `backtracker`, `diver`, `reflow`, `beamer`, `cpsat`, `scripts`, `pipeline`. Shared sources: `E555_database.c` -> `beamer finalizer roundhouse diver reflow`; `E555_dive.c` -> `beamer finalizer diver`. Run `--all` only before a release or when asked.
+- Selection pitfalls: `core` is not a tag (the no-argument run is the core set), so run it as a separate invocation from a tag run. A word that is both a check name and a tag selects only the check: `diver`, `reflow` and `annealer` run one check each, not their tags. For those tags, pass the numbers that `--list` shows.
 - The `ALL_STEPS` array at the top of `run_tests.sh` is the only list of checks. Each entry `name|tier|tags|label` has a matching `step_name` function. To add a check, add both; make it `core` only if it is fast and guards something no core check does.
 - Keep the gate small. A feature that is still being tried gets no check; validate it by hand. A kept feature gets at most one short check (about 30 s) that extends an existing one where it can. No check may run the beamer on one thread (each such run rebuilds the edge database alone, ~20 s) or build a database of its own (clue flags do: leave them out).
 - Each check runs on its own and never depends on an earlier check's artifacts. If check 1 (`compile`) isn't selected, the checks use whatever is already in `bin/`.
@@ -75,6 +75,8 @@ Stage C  src/C_tail/E555_topper.py            CP-SAT break minimizer over bands 
          src/C_tail/E555_diver.c              the beamer's --end_dive/--end_polish on any board file; no DB;
                                                --holes/--pin_clue/--stop_row rebuild the top like the beamer first;
                                                --reopen re-dives a complete board's band, --local_search walks from it
+         src/C_tail/E555_reflow.c             most pieces with NO breaks on a partial, several fills each; --columns re-tiles
+                                               groups of whole columns/rows (twins: same board, other core); no DB
          src/C_tail/E555_ender.py             CP-SAT closer, never returns a worse board
 tools/   viewer, rank (--rescore), rotate (--sink), distiller (dive screen -> finish -> redive probe -> ender plan), extract_consensus, sort_rotations, clean_csv
 ```
@@ -97,7 +99,7 @@ tools/   viewer, rank (--rescore), rotate (--sink), distiller (dive screen -> fi
 
 - **A C flag lives in four places:** the `strcmp(argv[i], "--x")` parser, the usage text, `print_cmd()`, and that tool's Options table in `PROJECT_E555.md` (beamer §5.16, finalizer §6.10, roundhouse §7.5, Stage C §9.x). A behaviour change normally updates `PROJECT_E555.md` and adds or extends a check in `tests/run_tests.sh` in the same commit.
 - **The backtracker's DFS order is part of a file format.** `--resume` identifiers (format `bt1`, documented at "Resume identifier" in `E555_backtracker.c`) record a path through the exact search. Changing the cell choice (`pick_next_cell`, `order_key`) or the candidate order (`collect_candidates`) invalidates them: bump the version there.
-- **Determinism contract** (PROJECT_E555.md §5.15): the backtracker, the column extension, the dives and the diver write byte-identical output at any thread count, and checks compare 1 vs 4 threads. The beam is not like that: with `--rng_seed`, it repeats only on the same build and thread count. Keep work partitioning in the exact engines independent of the thread count.
+- **Determinism contract** (PROJECT_E555.md §5.15): the backtracker, the column extension, the dives and the diver write byte-identical output at any thread count (the reflow tool under `--nodes`), and checks compare 1 vs 4 threads. The beam is not like that: with `--rng_seed`, it repeats only on the same build and thread count. Keep work partitioning in the exact engines independent of the thread count.
 - Python code (Stage A, `tools/`, runners, tests) targets Python ≥ 3.9 and uses only the standard library. The exception is `ortools`, in the two CP-SAT tools.
 - **Judging a beam heuristic change:** run the old and new build with `--verbose` over the same border configurations and compare the logs with `python3 tests/compare_sweeps.py --labels before,after old.log new.log`. It pairs the `[sweep]` lines per configuration and runs an exact sign test. Rank on survivors and extinction depth, never on beam width: width climbs while survival collapses.
 - Commit subjects name the area first: `Beamer: …`, `Beamer/finalizer: …`, `PROJECT_E555: …`, `Gate: …`.

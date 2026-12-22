@@ -47,6 +47,7 @@ in seconds.
 | `09_backtracker_all_sides.sh` | backtracker | fill break-free as far as possible, from several directions | break-free partials → one board each | minutes |
 | `10_diver_quickstart.sh` | diver | finish partial boards with end dives and polish; HOLES + STOP_ROW rebuild lifted rows first | partials → complete boards | seconds to minutes |
 | `11_diver_reopen.sh` | diver | improve complete boards by re-diving their damaged band, never worse; `METHOD=local_search` walks from the board itself instead (being tried) | complete → complete | a minute a board, or more |
+| `12_reflow_quickstart.sh` | reflow | the most pieces with no breaks, several fills per board, and boards with another core | partials → fuller partials, no breaks | 30 s a board and thread |
 
 ## Which script when
 
@@ -291,6 +292,27 @@ if it beats the board, and start the next round from the better of the two.
   04c.
 - **Clue pieces.** A clue inside the band may move. Boards that must keep
   their clues go through 04c (the ender, `CLUES=1`) instead.
+
+## 12 -- reflow: the most pieces with no breaks
+
+```bash
+bash examples/12_reflow_quickstart.sh BOARDS=beam_out/beam_completions_random_11.csv CLUE_CENTER=1
+bash examples/12_reflow_quickstart.sh BOARDS=best.csv TIME_LIMIT=600 THREADS=20      # few, promising boards
+bash examples/12_reflow_quickstart.sh BOARDS=many.csv TIME_LIMIT=auto WALL_TIME=28800   # 8 h shared equally
+```
+
+| setting | default | meaning |
+|---|---|---|
+| `BOARDS`, `OUT` | the row-12 partial, `reflowed.csv` | partial boards in; several break-free fills of each out |
+| `TIME_LIMIT`, `WALL_TIME` | 30, 0 | seconds per board and thread; `auto` shares `WALL_TIME` equally |
+| `TIES` | 4 | different fills per board; the best fill of every twin is written besides |
+| `MAX_EMPTY` | none | write only boards with at most this many empty cells |
+| `TOP` | 20 | the best boards of the run, best first, in `<OUT>_top.csv` |
+| `COLUMNS_LIST`, `SIDES` | 4 to 12, `auto` | widths of the groups of columns (or rows) re-tiled, and the sides they stand on |
+| `CLUE_CENTER` | 0 | 1 keeps the centre clue on its cell |
+
+The output feeds any other tool: the diver, the backtracker and the ender close
+the empty cells with breaks. PROJECT_E555.md 9.6 has the stages and the numbers.
 
 ---
 

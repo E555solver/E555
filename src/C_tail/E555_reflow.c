@@ -12,29 +12,32 @@
  * breaks are lifted first.
  *
  * PER BOARD
- *   fill    Short, separate tries. A try walks: it lifts a small window (6-9
- *           cells) at an empty cell, refills it exactly with the lifted and the
- *           unplaced pieces, and keeps a refill with the fewest empty cells,
- *           chosen at random among equals; now and then it accepts one empty
- *           cell more. Sides always match, so every state is a legal board
- *           with holes. Each try starts from a random set of the board's small
- *           core swaps (1-3 placed pieces that unplaced ones can replace).
+ *   fill    Separate tries of a few seconds. A try walks: it lifts a small
+ *           window (6-9 cells) at an empty cell, refills it exactly with the
+ *           lifted and the unplaced pieces, and keeps a refill with the fewest
+ *           empty cells, chosen at random among equals; now and then it accepts
+ *           one empty cell more. Sides always match, so every state is a legal
+ *           board with holes. --halo layers of placed cells around the empty
+ *           region may move too, and each try starts from a random set of the
+ *           board's small core swaps (1-3 placed pieces that unplaced ones can
+ *           replace).
  *   twins   A twin is the same partial board with a different core: a block of
- *           whole lines (columns, or rows from the left or right side) from the
+ *           whole lines (--columns; rows from the left or right side) from the
  *           frame up to the empty region, re-tiled completely, no break, with
- *           its own and the unplaced pieces, and changed deep inside (--core).
- *           The search is an exact depth-first one in random order. A block
- *           that finishes gives every twin it has (done); one out of time
- *           reports the share of its tree it covered.
+ *           its own and the unplaced pieces. The search is an exact depth-first
+ *           one in random order. Blocks that fit in the time are searched to
+ *           the end (done); the wide rest gets random starts (sampled).
  *   race    The board and its twins share the time left: every one gets a
  *           try, the better half goes on, until one is left.
+ *   check   Every group of 1..--check_columns whole columns or rows of the best
+ *           board is lifted, and all ways to place one more piece are searched.
  *   output  the best --ties different fills of the board, the best fill of
  *           every twin; never less than the board itself.
  *
  * ORDER OF BOARDS. Fewest empty cells, then fewest breaks, then the highest
- * closing score: the matched edges if every empty cell took its best leftover
- * piece (an assignment problem, solved exactly; an upper bound when two empty
- * cells touch).
+ * closing score: the score of the full board if every empty cell took a leftover
+ * piece, chosen together for the most matches (the best possible when no two
+ * empty cells touch).
  *
  * REPEATABILITY. Each board has its own random streams, keyed by the board and
  * --rng_seed. With --nodes the work is counted, not timed, and the output does
@@ -234,17 +237,56 @@ static void canonical(const int16_t *g, int16_t *out) {
 
 #define CL_MAX 40
 
-/* Matched edges once every empty cell takes a leftover piece, one each, chosen
-   for the most matches with the pieces placed now; two empty cells that touch
-   count their joint as matched. -1 with more than CL_MAX empty cells. */
+static int sides_met(const int16_t *g, int x) {
+    int n = 0;
+    for (int d = 0; d < 4; d++) {
+        const int y = cell_at(x, d);
+        n += y >= 0 && g[y] >= 0 && g_side[g[x]][d] == g_side[g[y]][d ^ 2];
+    }
+    return n;
+}
+
+/* Two empty cells that touch were filled without looking at each other: swaps
+   and turns of the pieces put there, while they gain. */
+static void close_touching(int16_t *b, const int *hole, int nh, const bool *touch) {
+    bool more = true;
+    for (int pass = 0; pass < 4 && more; pass++) {
+        more = false;
+        for (int i = 0; i < nh; i++) {
+            if (!touch[i]) continue;
+            for (int j = 0; j < nh; j++) {
+                const int x = hole[i], y = hole[j], ox = b[x], oy = b[y];
+                int bx = ox, by = oy, top = sides_met(b, x) + (i == j ? 0 : sides_met(b, y));
+                const int top0 = top;
+                for (int t = 0; t < (i == j ? 4 : 16); t++) {
+                    const int nx = (i == j ? ox : oy) / 4 * 4 + (t & 3), ny = ox / 4 * 4 + (t >> 2);
+                    if (!seats(nx, x) || (i != j && !seats(ny, y))) continue;
+                    b[x] = (int16_t)nx; if (i != j) b[y] = (int16_t)ny;
+                    const int v = sides_met(b, x) + (i == j ? 0 : sides_met(b, y));
+                    if (v > top) { top = v; bx = nx; by = ny; }
+                }
+                b[x] = (int16_t)bx; if (i != j) b[y] = (int16_t)by;
+                more |= top > top0;
+            }
+        }
+    }
+}
+
+/* The score of the full board once every empty cell takes a leftover piece, one
+   each, chosen together for the most matches with the pieces placed now: the
+   best possible when no two empty cells touch, else reachable but perhaps not
+   the best. -1 with more than CL_MAX empty cells. */
 static int closing_score(const int16_t *g, int score) {
     int hole[CL_MAX], nh = 0, left[CL_MAX], nl = 0, joints = 0;
+    bool touch[CL_MAX] = { false };
+    uint8_t turn4[CL_MAX][CL_MAX];
     bool on[NC] = { false };
     for (int x = 0; x < NC; x++) {
         if (g[x] >= 0) { on[g[x] >> 2] = true; continue; }
         if (nh == CL_MAX) return -1;
+        for (int d = 0; d < 4; d++) { const int y = cell_at(x, d); touch[nh] |= y >= 0 && g[y] < 0; }
+        joints += touch[nh];
         hole[nh++] = x;
-        for (int d = 0; d < 2; d++) { const int y = cell_at(x, d); joints += y >= 0 && g[y] < 0; }
     }
     for (int p = 0; p < NC; p++) if (!on[p]) left[nl++] = p;
     int cost[CL_MAX + 1][CL_MAX + 1];           /* unmatched sides; 100 = no seat */
@@ -256,6 +298,7 @@ static int closing_score(const int16_t *g, int score) {
         }
         for (int j = 0; j < nl; j++) {
             int best = 100;
+            turn4[i][j] = 0;
             for (int s = 0; s < 4; s++) {
                 const uint8_t *e = g_side[left[j] * 4 + s];
                 int m = 0;
@@ -263,7 +306,7 @@ static int closing_score(const int16_t *g, int score) {
                     if ((want[d] == 0) != (e[d] == 0)) m = 100;
                     else m += want[d] > 0 && e[d] != want[d];
                 }
-                if (m < best) best = m;
+                if (m < best) { best = m; turn4[i][j] = (uint8_t)s; }
             }
             cost[i + 1][j + 1] = best;
         }
@@ -295,7 +338,13 @@ static int closing_score(const int16_t *g, int score) {
     }
     int miss = 0;
     for (int j = 1; j <= nh; j++) if (nh) { const int c = cost[p[j]][j]; miss += c > 4 ? 4 : c; }
-    return score + joints + sides - miss;
+    if (!joints) return score + sides - miss;
+    int16_t b[NC];
+    memcpy(b, g, sizeof b);
+    for (int j = 1; j <= nh; j++)
+        b[hole[p[j] - 1]] = (int16_t)(left[j - 1] * 4 + turn4[p[j] - 1][j - 1]);
+    close_touching(b, hole, nh, touch);
+    return count_board(b).score;
 }
 
 /* -- Candidates: the best different boards of one source --------------------- */
@@ -1487,7 +1536,6 @@ static void run_item(size_t i, int copy, Work *W) {
         }
         free(a);
     }
-#undef TRY
     if (check && empty && !halted()) {          /* on the best board of all */
         CandList *l = &me.l;
         for (int k = 0; k < R.ntwin; k++)
@@ -1496,7 +1544,14 @@ static void run_item(size_t i, int copy, Work *W) {
         memcpy(g, l->c[0].g, sizeof g);
         group_pass(g, &q, &W->w, &ck, o_time, &R.gs);
         if (R.gs.gains) { Cand c; cand_make(&c, g); cand_add(l, &c); }
+        const double rest = o_time - clk(&ck);  /* a check that ended early */
+        if (rest > 0.1 && !halted()) {
+            const int64_t k0 = key_of(&me.l.c[0]);
+            TRY(&me, rest);
+            if (l == &me.l && key_of(&me.l.c[0]) < k0) R.gs.full = 0;   /* a new best, unchecked */
+        }
     }
+#undef TRY
     R.sec = omp_get_wtime() - ck.t0;
 
     R.started = true;
@@ -1636,6 +1691,8 @@ static struct {
     double   sec, bsec, fsec;
     uint64_t hist[NC + 1], hist0[NC + 1];
     uint64_t sum0, sum1;
+    double   sumc;
+    int64_t  best_key;
     int      best_empty, best_close;
     char     best_id[400];
 } g_st;
@@ -1651,7 +1708,8 @@ static void emit(const Input *in, const Cand *c, const char *tag) {
     top_add(c, id, g_st.written);
     g_st.written++;
     g_st.hist[c->empty]++;
-    if (c->empty < g_st.best_empty || (c->empty == g_st.best_empty && c->close > g_st.best_close)) {
+    if (g_st.written == 1 || key_of(c) < g_st.best_key) {
+        g_st.best_key = key_of(c);
         g_st.best_empty = c->empty; g_st.best_close = c->close;
         snprintf(g_st.best_id, sizeof g_st.best_id, "%s", id);
     }
@@ -1669,12 +1727,12 @@ static void finish_board(size_t i) {
         snprintf(tag, sizeof tag, "f%d_%d", R->best[k].empty, k + 1);
         emit(in, &R->best[k], tag);
     }
-    int tb = NC, tc = 0;
+    const Cand *b = &R->best[0], *tb = NULL;    /* the best fill, the best twin's */
     for (int k = 0; k < R->ntwin; k++) {
         const Src *s = &R->twin[k];
         if (s->l.n) {
             const Cand *c = &s->l.c[0];
-            if (c->empty < tb || (c->empty == tb && c->close > tc)) { tb = c->empty; tc = c->close; }
+            if (!tb || key_of(c) < key_of(tb)) tb = c;
             snprintf(tag, sizeof tag, "t%c%dw%d_%d_%d", SIDE_NAME[s->side], s->start, s->W, c->empty, k + 1);
             const uint64_t before = g_st.written;
             emit(in, c, tag);
@@ -1687,7 +1745,6 @@ static void finish_board(size_t i) {
             write_board(g_tout, id, count_board(s->g).score, s->g);
         }
     }
-    const Cand *b = &R->best[0];
     printf("[board] line=%" PRIu64 " id=%s empty=%d->%d", in->line, in->id, k0.empty, b->empty);
     if (o_breaks) printf(" breaks=%d->%d", k0.breaks, b->breaks);
     printf(" close=%d ties=%d tries=%" PRIu64 " swaps=%d", b->close, R->nbest, R->fs.tries, R->nswap);
@@ -1695,18 +1752,23 @@ static void finish_board(size_t i) {
         printf(" blocks=%d/%d starts=%" PRIu64 " combos=%.2g twins=%d", R->nfull, R->nblock, R->starts,
                (double)R->nodes, R->ntwin);
         if (R->found > (uint64_t)R->ntwin) printf("(of %" PRIu64 ")", R->found);
-        if (tb < NC) printf(" twin_empty=%d twin_close=%d", tb, tc);
+        if (tb) printf(" twin_empty=%d twin_close=%d", tb->empty, tb->close);
     }
     if (R->gs.groups) printf(" checked=%" PRIu64 "/%" PRIu64, R->gs.full, R->gs.groups);
     printf(" written=%" PRIu64 " sec=%.1f\n", g_st.written - w0, R->sec);
     g_st.checked += R->gs.groups > 0; g_st.proven += R->gs.groups && R->gs.full == R->gs.groups;
     g_st.cgain += R->gs.gains;
     g_st.searched++;
-    g_st.hist0[tb < b->empty ? tb : b->empty]++;
-    g_st.sum0 += (uint64_t)k0.empty; g_st.sum1 += (uint64_t)(tb < b->empty ? tb : b->empty);
-    g_st.gain += b->empty < k0.empty || tb < k0.empty;
+    if (tb) {
+        const int64_t x = cand_key(tb->empty, tb->breaks, 0), y = cand_key(b->empty, b->breaks, 0);
+        g_st.twin_win += x < y;
+        g_st.twin_tie += x == y;
+        if (key_of(tb) < key_of(b)) b = tb;
+    }
+    g_st.hist0[b->empty]++;
+    g_st.sum0 += (uint64_t)k0.empty; g_st.sum1 += (uint64_t)b->empty; g_st.sumc += b->close;
+    g_st.gain += b->empty < k0.empty;
     g_st.twins += (uint64_t)R->ntwin; g_st.found += R->found;
-    g_st.twin_win += tb < b->empty; g_st.twin_tie += tb == b->empty;
     g_st.steps += R->fs.steps; g_st.tries += R->fs.tries; g_st.fsec += R->fs.sec;
     g_st.blocks += (uint64_t)R->nblock; g_st.full += (uint64_t)R->nfull;
     g_st.swaps += (uint64_t)R->nswap;
@@ -2101,8 +2163,9 @@ int main(int argc, char **argv) {
     printf("\n");
     if (g_st.searched) {
         const double n = (double)g_st.searched;
-        printf("[sum] empty cells: %.1f -> %.2f per board (best of the board and its twins); %" PRIu64
-               " of %" PRIu64 " improved\n", (double)g_st.sum0 / n, (double)g_st.sum1 / n, g_st.gain, g_st.searched);
+        printf("[sum] empty cells: %.1f -> %.2f per board (best of the board and its twins), closing score %.2f; %"
+               PRIu64 " of %" PRIu64 " improved\n", (double)g_st.sum0 / n, (double)g_st.sum1 / n, g_st.sumc / n,
+               g_st.gain, g_st.searched);
         printf("[sum] boards by empty cells:");
         for (int k = 0; k <= NC; k++) if (g_st.hist0[k]) printf(" %d:%" PRIu64, k, g_st.hist0[k]);
         printf("\n");
