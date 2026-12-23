@@ -416,6 +416,7 @@ typedef struct {
     omp_lock_t lock;
     Snap      *best; uint32_t best_n, best_cap;   /* a uniform sample of the ties */
     uint64_t   found;                   /* boards found at best_depth */
+    bool       recount;                 /* the next board at best_depth starts the count again */
     uint64_t   rng;
     int        best_depth;
     int        best_back;               /* the most far-end pieces on a deepest board */
@@ -1668,7 +1669,7 @@ static inline bool cannot_help(int depth) {
 static void sh_reset(RhShared *sh, uint64_t seed) {
     sh->best_n = 0; sh->best_depth = -1; sh->bound = 0; sh->found = 0; sh->best_back = 0;
     sh->rng = seed | 1;
-    sh->truncated = false; sh->stop = 0;
+    sh->truncated = false; sh->stop = 0; sh->recount = false;
     if (sh->best_cap < g_tie_pool) {
         sh->best_cap = g_tie_pool;
         sh->best = xrealloc(sh->best, sh->best_cap * sizeof(Snap));
@@ -1682,8 +1683,8 @@ static void offer_board(void) {
     if (cannot_help(RH->n_placed)) return;
     RhShared *sh = RH->sh;
     omp_set_lock(&sh->lock);
-    if (RH->n_placed > sh->best_depth) {
-        sh->best_n = 0; sh->found = 0; sh->best_depth = RH->n_placed;
+    if (RH->n_placed > sh->best_depth || (sh->recount && RH->n_placed == sh->best_depth)) {
+        sh->best_n = 0; sh->found = 0; sh->best_depth = RH->n_placed; sh->recount = false;
         sh->best_back = 0;
         __atomic_store_n(&sh->bound, (uint64_t)(sh->best_depth + 1), __ATOMIC_RELAXED);
         int gain = RH->n_placed - RH->input_placed;
@@ -2793,6 +2794,7 @@ static void split_round1(size_t alive) {
         if (m->stop_now) return;
         if (m->task_n >= want || L >= rd->top_level || m->task_n > 200000) break;
         L++;
+        m->sh->recount = true;          /* the next walk meets this one's boards again */
     }
     const size_t ntask = m->task_n;
     if (!ntask) return;
@@ -4633,7 +4635,8 @@ static void run_pass(int pass) {
     g_pass = pass; g_boards_done = 0; g_boards_total = n;
     set_direction(o_reverse ^ ((pass - 1) & 1));
     if (o_trim && o_W == MAX_W) shared_db_build();
-    bool parallel = g_nthreads > 1 && n >= (uint32_t)g_nthreads;
+    /* one side takes well under a second: never worth splitting */
+    bool parallel = g_nthreads > 1 && (n >= (uint32_t)g_nthreads || o_rounds == 1);
     g_split = !parallel;
     if (o_passes > 1) {
         char b[32];
@@ -6411,8 +6414,9 @@ int main(int argc, char **argv) {
         if (g_max_wall_sec > 0) printf("%gs", g_max_wall_sec); else printf("none");
         printf(" max_emitted=");
         if (g_max_boards) printf("%" PRIu64 "\n", g_max_boards); else printf("none\n");
-        printf("[cfg] threads=%d (one board per thread while at least %d remain, else each board's "
-               "search is split over all threads)", g_nthreads, g_nthreads);
+        printf("[cfg] threads=%d (one board per thread", g_nthreads);
+        if (o_rounds > 1) printf("; with fewer than %d searches, each is split over all threads", g_nthreads);
+        printf(")");
         if (g_clue_mask) printf(" clues=%s%s", g_clue_mask & CLUE_CENTER ? "center" : "",
                                 (g_clue_mask & CLUE_CORNERS) ? (g_clue_mask & CLUE_CENTER ? "+corners" : "corners") : "");
         for (int k = 0; k < 4; k++) if (g_pin_corner[k] >= 0) printf(" %s=%d", k_corner_name[k], g_pin_corner[k]);

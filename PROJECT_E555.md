@@ -2389,8 +2389,8 @@ written again; `[sum] not written:` counts both kinds. `--emit_any` writes
 every result instead, even below the input, and no input. `SKIP` boards (not
 searched) are not written.
 
-Threads: with at least as many searches in a pass as threads, each thread runs
-its own (its own database and oracles; with as many families as threads, a
+Threads: with at least as many searches in a pass as threads, and always with
+`--rounds 1`, each thread runs its own (its own database and oracles; with as many families as threads, a
 family's searches run on one thread and share its database); with fewer, they
 run one at a time, the database and oracle sweeps use every thread, and round
 1 is cut into subtrees the threads share, with one deepest-board bound. Which
