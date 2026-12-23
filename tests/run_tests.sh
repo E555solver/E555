@@ -108,7 +108,7 @@ ALL_STEPS=(
     "finalizer_top_lock|extra|finalizer|a clean border locks its top rows (--keep_ring: its ring); --backtrack_row and --end_dive reach the solution"
     "roundhouse_synth|core|roundhouse|REGRESSION: rebuilds the solution at strip widths 3 and 5"
     "roundhouse_two_rounds|extra|roundhouse|closes the board in two rounds, rotating between them"
-    "roundhouse_cache|extra|roundhouse|4 rounds keep the known solution (open start, --keep_base, --trim; the beam alike at 1 and 4 threads); --keep_base reopens the block in round 4; --passes reverses and holds"
+    "roundhouse_cache|extra|roundhouse|4 rounds keep the known solution (open start, --keep_base, --trim, --no_edge; the beam alike at 1 and 4 threads); --keep_base reopens the block in round 4; --passes reverses and holds"
     "roundhouse_legal|extra|roundhouse|every emitted board is break-free and frame-legal; the final side grows back from its far end (--one_end: not)"
     "roundhouse_cw|extra|roundhouse|--cw mirrors the seed, so the spiral runs the other way round"
     "roundhouse_hold_band|extra|roundhouse|--hold_band keeps the far half of the final side and searches the near half (refused with 4 rounds); a search falling short writes its input (--emit_any: its result)"
@@ -1874,14 +1874,16 @@ step_roundhouse_cache() {
     # 4 rounds keep only the core: round 1 starts open (W=3), on the kept base
     # (--keep_base), or as a beam that keeps the input's path (--trim 1, W=4;
     # bare --trim: its first beam completes round 4 and the sampling stops).
+    # --no_edge: the same without the frame, 196 inner pieces.
     for dir in --ccw --cw; do
         for rot in 0 1 2 3; do
-            for mode in "3" "3 --keep_base" "4 --keep_base --trim 1" "4 --trim"; do
+            for mode in "3" "3 --keep_base" "4 --keep_base --trim 1" "4 --trim" "4 --trim --no_edge"; do
+                want=256; [[ $mode == *no_edge* ]] && want=196
                 tag="${dir#--}${rot}_$(echo "$mode" | tr -d ' -')"
                 log="$OUT/roundhouse_r4_$tag.log"
                 bin/E555_roundhouse data/synth_seed.txt data/synth_solution_480.csv \
                     "$OUT/rh_r4_$tag.csv" --rounds 4 --strip_width $mode --rotate "$rot" "$dir" > "$log"
-                grep -q "pieces=256->256" "$log" || \
+                grep -q "pieces=$want->$want" "$log" || \
                     { grep "\[board\]" "$log"; fail "--rounds 4 W=$mode $dir --rotate $rot lost the known solution"; }
             done
         done
@@ -1889,7 +1891,7 @@ step_roundhouse_cache() {
     grep -q " beams=1 best_beam=1 " "$OUT/roundhouse_r4_ccw0_4trim.log" && \
         grep -q "^\[sum\] --trim per board: 1.0 beams, .* ended by: complete 1$" "$OUT/roundhouse_r4_ccw0_4trim.log" || \
         { grep "\[board\]\|\[sum\] --trim" "$OUT/roundhouse_r4_ccw0_4trim.log"; fail "bare --trim did not stop at its first beam on the solution"; }
-    echo "ok: --rounds 4 keeps the known solution at every rotation, both ways, with --keep_base and --trim"
+    echo "ok: --rounds 4 keeps the known solution at every rotation, both ways, with --keep_base, --trim and --no_edge"
     # --keep_base: round 4 lifts the base block and closes the corner again
     # (levels 0..15); --one_end keeps the block and ends on it.
     for e in "" --one_end; do

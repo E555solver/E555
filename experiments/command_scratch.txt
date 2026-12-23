@@ -139,3 +139,9 @@ bin/E555_diver data/seed_Edge5.txt rf_twins.csv rf_twins_dived.csv --end_dive 20
 # 2026-12-22: reflow with sliding columns from the bottom and the top, for empty cells that touch each other.
 bin/E555_reflow data/seed_Edge5.txt my_partials.csv rf_slide.csv --clue_center --columns --sides b,t --time_limit 30 --top 50 \
   --threads 20 --print_cmd > rf_slide.out 2>&1
+
+# 2026-12-23: the inner pieces alone (--no_edge), looking for the most of the 196 with no breaks: the row-11 boards of the command above at W=4, 1 min each (1200 boards an hour on 20 threads), then your complete 463-465 boards at W=5 (~10 min).
+bin/E555_roundhouse data/seed_Edge5.txt beam_kb11/beam_completions_random_11.csv ne_kb11.csv --no_edge --rounds 4 \
+  --strip_width 4 --trim --time_limit 60 --clue_center --ties 4 --threads 20 --print_cmd > ne_kb11.out 2>&1
+bin/E555_roundhouse data/seed_Edge5.txt best46.csv ne_46.csv --no_edge --rounds 4 --strip_width 5 --trim --time_limit 60 \
+  --emit_any --ties 4 --threads 20 --print_cmd > ne_46.out 2>&1

@@ -2383,8 +2383,11 @@ written beside it.
 Every searched board leaves at least one row, so roundhouse calls chain
 without losing boards. A result scoring below its input is not written; a
 board none of whose results reaches its input's score is written as it came
-(`i`). A `DUP` board counts its twin's results, so it is written back only
-when they score below it. A board identical to one already written is not
+(`i`). The first new board of a run with all 196 inner pieces and no break
+between them, with a score of 466 or more, with 5 or fewer empty cells and no
+break, or with score 480 gets a `*** Congratulations!` line, each once per run
+(also in `E555_reflow`, 9.6). A `DUP` board counts its twin's results, so it is
+written back only when they score below it. A board identical to one already written is not
 written again; `[sum] not written:` counts both kinds. `--emit_any` writes
 every result instead, even below the input, and no input. `SKIP` boards (not
 searched) are not written.
@@ -2429,6 +2432,7 @@ well short of the top. The useful output is the deepest board, for Stage C.
 | `--keep_base` | off | 4 rounds: also keep round 1's base (frame row 0, columns 16-W..15) when the board has it complete and matched; round 1 grows from it, round 4 lifts the W x W block it ends in and searches it again from the corner (with `--one_end` or `--stop_row`: ends on it) (7.2) |
 | `--one_end` | off | grow the final side from its start only; default: from every node, also back from its far end (the closing corner; with `--keep_base` the block is searched again), pieces of both ends counted (7.1) |
 | `--trim [N]` | off | 4 rounds: sample rounds 1..3 with beams, round 4 exact from each set of sides they complete. Alone: beam after beam, each finding other sides, until `--time_limit` or until no new sides complete. With N: one beam of N boards (7.8). Off (or 0) = exhaustive |
+| `--no_edge` | off | ignore the frame: edge and corner pieces are taken off and their cells stay empty; a side of W is W-1 layers of inner pieces (7.9) |
 | `--passes N` | 1 | rounds 1..3: passes, alternating direction, each from every tie of the last (7.3) |
 | `--stop_row R` | -- | stop the final side at frame level R (not with `--hold_band` or `--passes` above 1) |
 | `--BL/--BR/--TL/--TR P` | -- | pin a corner piece by its role on the input board |
@@ -2698,6 +2702,36 @@ boards placed, the best pieces and the seconds.
   with the same number of pieces on nearly every board.
 
 `--trim` is not exhaustive: it can miss a tiling that exists.
+
+### 7.9 `--no_edge` -- the inner pieces alone
+
+`--no_edge` looks for boards with many of the 196 inner pieces placed and no
+frame. The 56 edge pieces and the 4 corners are taken off every input board and
+their cells stay empty, so `pieces=` counts inner pieces and 196 is a complete
+inner board (tag `s`).
+
+- **Width.** The frame column still counts: `--strip_width W` searches W-1
+  layers of inner pieces, W = 2 the outermost one only. The kept region is the
+  same as with edges, without its frame cells.
+- **Search.** The same rounds, over frame rows 1..14. The first and the last
+  row of a side are any chain of inner pieces that fits the neighbour on its
+  left, so there are many more starts than with border chains, and nearly every
+  corner can be passed. The final side is grown from both ends. Before its
+  search, every start of both ends is tried alone, and only those deep enough
+  to tie the best board are used.
+- **Duplicates.** Boards that differ only in their frame become the same board
+  and are searched once (`DUP`).
+- **Not available** with `--keep_base` and the corner pins (they are about frame
+  pieces), `--columns` and `--reflow`.
+
+Use it with `--rounds 4 --trim` and time per board: unlike with edges, later
+beams at W = 4 do complete other sides and add levels. W = 4 fits boards with
+full rows and left columns, W = 5 centre-block boards and complete boards whose
+breaks lie in the five outer rows and columns. A complete board with a few
+breaks scores above its break-free result, so add `--emit_any` for those, or
+the input is written back instead (7.3). The gap left in the last
+side is the limit: its first levels fit easily, then the few pieces left stop
+fitting, as with edges.
 
 ## 8. The whirlpool -- re-growing from every side
 

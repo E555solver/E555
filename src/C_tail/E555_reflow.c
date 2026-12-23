@@ -2121,6 +2121,38 @@ static struct {
     char     best_id[400];
 } g_st;
 
+/* A line for the user when a new board is a special one: each kind once per run. */
+static void congratulate(const Input *in, const Cand *c, const char *id) {
+    static bool said[4];
+    if (!memcmp(in->kept ? in->kept : in->g, c->g, sizeof c->g)) return;
+    int inner = 0;                              /* matches between inner cells */
+    for (int x = PUZZLE_SIDE + 1; x < NC - PUZZLE_SIDE - 1; x++) {
+        const int row = x / PUZZLE_SIDE, col = x % PUZZLE_SIDE;
+        if (col == 0 || col == PUZZLE_SIDE - 1 || c->g[x] < 0) continue;
+        for (int d = 0; d < 2; d++) {
+            const int y = cell_at(x, d);
+            if ((d ? col : row) == PUZZLE_SIDE - 2 || c->g[y] < 0) continue;
+            inner += g_side[c->g[x]][d] == g_side[c->g[y]][d ^ 2];
+        }
+    }
+    if (inner == 364 && !said[0]) {
+        said[0] = true;
+        printf("*** Congratulations! Full inner board: all 196 inner pieces placed (%s) ***\n", id);
+    }
+    if (c->score >= 466 && !said[1]) {
+        said[1] = true;
+        printf("*** Congratulations! High score: %d of 480 (%s) ***\n", c->score, id);
+    }
+    if (c->empty <= 5 && !c->breaks && !said[2]) {
+        said[2] = true;
+        printf("*** Congratulations! Nearly full board: %d empty and no breaks (%s) ***\n", c->empty, id);
+    }
+    if (c->score == 480 && !said[3]) {
+        said[3] = true;
+        printf("*** Congratulations! Full solution: 256 pieces, score 480 (%s) ***\n", id);
+    }
+}
+
 static void emit(const Input *in, const Cand *c, const char *tag) {
     char why[128], id[400];
     if (!board_ok(c->g, o_breaks, why, sizeof why))
@@ -2129,6 +2161,7 @@ static void emit(const Input *in, const Cand *c, const char *tag) {
     if (!is_new(c->g, &g_st.exact, &g_st.near)) return;
     snprintf(id, sizeof id, "%s_%" PRIu64 "%s", in->id, in->line, tag);
     write_board(g_out, id, c->score, c->g);
+    congratulate(in, c, id);
     top_add(c, id, g_st.written);
     g_st.written++;
     g_st.hist[c->empty]++;

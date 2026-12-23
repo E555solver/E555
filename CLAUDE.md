@@ -66,7 +66,8 @@ Stage B  src/B_beam/E555_beamer.c             5-5-5 chain DB + wide beam + colou
                                                --passes re-searches the other way round
                                                from every tie (LNS); --rounds 4 frees all but a
                                                centred core; --trim samples its rounds 1..3
-                                               with beams until --time_limit (N: one beam)
+                                               with beams until --time_limit (N: one beam);
+                                               --no_edge: inner pieces only, the frame stays empty
                                                --columns [a,b,..] slides a W-column window (or
                                                visits the listed ones), refilling it bottom-up
                                                (no column ends lower)
