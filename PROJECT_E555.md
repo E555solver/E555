@@ -2686,6 +2686,13 @@ boards placed, the best pieces and the seconds.
 - The input should have complete left columns beside its full rows (at least
   W - 1), or `--keep_base`. Then its own sides 1..3 exist, and the first beam
   is already as good as a long search on most boards.
+- **Boards with full rows and left columns:** the first beam finds what there
+  is to find. Later beams complete thousands of other sides at W = 5 without a
+  longer side 4, and none at all at W = 4. Use `--trim 1000`: seconds a board,
+  so thousands of boards are practical.
+- **Centre-block boards** at W = 5: their own sides 1..3 are not complete, so
+  the first beam starts lower and later beams do add levels. Use bare `--trim`
+  and give it minutes a board. At W = 4 side 3 does not complete on them.
 - **`--keep_base`** starts side 1 on the board's own base, which is faster and
   keeps that corner. Without it side 4 rebuilds the corner from its far end,
   with the same number of pieces on nearly every board.
