@@ -2421,20 +2421,20 @@ well short of the top. The useful output is the deepest board, for Stage C.
 |---|---|---|
 | `--rounds N` | 3 | 1..4 bands; 4 keeps only the centred core (7.2) |
 | `--strip_width W` | 4 | 2..5; 0 = narrowest usable (`--columns`: the window, 1..8, default 3) |
-| `--rotate K` | 1 | -3..3 quarter-turns before the cut (`--columns`: default 0) |
+| `--rotate K` | 1 | -3..3 quarter-turns before the cut (`--columns`: default 0; `--trim`: by default the final side is each board's emptiest one) |
 | `--ccw` / `--cw` | `--ccw` | spiral direction (of pass 1) |
 | `--columns [a,b,..]` | off | slide a W-column window across the frame, refilling it from the bottom; no column ends lower. With a list, only the windows starting at those frame columns, in that order (7.6) |
 | `--reflow [a,b,..]` | off | free the `--columns` windows and write every break-free re-tiling of their cells (same cells, same score), each board once (7.7) |
 | `--hold_band` | off | rounds 1..3: keep the occupied cells in the half of the final side opposite the traversal and search the other half (7.3) |
 | `--keep_base` | off | 4 rounds: also keep round 1's base (frame row 0, columns 16-W..15) when the board has it complete and matched; round 1 grows from it, round 4 lifts the W x W block it ends in and searches it again from the corner (with `--one_end` or `--stop_row`: ends on it) (7.2) |
 | `--one_end` | off | grow the final side from its start only; default: from every node, also back from its far end (the closing corner; with `--keep_base` the block is searched again), pieces of both ends counted (7.1) |
-| `--trim [N]` | off | 4 rounds: rounds 1..3 as a beam keeping the N best boards per level by closure key, plus the input's own path; round 4 exact from each round-3 completion. Bare `--trim`: widths 100, 300, 1000, .. 100,000 until two add no piece (7.8). Off (or 0) = exhaustive |
+| `--trim [N]` | off | 4 rounds: sample rounds 1..3 with beams, round 4 exact from each set of sides they complete. Alone: beam after beam, each finding other sides, until `--time_limit` or until no new sides complete. With N: one beam of N boards (7.8). Off (or 0) = exhaustive |
 | `--passes N` | 1 | rounds 1..3: passes, alternating direction, each from every tie of the last (7.3) |
 | `--stop_row R` | -- | stop the final side at frame level R (not with `--hold_band` or `--passes` above 1) |
 | `--BL/--BR/--TL/--TR P` | -- | pin a corner piece by its role on the input board |
 | `--ties N`, `--tie_depth N` | 1, 2 | most different boards kept per search, and how much they differ (7.3; `--reflow`: variants per input, default all, and the rows below a column's top a change must reach, default 0, 7.7) |
 | `--breaks B` | 0 | greedy fill with at most B mismatches (`--columns`: each column may hold B breaks, on its pieces' left or bottom sides, 7.6) |
-| `--time_limit S` | 600 | seconds per search (`--columns`: per window, default 10; `--reflow`: per window, default none) |
+| `--time_limit S` | 600 | seconds per search (bare `--trim`: default 180; `--columns`: per window, default 10; `--reflow`: per window, default none) |
 | `--wall_time S`, `--max_emitted N` | 0, 0 | per run |
 | `--emit_any` | off | write each search's results even when they score below its input (default: such results are dropped and the input is written back, tag `i`, 7.3) |
 | `--clue_center`, `--clue_corners` | off | 7.3 |
@@ -2633,148 +2633,64 @@ reshuffles its own). An input with a break is `SKIP`ped.
   time. `--breaks`, `--emit_any` and the strip flags other than `--ties` and
   `--tie_depth` are refused.
 
-### 7.8 `--trim` -- a beam through rounds 1..3
+### 7.8 `--trim` -- sampling the four sides
 
-With 4 rounds the exhaustive search must enumerate every tiling of rounds
-1..3 before round 4 sees one, and from W = 4 up it thrashes there (7.2).
-`--trim N` runs rounds 1..3 as a beam instead:
+With `--rounds 4` the exhaustive search must go through every tiling of sides
+1..3 before side 4 sees one, and from W = 4 up it never gets there (7.2).
+`--trim` samples instead: beams complete sides 1..3, and side 4 is searched
+exactly from every completed set, from both ends (7.1).
 
-- **Layers.** Each layer places one more level on every board it keeps. The
-  children come from the exact search itself (one level of `strip_dfs`, or
-  the round's start: open start, border chains), so every filter, the oracles
-  and the round changes apply unchanged.
-- **Selection.** Children with the same future are merged: the same pieces
-  placed, round, level and end signature, and the same colours still facing a
-  later round (round 1's open bottoms, the previous round's end while it walls
-  this one). The N with the best closure key (7.2) stay, ties by push order,
-  plus the node that so far repeats the input's own pieces. So when the input
-  tiles rounds 1..3 (a `--keep_base` board), round 4 is searched from it.
-- **Round 4** runs exactly from each round-3 completion, best key first,
-  sharing the depth bound and the tie pool. A beam that dies before writes its
-  deepest dead ends. One that runs out of time writes its deepest layer.
-- **Determinism.** A layer's children are merged in node order, so the beam
-  is the same at any thread count. Round 4's ties depend on timing, as in the
-  exhaustive search.
-- **Cost.** Linear in N, plus the start layers. Round 1's open start and each
-  corner add every live start to the pool: at W = 5 that is about 5 M open
-  starts per beam (~4 s) and about 5,000 corner chains per kept board.
+**One beam** (`--trim N`):
+- **Layers.** Each layer places one more level of W pieces on every board it
+  keeps, with every filter of the exact search. A level is scored by its
+  colours before it is placed (the change of the closure key, 7.2), and only
+  the 16 best levels of each board are.
+- **Selection.** Boards with the same future are merged: same pieces, round,
+  level and end colours, and the same colours still facing a later side. The N
+  best by closure key stay.
+- **Corners.** A new side starts with thousands of border chains per board, so
+  only N/100 boards (at least 50) go round a corner, with that many more
+  starts each.
+- **The board's own sides** are kept in the beam whatever their score. When
+  the input tiles sides 1..3, side 4 is always searched from it.
+- **Same result at any thread count**, up to the choice among side 4's ties.
 
-**Bare `--trim` (auto width)** runs beams of width 100, 300, 1000, 3000, ..
-up to 100,000 in turn, and stops when:
-- two widths in a row add no piece (`flat`);
-- a beam dropped nothing, so it was exact (`exact`);
-- round 4 completed (`complete`);
-- `--time_limit` ran out (`time`);
-- or 100,000 was done (`widest`).
+**Bare `--trim`** repeats beams until the time is over:
+- The first (N = 1000) keeps the board's own sides.
+- Each later one (N = 10,000) adds a little random noise to the scores, so it
+  completes other sides. A set of sides already searched is skipped, and all
+  beams share the deepest result.
+- It ends at `--time_limit` (default 180 s here), when two beams in a row
+  complete no new sides, when the first beam dropped nothing (it was the
+  exhaustive search), or when the board is complete.
 
-A later width keeps only boards deeper than the best so far, so the result
-and its ties come from the width that reached it. The `[board]` line gives
-that width (`trim=1000`). The summary counts, over all searches, the widths
-that found the results and why the widening stopped:
-`[sum] --trim widths that found the results: 100:6 300:1 1000:1; widening
-stopped: flat 8`. `--verbose` adds one line per width: N, where the beam
-ended (`completions=` handed to round 4, or `died_at=roundR/levelL`), the
-boards pushed, the best pieces so far (`(no gain)` when it did not grow),
-seconds, and the stop reason on the last.
+**Final side.** Without `--rotate`, `--trim` turns each board so that side 4 is
+its emptiest side. Side 4 is the only one that may stay unfinished, so a wrong
+turn loses many pieces.
 
-**Measured** (8 real boards: beamer `--stop_row 10 --center_block 10,12`,
-198..203 pieces; `--rotate 2 --clue_center`, 4 threads, one search each;
-times per search include the W-wide database, ~10 s at W = 5):
+**Threads and memory.** With at least as many boards as threads, each board
+runs on one thread, and `--time_limit` is then seconds of one core. At
+`--strip_width 5` all threads share one database of every piece, built once
+(about 4 GB); narrower widths build a small one per board.
 
-| W | exhaustive | `--trim 1000` | bare `--trim` |
-|---|---|---|---|
-| 3 | 156.2 avg, < 0.1 s; round 1 or 2 never completes | 154.8 avg | 156.2 avg; stops `exact` on 7 of 8 boards (the beam was the exhaustive search) |
-| 4 | 187.5 avg in 20 s (`BUDGET`); round 3 never completes | 170.5 avg in ~0.5 s; round 3 never | 177.5 avg; every width dies in round 3 |
-| 5 | 197.2 avg in 20 s (`BUDGET`); round 3 never completes | 195.4 avg in ~13 s; rounds 1..3 complete on all 8 | 196.0 avg in 22..163 s; found at width 100 (6 boards), 300, 1000; all stop `flat` |
+**Output.** The `[board]` line adds `beams=`, `best_beam=` (the beam that found
+the result; 1 = the board's own sides or close to them) and `completions=`
+(sets of sides 1..3 searched). The summary averages them and counts why the
+boards ended. `--verbose` prints a `[trim]` line for every beam that gained
+pieces and for the last one: N, `completions=` or `died_at=roundR/levelL`, the
+boards placed, the best pieces and the seconds.
 
-Choosing N:
-- **W = 3:** no trim. The exhaustive search ends in well under a second, and
-  bare `--trim` stops `exact` anyway.
-- **W = 4:** rounds 1..3 did not complete with either method on these boards,
-  and the exhaustive search, bounded by `--time_limit`, went deeper (its
-  depth-first dives reach further into round 3 than any beam).
-- **W = 5:** use bare `--trim`, or `--trim 300` for a fixed cost of ~6 s per
-  search plus its database. Every width from 100 up completes rounds 1..3.
-  Wider beams added pieces on 2 of 8 boards (300 on one, 1000 on another) and
-  nothing beyond 1000. Round 4, 80 cells exact, is what limits the result.
-- A larger N pays when `--verbose` shows `died_at=` moving deeper as N grows.
-  When a width already reaches round 4 (`completions=`), widen only while
-  the `[trim]` lines still gain pieces.
+**Which width:**
+- Use W = 15 - S for a board complete up to row S. A wider strip takes complete
+  rows apart, and sides 1..3 give back only W levels of what it removes.
+- The input should have complete left columns beside its full rows (at least
+  W - 1), or `--keep_base`. Then its own sides 1..3 exist, and the first beam
+  is already as good as a long search on most boards.
+- **`--keep_base`** starts side 1 on the board's own base, which is faster and
+  keeps that corner. Without it side 4 rebuilds the corner from its far end,
+  with the same number of pieces on nearly every board.
 
-**Measured on `--keep_base` boards** (beamer `--stop_row S
---backtrack_min_col W-1`, W = 15-S; `--rotate 2 --strip_width W --keep_base
---clue_center`, 4 threads):
-
-- **The ring is nearly rigid.** On one W = 4 board the exhaustive search ended
-  (`DONE`) in 66 min and 240 G nodes. It found 27.3 M round-1 tilings and
-  49.4 M round-2 completions, but only 1 round-3 completion: the input's own.
-  - With round 1 fixed to the input's, the exact counts over 23 boards were
-    1..51 round-2 tilings and 1..4 round-3 completions.
-  - At W = 5 (one board), 11,422 round-2 tilings fed 3.2 M round-3 starts and
-    ended in 6 completions, the same as with round 2 fixed as well.
-  - Round 3 loses about 80% of its boards per level.
-- **Results.** Every result is core + base + rounds 1..3 + W pieces per
-  round-4 level grown from the far corner: 212 or 216 at W = 4; 206, 211 or
-  216 at W = 5. Input pieces in the beamer's extension past the base are lost
-  unless round 4 reaches them. These numbers and those below, up to "Both
-  ends", were measured one-ended (what `--one_end` gives).
-| W (S) | cores | input | `--trim 1` | bare `--trim` | `--trim 100000` |
-|---|---|---|---|---|---|
-| 4 (11) | 65 | 208.8 | 212.7 | 212.9 (0.4 s) | 212.9 (32 s) |
-| 5 (10) | 47 | 202.1 | 207.4 | 208.2 (10 s) | 208.2 at 10,000 (53 s) |
-
-- **Where bare `--trim` gains.** It beat the input's path on 4 of 65 W = 4
-  cores and 7 of 47 W = 5 cores, by one level each, through round-3 variants
-  close to the input's. Wider beams found nothing more.
-- **Without `--keep_base`** 23 of these W = 4 boards drop from 209.2 to
-  201.4, because round 4 must rebuild the top-left block from the far corner.
-- **A wider core than 15-S** makes round 4 rebuild a complete beam row:
-  W = 5 on stop-row-11 boards gives 194.2 at width 1000, against 209.2.
-- **Supply of input boards.** Stop row 10 with min_col 4 wrote 2,860 boards
-  in 6 min; stop row 11 with min_col 3 wrote 80 in 50 min. Stop row 12
-  (W = 3) wrote none in 45 min: 9 row-12 boards in 233 G nodes, none with
-  min_col 2.
-- **`--backtrack_unlock_right 4` boards** (stop row 11) leave two adjacent
-  sides open, so the input tiles rounds 1..3 in no orientation, and every one
-  loses pieces. The best, `--rotate 3 --cw`, went from 191.4 to 178.3 at
-  width 300, 185.3 at 100,000 and 189.0 at 1,000,000 (6 min a board);
-  round 3 never completed.
-
-**Both ends** (the default now; bare `--trim`, the same boards):
-
-| W (S) | `--keep_base`, one end | block kept, far end at dead ends | block lifted (default) | open start, one end | open start, both |
-|---|---|---|---|---|---|
-| 4 (11) | 212.9 | 213.3 (0.3 s) | **213.5** (0.5 s) | 201.4 (23 cores, width 1000) | 213.5 (0.6 s) |
-| 5 (10) | 208.2 | 208.2 (9 s) | 208.6 (13 s) | -- | **208.8** (21 s) |
-
-- With the block kept, the far end rarely fits: the level next to it must
-  match W+1 fixed colours. 5 of 65 W = 4 cores gained one or two levels
-  (best 216 -> 220), none at W = 5. `--one_end` gives the same pieces as
-  before on every board.
-- With the block lifted (the default), round 4 rebuilds it from the corner.
-  Against the kept block it is never worse (89 boards) and better on 6 (one
-  level each). It equals the open start at W = 4 and trails it on 2 of 47 at
-  W = 5, in 60% of its time. Ties are each found once (`found` = boards
-  written with `--tie_depth 0`); at the default `--tie_depth 2` the deepest
-  boards of a search differ only next to the gap and count as one variant.
-- Without the base, round 4 rebuilds the corner block from the far end: every
-  board gains over the one-ended open start. Board by board against the kept
-  block (far end at dead ends), it is better on 7 of 89 (one level each) and
-  worse on none, but takes 2 to 2.4 times as long, and 30 of 89 results
-  replace the input's corner block with other pieces at the same count.
-- A wider core: W = 5 on stop-row-11 boards (width 1000) goes from 194.2 to
-  208.4 (best 216), against 209.2 in.
-- With `--rounds 3 --rotate -1` on the 42 W = 4 results, the final side is
-  round 4's open band. One-ended, every board lost pieces (212.8 -> 200.1);
-  two-ended, none did (213.1, 3 gained).
-
-On these boards use bare `--trim` with `--keep_base`: round 1 starts from the
-base's one signature, not from every record beside the core, and round 4
-searches the block again from the corner. The open start is an occasional
-extra try, for a level on a few boards.
-
-`--trim` is not exhaustive. It can miss a tiling the exhaustive search finds,
-and the closure key is a weak guide where the pieces run out.
+`--trim` is not exhaustive: it can miss a tiling that exists.
 
 ## 8. The whirlpool -- re-growing from every side
 

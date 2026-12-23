@@ -1873,7 +1873,7 @@ step_roundhouse_cache() {
     rh_fixtures
     # 4 rounds keep only the core: round 1 starts open (W=3), on the kept base
     # (--keep_base), or as a beam that keeps the input's path (--trim 1, W=4;
-    # bare --trim: the first width completes round 4 and the widening stops).
+    # bare --trim: its first beam completes round 4 and the sampling stops).
     for dir in --ccw --cw; do
         for rot in 0 1 2 3; do
             for mode in "3" "3 --keep_base" "4 --keep_base --trim 1" "4 --trim"; do
@@ -1886,10 +1886,9 @@ step_roundhouse_cache() {
             done
         done
     done
-    grep -q "trim=100 " "$OUT/roundhouse_r4_ccw0_4trim.log" && \
-        grep -q "^\[sum\] --trim widths that found the results: 100:1; widening stopped: complete 1$" \
-            "$OUT/roundhouse_r4_ccw0_4trim.log" || \
-        { grep "\[board\]\|\[sum\] --trim" "$OUT/roundhouse_r4_ccw0_4trim.log"; fail "bare --trim did not stop at width 100 on the solution"; }
+    grep -q " beams=1 best_beam=1 " "$OUT/roundhouse_r4_ccw0_4trim.log" && \
+        grep -q "^\[sum\] --trim per board: 1.0 beams, .* ended by: complete 1$" "$OUT/roundhouse_r4_ccw0_4trim.log" || \
+        { grep "\[board\]\|\[sum\] --trim" "$OUT/roundhouse_r4_ccw0_4trim.log"; fail "bare --trim did not stop at its first beam on the solution"; }
     echo "ok: --rounds 4 keeps the known solution at every rotation, both ways, with --keep_base and --trim"
     # --keep_base: round 4 lifts the base block and closes the corner again
     # (levels 0..15); --one_end keeps the block and ends on it.

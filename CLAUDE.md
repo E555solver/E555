@@ -65,7 +65,8 @@ Stage B  src/B_beam/E555_beamer.c             5-5-5 chain DB + wide beam + colou
          src/B_beam/E555_roundhouse.c         rotate 90 deg, grow a W-wide strip; exhaustive, lazy DP oracle;
                                                --passes re-searches the other way round
                                                from every tie (LNS); --rounds 4 frees all but a
-                                               centred core; --trim [N] beams its rounds 1..3
+                                               centred core; --trim samples its rounds 1..3
+                                               with beams until --time_limit (N: one beam)
                                                --columns [a,b,..] slides a W-column window (or
                                                visits the listed ones), refilling it bottom-up
                                                (no column ends lower)
