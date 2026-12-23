@@ -2383,11 +2383,8 @@ written beside it.
 Every searched board leaves at least one row, so roundhouse calls chain
 without losing boards. A result scoring below its input is not written; a
 board none of whose results reaches its input's score is written as it came
-(`i`). The first new board of a run with all 196 inner pieces and no break
-between them, with a score of 466 or more, with 5 or fewer empty cells and no
-break, or with score 480 gets a `*** Congratulations!` line, each once per run
-(also in `E555_reflow`, 9.6). A `DUP` board counts its twin's results, so it is
-written back only when they score below it. A board identical to one already written is not
+(`i`). A `DUP` board counts its twin's results, so it is written back only
+when they score below it. A board identical to one already written is not
 written again; `[sum] not written:` counts both kinds. `--emit_any` writes
 every result instead, even below the input, and no input. `SKIP` boards (not
 searched) are not written.
@@ -2705,33 +2702,18 @@ boards placed, the best pieces and the seconds.
 
 ### 7.9 `--no_edge` -- the inner pieces alone
 
-`--no_edge` looks for boards with many of the 196 inner pieces placed and no
-frame. The 56 edge pieces and the 4 corners are taken off every input board and
-their cells stay empty, so `pieces=` counts inner pieces and 196 is a complete
-inner board (tag `s`).
+Takes the 60 edge and corner pieces off every board and leaves their cells
+empty. `pieces=` then counts inner pieces; 196 is a complete inner board.
 
-- **Width.** The frame column still counts: `--strip_width W` searches W-1
-  layers of inner pieces, W = 2 the outermost one only. The kept region is the
-  same as with edges, without its frame cells.
-- **Search.** The same rounds, over frame rows 1..14. The first and the last
-  row of a side are any chain of inner pieces that fits the neighbour on its
-  left, so there are many more starts than with border chains, and nearly every
-  corner can be passed. The final side is grown from both ends. Before its
-  search, every start of both ends is tried alone, and only those deep enough
-  to tie the best board are used.
-- **Duplicates.** Boards that differ only in their frame become the same board
-  and are searched once (`DUP`).
-- **Not available** with `--keep_base` and the corner pins (they are about frame
-  pieces), `--columns` and `--reflow`.
-
-Use it with `--rounds 4 --trim` and time per board: unlike with edges, later
-beams at W = 4 do complete other sides and add levels. W = 4 fits boards with
-full rows and left columns, W = 5 centre-block boards and complete boards whose
-breaks lie in the five outer rows and columns. A complete board with a few
-breaks scores above its break-free result, so add `--emit_any` for those, or
-the input is written back instead (7.3). The gap left in the last
-side is the limit: its first levels fit easily, then the few pieces left stop
-fitting, as with edges.
+- **Width.** `--strip_width W` searches W-1 layers of inner pieces: W = 2 the
+  outermost one only. The kept region is the same as with edges.
+- **Which width.** W = 4 for boards with full rows and left columns, W = 5 for
+  centre-block boards and complete boards with breaks near the border.
+- **Time.** Use `--rounds 4 --trim` with a time limit: later beams add levels,
+  also at W = 4.
+- **Complete boards.** Add `--emit_any`: a complete board with a few breaks
+  scores above its break-free result, so the input is written back without it (7.3).
+- **Not with** `--keep_base`, the corner pins, `--columns` or `--reflow`.
 
 ## 8. The whirlpool -- re-growing from every side
 
