@@ -2429,7 +2429,7 @@ well short of the top. The useful output is the deepest board, for Stage C.
 | `--keep_base` | off | 4 rounds: also keep round 1's base (frame row 0, columns 16-W..15) when the board has it complete and matched; round 1 grows from it, round 4 lifts the W x W block it ends in and searches it again from the corner (with `--one_end` or `--stop_row`: ends on it) (7.2) |
 | `--one_end` | off | grow the final side from its start only; default: from every node, also back from its far end (the closing corner; with `--keep_base` the block is searched again), pieces of both ends counted (7.1) |
 | `--trim [N]` | off | 4 rounds: sample rounds 1..3 with beams, round 4 exact from each set of sides they complete. Alone: beam after beam, each finding other sides, until `--time_limit` or until no new sides complete. With N: one beam of N boards (7.8). Off (or 0) = exhaustive |
-| `--no_edge` | off | ignore the frame: edge and corner pieces are taken off and their cells stay empty; a side of W is W-1 layers of inner pieces (7.9) |
+| `--no_edge` | off | ignore the frame: edge and corner pieces are taken off and their cells stay empty; a side of W is W-1 layers of inner pieces; turns `--emit_any` on (7.9) |
 | `--passes N` | 1 | rounds 1..3: passes, alternating direction, each from every tie of the last (7.3) |
 | `--stop_row R` | -- | stop the final side at frame level R (not with `--hold_band` or `--passes` above 1) |
 | `--BL/--BR/--TL/--TR P` | -- | pin a corner piece by its role on the input board |
@@ -2711,8 +2711,8 @@ empty. `pieces=` then counts inner pieces; 196 is a complete inner board.
   centre-block boards and complete boards with breaks near the border.
 - **Time.** Use `--rounds 4 --trim` with a time limit: later beams add levels,
   also at W = 4.
-- **Complete boards.** Add `--emit_any`: a complete board with a few breaks
-  scores above its break-free result, so the input is written back without it (7.3).
+- **Output.** `--emit_any` is always on: every search's result is written, also
+  when a complete input board with a few breaks scores higher.
 - **Not with** `--keep_base`, the corner pins, `--columns` or `--reflow`.
 
 ## 8. The whirlpool -- re-growing from every side

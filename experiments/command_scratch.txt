@@ -144,4 +144,4 @@ bin/E555_reflow data/seed_Edge5.txt my_partials.csv rf_slide.csv --clue_center -
 bin/E555_roundhouse data/seed_Edge5.txt beam_kb11/beam_completions_random_11.csv ne_kb11.csv --no_edge --rounds 4 \
   --strip_width 4 --trim --time_limit 60 --clue_center --ties 4 --threads 20 --print_cmd > ne_kb11.out 2>&1
 bin/E555_roundhouse data/seed_Edge5.txt best46.csv ne_46.csv --no_edge --rounds 4 --strip_width 5 --trim --time_limit 60 \
-  --emit_any --ties 4 --threads 20 --print_cmd > ne_46.out 2>&1
+  --ties 4 --threads 20 --print_cmd > ne_46.out 2>&1

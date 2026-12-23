@@ -5994,7 +5994,8 @@ static const char *k_usage =
 "  --no_edge              ignore the frame: the 60 edge and corner pieces are\n"
 "                         taken off each board and their cells stay empty, and\n"
 "                         a side of W is W-1 layers of inner pieces (W = 2:\n"
-"                         one). pieces= counts inner pieces, 196 = all\n"
+"                         one). pieces= counts inner pieces, 196 = all.\n"
+"                         Turns --emit_any on\n"
 "  --stop_row R           end the final side at frame level R (0..15)\n"
 "  --BL/--BR/--TL/--TR P  pin an input-board corner piece\n"
 "\n"
@@ -6307,6 +6308,7 @@ int main(int argc, char **argv) {
         for (int k = 0; k < 4; k++)
             if (g_pin_corner[k] >= 0) fatal("--%s pins a corner piece; --no_edge has none", k_corner_name[k]);
         if (g_stop_level == 0) fatal("--stop_row 0 is an edge row; with --no_edge the sides run over rows 1..14");
+        o_emit_any = true;      /* a complete board with breaks outscores its break-free result */
     }
     if (o_trim == TRIM_AUTO) {
         if (!o_time_set) g_config_time_sec = TRIM_SEC;
