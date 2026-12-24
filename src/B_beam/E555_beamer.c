@@ -3758,6 +3758,7 @@ static uint32_t select_beam(BeamCtx *ctx, uint32_t kept, uint32_t beam_n,
     if (k_rand > rem) k_rand = rem;
     uint32_t k_top = rem - k_rand;
     for (uint32_t i = 0; i < kept && got < k_top; i++) {
+        if (ctx->taken[i]) continue;                  /* the orientation floor has it */
         uint32_t par = ctx->pool[ctx->keep[i]].parent;
         if (cap && ctx->offspring[par] >= cap) continue;
         ctx->offspring[par]++; ctx->taken[i] = 1; ctx->sel[n_sel++] = i; got++;
@@ -3793,7 +3794,12 @@ static uint32_t select_roots(BeamCtx *ctx, uint32_t kept, uint32_t beam_n, int r
     uint32_t n = select_beam(ctx, kept, beam_n, (uint32_t)target,
                              parent_cap_eff(row), g_frac_rand, &sel_rng);
     qsort(ctx->sel, n, sizeof *ctx->sel, cmp_u32_asc);
-    for (uint32_t i = 0; i < n; i++) ctx->keep[i] = ctx->keep[ctx->sel[i]];  /* sel[i] >= i */
+    /* In place, so it needs sel[i] >= i, i.e. no index twice: one repeat would
+       make the entries after it copies of a few roots. */
+    for (uint32_t i = 0; i < n; i++) {
+        if (i && ctx->sel[i] <= ctx->sel[i - 1]) fatal("internal error: a root was selected twice");
+        ctx->keep[i] = ctx->keep[ctx->sel[i]];
+    }
     return n;
 }
 
