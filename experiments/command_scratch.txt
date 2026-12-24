@@ -84,6 +84,13 @@ bin/E555_beamer data/seed_Edge5.txt --random_edges --free_edges --samples 0 --to
   --stop_row 11 --backtrack_row 5 --center_block 8 --incomplete_top --time_limit 600 --wall_time 86400 \
   --threads 20 --print_cmd --out_dir beam_cb8_s11 > beam_cb8_s11.out 2>&1
 
+# 2026-12-24: complete 8-wide centre blocks (216 pieces) with the repeated-roots fix, tuned on the 57 h run of 12-18: corners 0 and 1 at the bottom, 30 x width roots, a 60 s limit that should never bind.
+bin/E555_beamer data/seed_Edge5.txt --random_edges --samples 0 --exhaust_border_color --free_edges --BL 0 --BR 1 \
+  --top_columns 6 --tau_columns 0.1 --clue_center --beam_width 5000 --pool_factor 150 --bc_window 9,8 \
+  --bc_window_accept 0.9 --parent_cap 8 --frac_rand 0 --lambda_J 6 --lambda_Mahalanobis 4 --stop_row 10 \
+  --backtrack_row 6 --backtrack_row_factor 30 --center_block 8 --time_limit 60 --wall_time 57h --threads 12 \
+  --prefix cb8s10_c01 --print_cmd --out_dir beam_cb8s10_c01 > beam_cb8s10_c01.out 2>&1
+
 # 2026-12-23: centre-block boards: keep the W=5 core (rows/cols 5..10) and re-tile the four sides, sampling 3 minutes per board and core for longer extensions than the input's (one shared 4 GB database).
 bin/E555_beamer data/seed_Edge5.txt --random_edges --samples 0 --exhaust_border_color --free_edges --top_bottoms 10 \
   --top_columns 4 --tau_bottoms 0 --tau_columns 0.1 --bail_columns 0 --clue_center --beam_width 10000 --beam_expand 1 \
