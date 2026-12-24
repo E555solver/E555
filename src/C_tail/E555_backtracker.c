@@ -18,8 +18,9 @@
  *     at once and already in (breaks, pid, spin) order.
  *   - Completion cuts (classic mode): an empty-domain bound, colour/type
  *     accounting and a Hall/deficiency matching bound (--hall; at the root by
- *     default).  --jump and the side sweeps defer a dead cell instead and run
- *     no completion cuts.
+ *     default; --closing_cut counts every break the open cells must take).
+ *     --jump and the side sweeps defer a dead cell instead and run no
+ *     completion cuts.
  *   - --breaks K: at most K broken internal edges in the finished board, input
  *     breaks included.  --break_mode chooses how they are spent: stuck (greedy
  *     dives, the default), any and lds (exhaustive iterative deepening: an
@@ -284,6 +285,9 @@ static bool        g_colour_count       = true;
 /* --edge_supply: cut a path once the frame's inward edges need more breaks than
  * are left (edge_supply_deficit).  Like --hall, not recorded by --resume. */
 static bool        g_edge_supply        = false;
+/* --closing_cut: cut on the fewest breaks the open cells must still take (see
+ * "Closing cut"); --break_mode any, lds and the exhaustive --holes auto. */
+static bool        g_closing_cut        = false;
 static int         g_resume_score       = -1;
 /* Test hook, from the environment variable E555_BT_NODE_BUDGET: a record's
  * search stops as if its --time_limit had run out once it has visited this
@@ -623,6 +627,7 @@ static void print_cmd(const char *a0, const char *seed_path, const char *csv_pat
     if (!g_lcv) printf(" --no_lcv");
     if (!g_colour_count) printf(" --no_colour_count");
     if (g_edge_supply)   printf(" --edge_supply");
+    if (g_closing_cut)   printf(" --closing_cut");
     if (g_hall_mode == HALL_OFF) printf(" --no_hall");
     else                         printf(" --hall %s", hall_mode_name(g_hall_mode));
     printf(" --hall_stride %d --hall_min %d", g_hall_stride, g_hall_small);
@@ -982,6 +987,7 @@ typedef struct {
      * --holes auto hole being searched, 1-based, for the heartbeat; 0 = none. */
     bool         exact_only;
     int          hole;
+    bool         closing;        /* --closing_cut applies to this search */
     /* --break_mode schedule: this search's state (run_schedule()); NULL in
      * every other mode, whose searches are then exactly as before. */
     SchedState  *sched;
@@ -3461,6 +3467,7 @@ typedef struct {
     uint64_t parity_rejects[MAX_SEQ_LEN+1];
     uint64_t fc_rejects[MAX_SEQ_LEN+1];    /* global empty-domain lower bound */
     uint64_t hall_rejects[MAX_SEQ_LEN+1];  /* Hall/deficiency matching prune */
+    uint64_t closing_rejects[MAX_SEQ_LEN+1];  /* --closing_cut */
     uint64_t edge_rejects[MAX_SEQ_LEN+1];  /* --edge_supply */
     uint64_t hall_calls[MAX_SEQ_LEN+1];
     uint64_t recursed[MAX_SEQ_LEN+1];
@@ -3508,6 +3515,7 @@ static void stats_merge(DfsStats *dst, const DfsStats *src) {
     MERGE_FIELD(parity_rejects);
     MERGE_FIELD(fc_rejects);
     MERGE_FIELD(hall_rejects);
+    MERGE_FIELD(closing_rejects);
     MERGE_FIELD(edge_rejects);
     MERGE_FIELD(hall_calls);
     MERGE_FIELD(recursed);
@@ -4720,6 +4728,233 @@ static inline bool hall_should_run(const FcState *fc, const Cell *cells,
     }
 }
 
+/* -- Closing cut (--closing_cut) --------------------------------------------- *
+ *
+ * The fewest breaks the open cells must still take: every open cell gets a
+ * different unused piece, chosen together for the fewest breaks against the
+ * pieces placed now (an assignment problem, solved exactly; breaks between two
+ * open cells are not counted, so it is a lower bound).  480 minus that and the
+ * breaks so far is the reflow tool's closing score.  Hall's deficiency counts a
+ * cell nothing fits as one break; this counts all of them.
+ *
+ * The solution also has a price for every cell (u) and piece (v): placing piece
+ * j at cell i for q breaks forces at least lb + q - u[i] - v[j] in all, so most
+ * candidates are dropped before they are tried, and --break_mode any with
+ * --order mrv fills the cell with the fewest candidates left.
+ *
+ * One level per number of open cells, up to CC_MAX: a child's is its parent's
+ * without one row and one column, with the rows beside the placed piece
+ * recomputed and their cells assigned again.  Needs every unused piece to have a
+ * cell, so whole boards only. */
+#define CC_MAX 64
+#define CC_NO  60                       /* "breaks" where the frame forbids it */
+
+typedef struct {
+    int      n, lb;
+    uint8_t  cell[CC_MAX], pid[CC_MAX];
+    int16_t  u[CC_MAX], v[CC_MAX];
+    int8_t   row_of[CC_MAX], col_of[CC_MAX];
+    uint8_t  cost[CC_MAX][CC_MAX];      /* the best spin's breaks */
+    uint32_t spin4[CC_MAX][CC_MAX];     /* the breaks of each spin, a byte each */
+} CcLevel;
+
+static uint32_t g_cc_miss[4][NUM_COLORS][NUM_PIECES];   /* side, colour wanted */
+static uint32_t g_cc_frame[9][NUM_PIECES];
+static _Thread_local CcLevel *t_cc = NULL;              /* [open cells] */
+
+static void closing_init(void) {
+    for (int pid = 0; pid < NUM_PIECES; pid++)
+        for (int spin = 0; spin < 4; spin++) {
+            const int bit = pid * 4 + spin;
+            const uint32_t one = 1u << (8 * spin);
+            for (int cls = 0; cls < 9; cls++)
+                if (!((g_cellbase_cls[cls].w[bit >> 6] >> (bit & 63)) & 1ULL))
+                    g_cc_frame[cls][pid] += CC_NO * one;
+            for (int dir = 0; dir < 4; dir++)
+                for (int col = 0; col < NUM_COLORS; col++)
+                    if (own_edge_toward(&g_oriented[pid][spin], dir) != col)
+                        g_cc_miss[dir][col][pid] += one;
+        }
+}
+
+static void cc_row(const Board *b, CcLevel *L, int i) {
+    const int r = L->cell[i] / PUZZLE_SIDE, c = L->cell[i] % PUZZLE_SIDE;
+    const uint32_t *base = g_cc_frame[cell_class(r, c)], *miss[4];
+    int d = 0;
+    for (int dir = 0; dir < 4; dir++) {
+        const int nr = r + g_dr[dir], nc = c + g_dc[dir];
+        if (nr < 0 || nr >= PUZZLE_SIDE || nc < 0 || nc >= PUZZLE_SIDE) continue;
+        const Oriented *nb = &b->cell[nr][nc];
+        if (nb->piece_id != EMPTY_PIECE) miss[d++] = g_cc_miss[dir][nb_edge_toward(nb, dir)];
+    }
+    for (int j = 0; j < L->n; j++) {
+        const int pid = L->pid[j];
+        uint32_t x = base[pid];
+        for (int k = 0; k < d; k++) x += miss[k][pid];
+        L->spin4[i][j] = x;
+        uint8_t m = (uint8_t)x;
+        for (int k = 8; k < 32; k += 8) if ((uint8_t)(x >> k) < m) m = (uint8_t)(x >> k);
+        L->cost[i][j] = m;
+    }
+}
+
+/* Gives row r a column by the shortest augmenting path (Hungarian method). */
+static void cc_assign(CcLevel *L, int r) {
+    const int n = L->n;
+    int16_t slack[CC_MAX];
+    int8_t  way[CC_MAX];
+    uint8_t open[CC_MAX], rows[CC_MAX];
+    int n_rows = 0, last = -1, row = r;
+    for (int j = 0; j < n; j++) { slack[j] = INT16_MAX; open[j] = 1; }
+    for (;;) {
+        rows[n_rows++] = (uint8_t)row;
+        const uint8_t *cost = L->cost[row];
+        const int ui = L->u[row];
+        int delta = INT_MAX, at = -1;
+        for (int j = 0; j < n; j++) {
+            if (!open[j]) continue;
+            const int x = cost[j] - ui - L->v[j];
+            if (x < slack[j]) { slack[j] = (int16_t)x; way[j] = (int8_t)last; }
+            if (slack[j] < delta) { delta = slack[j]; at = j; }
+        }
+        if (delta) {
+            for (int k = 0; k < n_rows; k++) L->u[rows[k]] = (int16_t)(L->u[rows[k]] + delta);
+            for (int j = 0; j < n; j++)
+                if (open[j]) slack[j] = (int16_t)(slack[j] - delta);
+                else         L->v[j]  = (int16_t)(L->v[j] - delta);
+            L->lb += delta;
+        }
+        open[at] = 0;
+        last = at;
+        if (L->row_of[at] < 0) break;
+        row = L->row_of[at];
+    }
+    while (last >= 0) {
+        const int prev = way[last], i = prev < 0 ? r : L->row_of[prev];
+        L->row_of[last] = (int8_t)i;
+        L->col_of[i] = (int8_t)last;
+        last = prev;
+    }
+}
+
+/* The level of a search's first node, from scratch.  Returns the bound (0 with
+ * more than CC_MAX cells: the cut starts when that many are left). */
+static int closing_root(const Board *b, const Cell *cells, int n) {
+    if (n > CC_MAX) return 0;
+    if (!t_cc) t_cc = xmalloc((CC_MAX + 1) * sizeof(CcLevel));
+    CcLevel *L = &t_cc[n];
+    L->n = n;
+    L->lb = 0;
+    for (int i = 0; i < n; i++) {
+        L->cell[i] = (uint8_t)(cells[i].row * PUZZLE_SIDE + cells[i].col);
+        L->u[i] = L->v[i] = 0;
+        L->row_of[i] = L->col_of[i] = -1;
+    }
+    int j = 0;
+    for (int pid = 0; pid < NUM_PIECES; pid++)
+        if (!used_test(b->used, pid)) {
+            if (j == n) break;
+            L->pid[j++] = (uint8_t)pid;
+        }
+    if (j != n) fatal("internal error: closing cut on %d cells and %d pieces", n, j);
+    for (int i = 0; i < n; i++) cc_row(b, L, i);
+    for (int i = 0; i < n; i++) cc_assign(L, i);
+    return L->lb;
+}
+
+/* The level after `pid` went to (row,col), which is on the board; false when the
+ * open cells need more than `room` breaks (the level is then unfinished). */
+static bool closing_child(const Board *b, const Cell *cells, int n, int row, int col,
+                          int pid, int room) {
+    if (n >= CC_MAX) return n > CC_MAX || closing_root(b, cells, n) <= room;
+    const CcLevel *P = &t_cc[n + 1];
+    CcLevel *L = &t_cc[n];
+    const int gone = row * PUZZLE_SIDE + col;
+    int ri = 0, rj = 0;
+    while (P->cell[ri] != gone) ri++;
+    while (P->pid[rj] != pid) rj++;
+    L->n = n;
+    L->lb = 0;
+    const size_t left = (size_t)rj, right = (size_t)(n - rj);
+    memcpy(L->pid, P->pid, left);
+    memcpy(L->pid + left, P->pid + left + 1, right);
+    for (int j = 0; j < n; j++) {
+        L->v[j] = P->v[j + (j >= rj)];
+        L->lb += L->v[j];
+        L->row_of[j] = -1;
+    }
+    for (int i = 0; i < n; i++) {
+        const int p = i + (i >= ri), x = P->cell[p];
+        L->cell[i] = (uint8_t)x;
+        const int far = abs(x / PUZZLE_SIDE - row) + abs(x % PUZZLE_SIDE - col);
+        if (far == 1) cc_row(b, L, i);
+        else {
+            memcpy(L->cost[i], P->cost[p], left);
+            memcpy(L->cost[i] + left, P->cost[p] + left + 1, right);
+            memcpy(L->spin4[i], P->spin4[p], left * sizeof(uint32_t));
+            memcpy(L->spin4[i] + left, P->spin4[p] + left + 1, right * sizeof(uint32_t));
+        }
+        L->u[i] = P->u[p];
+        L->lb += L->u[i];
+        L->col_of[i] = -1;
+        const int pj = P->col_of[p];
+        if (pj == rj) continue;
+        const int j = pj - (pj > rj);
+        if (L->cost[i][j] == L->u[i] + L->v[j]) {
+            L->col_of[i] = (int8_t)j;
+            L->row_of[j] = (int8_t)i;
+        }
+    }
+    for (int i = 0; i < n && L->lb <= room; i++)
+        if (L->col_of[i] < 0) cc_assign(L, i);
+    return L->lb <= room;
+}
+
+/* --break_mode any, --order mrv: the open cell with the fewest candidates the
+ * cut leaves (index in rem), ties as pick_next_cell(); -1 when one has none. */
+static int closing_pick(const Board *b, const Cell *rem, int n_rem, int pos, int room) {
+    const CcLevel *L = &t_cc[n_rem - pos];
+    bool inner_open = false;
+    if (g_frame_last)
+        for (int j = pos; j < n_rem && !inner_open; j++)
+            inner_open = !is_frame_cell((int)rem[j].row, (int)rem[j].col);
+    int best = -1, best_n = INT_MAX, best_fixed = -1;
+    long best_key = LONG_MAX;
+    for (int i = 0; i < L->n; i++) {
+        const int r = L->cell[i] / PUZZLE_SIDE, c = L->cell[i] % PUZZLE_SIDE;
+        const int most = room - L->lb + L->u[i];
+        int n = 0;
+        for (int j = 0; j < L->n; j++) {
+            const int lim = most + L->v[j];
+            if (L->cost[i][j] > lim) continue;
+            const uint32_t x = L->spin4[i][j];
+            for (int k = 0; k < 32; k += 8) n += (int)(uint8_t)(x >> k) <= lim;
+        }
+        if (n == 0) return -1;
+        if (inner_open && is_frame_cell(r, c)) continue;
+        if (n > best_n) continue;
+        const int fixed = fixed_side_score(b, r, c);
+        const long key = g_reverse ? (long)c * PUZZLE_SIDE + r : (long)r * PUZZLE_SIDE + c;
+        if (n < best_n || fixed > best_fixed || (fixed == best_fixed && key < best_key)) {
+            best = L->cell[i]; best_n = n; best_fixed = fixed; best_key = key;
+        }
+    }
+    for (int j = pos; j < n_rem; j++)
+        if ((int)rem[j].row * PUZZLE_SIDE + (int)rem[j].col == best) return j;
+    return -1;
+}
+
+/* Drops the candidates of (row,col) that force more than `room` breaks. */
+static int closing_filter(int n_open, int row, int col, int room, Candidate *cand, int n_cand) {
+    const CcLevel *L = &t_cc[n_open];
+    int lim[NUM_PIECES], i = 0, m = 0;
+    while (L->cell[i] != row * PUZZLE_SIDE + col) i++;
+    for (int j = 0; j < L->n; j++) lim[L->pid[j]] = room - L->lb + L->u[i] + L->v[j];
+    for (int k = 0; k < n_cand; k++)
+        if ((int)cand[k].breaks <= lim[cand[k].pid]) cand[m++] = cand[k];
+    return m;
+}
+
 /* -- Greedy dive (stuck mode, and the ratchet's rollouts) ---------------------- *
  *
  * One descent, no backtracking: pick a cell, place a piece, never reconsider.
@@ -5229,7 +5464,10 @@ static void tail_dfs(Board *b, FcState *fc, Cell *rem, int n_rem, int pos,
         if (u < step_budget) step_budget = u < 0 ? 0 : u;
     }
 
-    int sel = pick_next_cell(b, fc, rem, n_rem, pos, cx->mode, step_budget,
+    const bool closing = cx->closing && n_rem - pos <= CC_MAX;
+    int sel = closing && g_break_mode == BREAK_ANY && cx->mode == ORD_MRV
+            ? closing_pick(b, rem, n_rem, pos, remaining_budget)
+            : pick_next_cell(b, fc, rem, n_rem, pos, cx->mode, step_budget,
                              cx->layer);
     if (sel < 0) {
         stats_note_dead(st, depth, -1, -1);
@@ -5251,6 +5489,8 @@ static void tail_dfs(Board *b, FcState *fc, Cell *rem, int n_rem, int pos,
                                     cx->exact_only ? 0 : step_budget,
                                     want_breaks_if_exact,
                                     cand, MAX_CANDIDATES, &exact_count, st, depth);
+    if (closing)
+        n_cand = closing_filter(n_rem - pos, row, col, remaining_budget, cand, n_cand);
     if (cx->sched && cx->sched->seed) sched_shuffle(cand, n_cand, cx->sched, pos);
 
     int required_break = -1;
@@ -5352,6 +5592,12 @@ static void tail_dfs(Board *b, FcState *fc, Cell *rem, int n_rem, int pos,
         if (!soft_completion) {
             if (fc->zero_domains > cap - new_breaks) {
                 st->fc_rejects[depth]++;
+                viable = false;
+            }
+            if (viable && cx->closing &&
+                !closing_child(b, rem + pos + 1, n_rem - pos - 1, row, col,
+                               (int)cand[i].pid, cap - new_breaks)) {
+                st->closing_rejects[depth]++;
                 viable = false;
             }
             /* The deficit moves only near the frame, the budget only on a
@@ -5632,7 +5878,10 @@ static void afo_build_frontier(Board *b, FcState *fc, Cell *rem, int n_rem, int 
     int remaining_budget = cx->k_budget - breaks_so_far;
     if (remaining_budget < 0) return;
 
-    int sel = pick_next_cell(b, fc, rem, n_rem, pos, cx->mode, remaining_budget,
+    const bool closing = cx->closing && n_rem - pos <= CC_MAX;
+    int sel = closing && g_break_mode == BREAK_ANY && cx->mode == ORD_MRV
+            ? closing_pick(b, rem, n_rem, pos, remaining_budget)
+            : pick_next_cell(b, fc, rem, n_rem, pos, cx->mode, remaining_budget,
                              cx->layer);
     if (sel < 0) {
         stats_note_dead(st, depth, -1, -1);
@@ -5650,6 +5899,8 @@ static void afo_build_frontier(Board *b, FcState *fc, Cell *rem, int n_rem, int 
     int n_cand = collect_candidates(b, fc, row, col, remaining_budget,
                                     want_breaks_if_exact,
                                     cand, MAX_CANDIDATES, &exact_count, st, depth);
+    if (closing)
+        n_cand = closing_filter(n_rem - pos, row, col, remaining_budget, cand, n_cand);
 
     int required_break = -1;
     if (g_break_mode == BREAK_STUCK) {
@@ -5687,6 +5938,12 @@ static void afo_build_frontier(Board *b, FcState *fc, Cell *rem, int n_rem, int 
         if (!soft_completion) {
             if (fc->zero_domains > cx->k_budget - new_breaks) {
                 st->fc_rejects[depth]++;
+                viable = false;
+            }
+            if (viable && cx->closing &&
+                !closing_child(b, rem + pos + 1, n_rem - pos - 1, row, col,
+                               (int)cand[i].pid, cx->k_budget - new_breaks)) {
+                st->closing_rejects[depth]++;
                 viable = false;
             }
             /* The deficit moves only near the frame, the budget only on a
@@ -5753,6 +6010,7 @@ static void run_search_at_k_search_parallel(Board *base, const SearchCtx *cx,
         build_search_sequence_ordered(base, rem, &n_rem, cx->mode);
         FcState fc;
         fc_init(&fc, base);
+        if (cx->closing) closing_root(base, rem, n_rem);
         if (side_search) {
             side_dfs(base, &fc, rem, n_rem, 0, 0,
                      cx->initial_connected, 0, cx,
@@ -5787,6 +6045,7 @@ static void run_search_at_k_search_parallel(Board *base, const SearchCtx *cx,
         Board prefix = *base;
         FcState pfc;
         fc_init(&pfc, &prefix);
+        if (cx->closing) closing_root(&prefix, rem, n_rem);
         if (side_search) {
             side_build_frontier(&prefix, &pfc, rem, n_rem, 0, 0,
                                 cx->initial_connected, 0,
@@ -5827,6 +6086,7 @@ static void run_search_at_k_search_parallel(Board *base, const SearchCtx *cx,
             fr.items[pick] = fr.items[--fr.count];
             FcState ifc;
             fc_init(&ifc, &item.b);
+            if (cx->closing) closing_root(&item.b, item.rem + item.pos, item.n_rem - item.pos);
             if (side_search) {
                 side_build_frontier(&item.b, &ifc, item.rem, item.n_rem,
                                     item.pos, item.base_depth, item.connected,
@@ -5882,6 +6142,7 @@ static void run_search_at_k_search_parallel(Board *base, const SearchCtx *cx,
             fc_init(&wfc, &b);
             Cell local_rem[MAX_SEQ_LEN];
             if (it->n_rem > 0) memcpy(local_rem, it->rem, (size_t)it->n_rem * sizeof(Cell));
+            if (cx->closing) closing_root(&b, local_rem + it->pos, it->n_rem - it->pos);
             uint64_t ls = 0;
             DfsStats lst;
             stats_init(&lst);
@@ -5941,6 +6202,7 @@ static void run_search_at_k(Board *base, const SearchCtx *cx,
     build_search_sequence_ordered(base, rem, &n_rem, cx->mode);
     FcState fc;
     fc_init(&fc, base);
+    if (cx->closing) closing_root(base, rem, n_rem);
     if (order_is_side_growth(cx->mode)) {
         side_dfs(base, &fc, rem, n_rem, 0, 0,
                  cx->initial_connected, 0, cx,
@@ -6937,6 +7199,11 @@ static void hole_search(const Board *inc, int B, const HoleSpec *hs, int idx,
         if (def > lb) lb = def;
         dead = def > allow;
     }
+    if (!dead && g_closing_cut) {
+        int d = closing_root(&b, seq, n_seq);
+        if (d > lb) lb = d;
+        dead = d > allow;
+    }
     if (dead) { out->outcome = HOLE_PROVED; out->proved = true; return; }
 
     int8_t layer[PUZZLE_SIDE][PUZZLE_SIDE];
@@ -6985,6 +7252,7 @@ static void hole_search(const Board *inc, int B, const HoleSpec *hs, int idx,
     /* Exhaustive: from the ceiling down, each completion lowering it. */
     unsigned long long nodes = 0;
     const int lowest = brk + lb;
+    cx.closing = g_closing_cut;
     bool stopped = false, capped = false;
     int k = ceiling;
     while (k >= lowest && !stopped) {
@@ -7003,6 +7271,7 @@ static void hole_search(const Board *inc, int B, const HoleSpec *hs, int idx,
             cx.live       = &plive;
             cx.node_count = &nodes;
             cx.node_cap   = HOLE_NODES;
+            if (cx.closing) closing_root(&b, seq, n_seq);
             Board w = b;
             FcState wf = fc;
             Cell rem[MAX_SEQ_LEN];
@@ -7824,8 +8093,10 @@ static void process_line(const char *config_id_str, long long field2, long long 
         hall_prune(&root_fc, seq, n_seq, INT_MAX, &root_deficiency);
     /* --edge_supply: its root deficit bounds the levels the same way, and the
      * DFS relies on it (it checks the deficit only where it can move). */
+    int root_closing = initial_feasible && g_closing_cut ? closing_root(&base, seq, n_seq) : 0;
     int k_start = input_breaks + (root_edge_deficit > root_deficiency
                                   ? root_edge_deficit : root_deficiency);
+    if (input_breaks + root_closing > k_start) k_start = input_breaks + root_closing;
     bool hall_impossible = (!soft_completion && k_start > total_budget);
     if (root_deficiency > 0) {
         appendf(rec_buf, sizeof(rec_buf), &rec_off,
@@ -7841,6 +8112,16 @@ static void process_line(const char *config_id_str, long long field2, long long 
                 "[%s] root edge supply deficit=%d: any completion needs "
                 ">= %d additional broken edge(s); first admissible total k=%d.\n",
                 tag, root_edge_deficit, root_edge_deficit, k_start);
+        #pragma omp critical(stdout_print)
+        { fputs(rec_buf, stdout); fflush(stdout); rec_off = 0; rec_buf[0] = '\0'; }
+    }
+
+    if (root_closing > root_deficiency) {
+        appendf(rec_buf, sizeof(rec_buf), &rec_off,
+                "[%s] root closing cut=%d: any completion needs "
+                ">= %d additional broken edge(s); first admissible total k=%d%s.\n",
+                tag, root_closing, root_closing, k_start,
+                hall_impossible ? " (outside the requested budget)" : "");
         #pragma omp critical(stdout_print)
         { fputs(rec_buf, stdout); fflush(stdout); rec_off = 0; rec_buf[0] = '\0'; }
     }
@@ -8046,6 +8327,7 @@ static void process_line(const char *config_id_str, long long field2, long long 
             cx.collect          = collect;
             cx.resume           = g_resume ? &rcur : NULL;
             cx.release          = release_k;
+            cx.closing          = g_closing_cut;
             cx.layer            = (const int8_t (*)[PUZZLE_SIDE])layer;
 
             run_search_at_k(&base, &cx, &lsol, &stats, &mres);
@@ -8235,6 +8517,10 @@ static void process_line(const char *config_id_str, long long field2, long long 
             appendf(rec_buf, sizeof(rec_buf), &rec_off,
                     "  edge_supply_rejects=%" PRIu64 "\n",
                     TOTAL(edge_rejects, &stats, n_seq));
+        if (g_closing_cut)
+            appendf(rec_buf, sizeof(rec_buf), &rec_off,
+                    "  closing_rejects=%" PRIu64 "\n",
+                    TOTAL(closing_rejects, &stats, n_seq));
         appendf(rec_buf, sizeof(rec_buf), &rec_off,
                 "  Fit rejects: zero_rule=%" PRIu64 " left=%" PRIu64
                 " bottom=%" PRIu64 " top=%" PRIu64 " right=%" PRIu64 "\n",
@@ -8517,6 +8803,11 @@ static void usage(const char *prog) {
         "                         more of them demand it than unused edge pieces carry\n"
         "                         it on their inner face.  Not with --jump,\n"
         "                         2sides/4sides or the greedy dives.\n"
+        "  --closing_cut          Cut a path once the open cells must take more breaks than\n"
+        "                         are left, each cell given a different unused piece for\n"
+        "                         the fewest breaks.  For --break_mode any (fastest) or\n"
+        "                         lds, and the exhaustive searches of --holes auto: the\n"
+        "                         same fewest breaks, much sooner.\n"
         "  --hall_stride N        Adaptive Hall period in placements (default 8; 0=off).\n"
         "  --hall_min N           Adaptive Hall always-on threshold (default 32 cells).\n\n",
         stderr);
@@ -8925,6 +9216,8 @@ int main(int argc, char **argv) {
             g_colour_count = false;
         } else if (strcmp(argv[i], "--edge_supply") == 0) {
             g_edge_supply = true;
+        } else if (strcmp(argv[i], "--closing_cut") == 0) {
+            g_closing_cut = true;
         } else if (strcmp(argv[i], "--no_hall") == 0) {
             g_hall_mode = HALL_OFF;
         } else if (strcmp(argv[i], "--hall_stride") == 0 && i+1 < argc) {
@@ -9094,6 +9387,13 @@ int main(int argc, char **argv) {
             fatal("--early_release R,C needs a static --order: under mrv the cell "
                   "order changes as the search runs, so the cell has no fixed place");
     }
+    if (g_closing_cut) {
+        if (g_break_mode != BREAK_ANY && g_break_mode != BREAK_LDS)
+            fatal("--closing_cut needs --break_mode any or lds, or --holes auto");
+        if (order_uses_soft_completion(g_order_mode) || g_stop_active || release_on() || g_resume)
+            fatal("--closing_cut searches for whole boards: not with --jump, 2sides/4sides, "
+                  "a stop band, --early_release or --resume");
+    }
     if (g_edge_supply && (order_uses_soft_completion(g_order_mode) ||
                           (g_break_mode == BREAK_STUCK && g_max_mismatch > 0)))
         fatal("--edge_supply is a completion cut of the backtracking search: --jump, "
@@ -9246,6 +9546,7 @@ int main(int argc, char **argv) {
     }
     printf("  hall=%s%s%s", effective_hall_name(), g_colour_count ? "" : "  colour_count=off",
            g_edge_supply ? "  edge_supply=on" : "");
+    if (g_closing_cut) printf("  closing_cut=on");
     if (!order_uses_soft_completion(g_order_mode) && g_hall_mode == HALL_ADAPTIVE)
         printf("  stride=%d  small=%d", g_hall_stride, g_hall_small);
     printf("\n");
@@ -9330,6 +9631,7 @@ int main(int argc, char **argv) {
     build_oriented_cache();
     build_spiralout_table();
     build_fit_index();
+    if (g_closing_cut) closing_init();
 
     /* [2/5] Load holes */
     if (g_holes_auto) {

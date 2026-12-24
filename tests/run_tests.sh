@@ -118,7 +118,7 @@ ALL_STEPS=(
     "backtracker_stop_band|extra|backtracker|--stop_row/--stop_column emit exact, finalizer-shaped bands"
     "backtracker_release|extra|backtracker|--early_release stops N cells early in every order; --reverse moves the gate; --frame_last, 2sides/4sides too"
     "backtracker_resume|extra|backtracker,finalizer|--resume: sessions add up to one run node for node; each run releases the next board; dedup, --resume_score, readers"
-    "backtracker_breakcount|extra|backtracker|break classes agree with the per-candidate scan they replaced; --edge_supply keeps the minimum"
+    "backtracker_breakcount|extra|backtracker|break classes agree with the per-candidate scan they replaced; --edge_supply and --closing_cut keep the minimum"
     "backtracker_clues|extra|backtracker|--clue_center/--clue_corners force the hints on, or drop the board"
     "diver|core|diver|E555_diver finishes held boards: identical at 1 and 4 threads, scores recount, placed cells untouched"
     "diver_reopen|extra|diver|E555_diver --reopen: never worse, one row per board, only the band changes; scrambled top rows come back 480/480; copies differ"
@@ -2980,7 +2980,21 @@ EOF
     grep -qE 'edge_supply_rejects=[1-9]' "$OUT/btes_cut.log" \
         || fail "--edge_supply cut nothing inside the search"
 
-    echo "ok: break classes and availability counters match the scan, on both paths; --edge_supply keeps the minimum"
+    # --closing_cut is sound too: the same boards under --break_mode any reach the
+    # same minimum, on one thread and split over four.
+    for t in 1 4; do
+        bin/E555_backtracker data/synth_seed.txt "$OUT/btes_in.csv" "$OUT/btcc_$t.csv" \
+            --break_mode any --breaks 12 --closing_cut --threads "$t" --all_for_one \
+            --time_limit 0 --verbose > "$OUT/btcc_$t.log" 2>&1 \
+            || fail "the --closing_cut run on $t thread(s) failed"
+        cmp -s <(grep -v "^#" "$OUT/btes_plain.csv" | cut -d, -f1,2) \
+               <(grep -v "^#" "$OUT/btcc_$t.csv" | cut -d, -f1,2) \
+            || fail "--closing_cut changed the fewest breaks ($t thread(s))"
+    done
+    grep -qE 'closing_rejects=[1-9]' "$OUT/btcc_1.log" \
+        || fail "--closing_cut cut nothing inside the search"
+
+    echo "ok: break classes and availability counters match the scan, on both paths; --edge_supply and --closing_cut keep the minimum"
 }
 
 # --clue_center/--clue_corners force the published hint pieces onto their cells

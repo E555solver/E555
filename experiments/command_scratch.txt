@@ -160,3 +160,9 @@ for f in beam_cb8s10b6w5k_reflow beam_cb8s10b6w5k; do
   bin/E555_diver data/seed_Edge5.txt ${f}_dived.csv ${f}_ls.csv --local_search all --end_polish 20000 --emit_score 463 \
     --threads 32 --print_cmd > ${f}_ls.out 2>&1
   python3 tools/E555_rank.py ${f}_ls.csv --unique --sort score --top 200 --out ${f}_best.csv; done
+
+# 2026-12-24: close reflow boards (8-9 empty cells) with the fewest breaks possible, under a second for 1000 boards; then local search.
+bin/E555_backtracker data/seed_Edge5.txt rf_partials.csv rf_closed.csv --break_mode any --breaks 99 --closing_cut --clue_center \
+  --threads 20 --print_cmd > rf_closed.out 2>&1
+bin/E555_diver data/seed_Edge5.txt rf_closed.csv rf_closed_ls.csv --local_search all --end_polish 20000 --emit_score 463 \
+  --threads 20 --print_cmd > rf_closed_ls.out 2>&1

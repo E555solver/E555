@@ -3238,6 +3238,24 @@ searches on halo boards mostly ended on prefixes that already forced frame
 breaks; with it they stop a few cells earlier with none. Not recorded by
 `--resume`; refused with `--jump`, 2sides/4sides and the greedy dives.
 
+**Closing cut.** `--closing_cut` drops a path as soon as the open cells must take
+more breaks than are left. Each open cell gets a different unused piece, chosen
+together for the fewest breaks with the pieces placed so far (the reflow tool's
+closing score, 9.6); no filling can take fewer. Hall's bound counts a cell that
+nothing fits as one break, this one counts all of its breaks.
+- **Use it with `--break_mode any`**, whose search it also steers: under `mrv` it
+  fills the cell with the fewest pieces left. `lds` gains little. `--holes auto`
+  takes it for its exhaustive searches.
+- **Result.** The same fewest breaks and the same proofs. Among boards with equally
+  few breaks another one may be written. When no filling is within `--breaks`, the
+  partial board written may hold a few pieces less.
+- **Measured.** 1000 reflow boards with 8-9 empty cells, `--breaks 99`, 4 threads: all
+  in 0.2 s; without the cut 781 of them in 100 s. Holes of 16-20 cells around the
+  breaks of 464 boards, one thread: 7-19 times faster, under a second; 24 cells took
+  0.1-2 s. An open corner of 68 cells stays out of reach.
+- Whole boards only: refused with `--jump`, 2sides/4sides, a stop band,
+  `--early_release` and `--resume`. It starts once 64 cells are open.
+
 **Auto holes.** `--holes auto` repairs complete boards hole by hole, without
 CP-SAT. For a board with B breaks:
 - **Holes.** Broken junctions that share a cell form a unit. Each unit, alone
@@ -3314,6 +3332,7 @@ build with a native `ARCH` for real runs (`generic` is markedly slower).
 | `--frame_last` | off | the frame cells only once every inner cell is placed |
 | `--no_colour_count` | off | skip the colour/type count (root and per placement); the no-fit cut stays |
 | `--edge_supply` | off | cut on the frame's inward edges: per colour, demand above the unused edge pieces' supply |
+| `--closing_cut` | off | cut on the fewest breaks the open cells must still take; for `--break_mode any` or `lds`, and `--holes auto` |
 | `--hall MODE`, `--hall_stride N`, `--hall_min N` | root, 8, 32 | Hall bound: `off`, `root`, `adaptive`, `always` (`--no_hall` = off) |
 | `--lds_max N` | -- | voluntary mismatches per path (lds, schedule) |
 | `--ratchet_nodes N` | 0 | ratchet: node cap per exact search (0 = none; 1000000 for 2sides/4sides, 10000000 for open regions) |
