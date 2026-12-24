@@ -152,3 +152,11 @@ bin/E555_roundhouse data/seed_Edge5.txt beam_kb11/beam_completions_random_11.csv
   --strip_width 4 --trim --time_limit 60 --clue_center --ties 4 --threads 20 --print_cmd > ne_kb11.out 2>&1
 bin/E555_roundhouse data/seed_Edge5.txt best46.csv ne_46.csv --no_edge --rounds 4 --strip_width 5 --trim --time_limit 60 \
   --ties 4 --threads 20 --print_cmd > ne_46.out 2>&1
+
+# 2026-12-24: finish ALL the boards of the big reflow run (not only the top 1000), dives then local search (59,369 boards: roughly half an hour on 32 threads); then the same on the beamer partials without the reflow, to see what the reflow adds.
+for f in beam_cb8s10b6w5k_reflow beam_cb8s10b6w5k; do
+  bin/E555_diver data/seed_Edge5.txt $f.csv ${f}_dived.csv --end_dive 10000 --end_polish 10000 --emit_score 456 \
+    --threads 32 --print_cmd > ${f}_dived.out 2>&1
+  bin/E555_diver data/seed_Edge5.txt ${f}_dived.csv ${f}_ls.csv --local_search all --end_polish 20000 --emit_score 463 \
+    --threads 32 --print_cmd > ${f}_ls.out 2>&1
+  python3 tools/E555_rank.py ${f}_ls.csv --unique --sort score --top 200 --out ${f}_best.csv; done
