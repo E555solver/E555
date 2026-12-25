@@ -16,9 +16,9 @@ completion breaks the frame somewhere).  --out writes "id,closures" as CSV.
 --frames F writes up to --max N partials per board with one closure placed
 (16 more pieces; the 24 inner hole cells stay open), for the diver.
 
-Measured on the 2026-12-24 corpus (29,280 boards): 78% closable; the 1,306 boards
-with neither corner closable never dived above 462, the 5,094 with one corner
-closable above 463, and every board at 464 or 465 had a closable frame.
+Measured on the Dec 18/21 centre-block corpus (29,280 boards): both corners closable
+on 78%; the 1,306 boards with neither corner closable never dived above 462, the
+5,094 with one corner never above 463, and every board at 464 or 465 had both.
 Standard library only.
 """
 import argparse

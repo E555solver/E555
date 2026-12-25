@@ -25,7 +25,7 @@ Output: one line per board on stdout ("placed=K bound=B OPTIMAL ..." or
 "INFEASIBLE"); boards found go to out.csv as "id_sK, K, pos[256], rot[256]"
 (field 2 = pieces placed).  tools/E555_viewer.py shows them with their solid count.
 
-Measured on the 2026-12-24 centre-block corpus (216 exact pieces, two 5x4 top corners
+Measured on the Dec 18/21 centre-block corpus (216 matched pieces, two 5x4 top corners
 open): the 40-cell holes solve to optimality in 0.6 s (4 workers); with the 60-cell
 halo (row 10 and columns 4 and 11 freed) in 26-170 s; the 80-cell top five rows did
 not finish in 15 minutes.  See REPORT.md.

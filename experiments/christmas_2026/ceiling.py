@@ -25,6 +25,11 @@ completion to --boards; BELOW means every split was refuted, a proof that the pa
 cannot reach T; OPEN means some split ran out of time.  Rows: id, lb_TL, lb_TR,
 ceiling, T, verdict (--from_ceiling reuses a scan of the same input instead of the climb).
 
+Measured on the Dec 18/21 centre-block corpus: 5-10 s per partial on one worker; 77% of a
+random sample has ceiling <= 465; 130 partials asked for 466 jointly (every partial whose
+best completion was 464 or 465 among them), 130 refuted: ceiling-466 partials in 4-30 s on
+one worker, ceilings 467-470 in 1-5 min on three.
+
 Output rows: id, lb_TL, lb_TR, ceiling, status_TL, status_TR (status: the answer at
 k = lb: EXACT means a fill with lb breaks exists, so lb is that hole's minimum; UNKNOWN
 means the climb stopped on the time limit; CAP means kmax was refuted too).  Needs ortools.
