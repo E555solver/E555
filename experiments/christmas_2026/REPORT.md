@@ -17,8 +17,9 @@ of play found.
 | solid pieces, no breaks | 248 / 256 | **248**, a tie | 46 distinct boards from 46 different partials, each one a proven optimum of its holes (`solid_248.csv`) |
 | meet in the middle (your idea) | new game | **455** | rows 0..3 of one partial under rows 0..3 of another, turned upside down (`frankenstein_455.csv`) |
 
-No 466 and no 249 tonight; for 249 that is now a theorem about every partial of the corpus
-(section 5). But the night ended with something I did not expect at the start:
+No 466 and no 249 tonight. For 249 that is now a theorem about every partial of the corpus
+(section 5); for 466 nearly so: 1,805 of the 1,809 strongest partials provably cannot be
+completed to it (section 4). The night ended with something I did not expect at the start:
 **a proof, for each top partial, of how high it could ever go**, whatever solver finishes it.
 It turns the question "why do we keep landing on 465?" into numbers. See section 4.
 
@@ -141,7 +142,7 @@ What it says:
   splits need company: three CP-SAT workers prove in one or two minutes what one worker
   leaves open after 100 s.
   The night's verdicts: **130 partials asked "466?" jointly, 130 times "no"**, and not one
-  split left open (the afternoon added 691 more, see below):
+  split left open (the afternoon added 1,217 more, see below):
   - **all 45 partials whose best completion is 464 or 465**;
   - **the four partials that gave 465 by plain dives are now solved exactly**: their 465
     is the best any completion can do. Dec21 lines 7809 (`f_rndb1787l0`), 10453
@@ -191,23 +192,28 @@ for a long night on a big machine (section 8).
 
 **What it means for the whole corpus.** In the afternoon the scan went on until **every
 partial with a screen or best known of 462 or more, 1,809 in all, had a proven ceiling**,
-and every one whose ceiling is exactly 466 was asked the joint question:
+and then every one of them that could still allow a 466 was asked the joint question
+(one worker, 60-90 s a split; the few that timed out were asked again with 3-4 minutes):
 
 | the 1,809 strongest partials | partials |
 |---|---|
 | ceiling 465 or less | 481 |
-| ceiling 466, joint 466 refuted | **765, every one** |
-| ceiling 467-470, joint 466 refuted | 33 |
-| ceiling 467-469, not asked yet | 530 (467: 435, 468: 83, 469: 12) |
+| ceiling 466, joint 466 refuted | 765 |
+| ceiling 467, joint 466 refuted | 454 |
+| ceiling 468-470, joint 466 refuted | 105 |
+| still open (a split ran out of time) | **4** |
+| a 466 found | 0 |
 
-So **1,279 of the 1,809 strongest partials (71%) provably cannot be completed to 466**, and
-a completion record can only hide in the other 530. They are the rows of
-`partials_ranked.csv` with a ceiling of 467 or more and no joint verdict, and each needs
-two to four splits of a minute or so. In the random sample of the whole corpus, 78 of 101
-partials have a ceiling of 465 or less and the other 23 failed the joint test, so (rule of
-three) at most about 3% of the corpus could still hold a 466. For your own runs: **about
-three partials in four can be skipped outright in a record hunt**, because their ceiling is
-465 or less.
+So **1,805 of the 1,809 strongest partials (99.8%) provably cannot be completed to 466.**
+With the body fixed, a completion record can only hide in four partials, all with ceiling
+469: Dec21 lines 5407 (`cb8s10b6w5k_d_rndb2278l0`), 9325 (`cb8s10b6w5k_g_rndb1465l5`) and
+10611 (`cb8s10b6w5k_h_rndb494l2`), and Dec18 line 5087 (`cb8s10b6w8k_c_rndb712l3`). They are
+the last four doors, and an hour of CP-SAT per split on a bigger machine would open or shut
+each. In the random sample of the whole corpus, 78 of 101 partials have a ceiling of 465 or
+less and the other 23 failed the joint test, so (rule of three) at most about 3% of the
+weaker partials could still hold a 466. For your own runs: **about three partials in four
+can be skipped outright in a record hunt** (their ceiling is 465 or less), and for the
+strongest ones `partials_ranked.csv` gives the verdict directly.
 
 Two smaller facts: the holes are equally hard (mean lower bound 6.9 breaks for TL and 6.9
 for TR over the 520 partials with a ceiling, each the larger one about a third of the time),
@@ -215,8 +221,8 @@ and on the random sample the ceiling ranks the partials much like 2000 dives do 
 0.46 against the best known score), for a few seconds of CP-SAT.
 
 So the reason we keep landing on 465 is not that the dives are weak. The partials themselves
-leave room for at most two or three more edges, and the two holes fight over the same
-pieces for it.
+leave room for at most two or three more edges, and the two holes must share one pool of
+40 pieces to use them.
 
 ## 5. Solid pieces: the exact maximum of every hole
 
@@ -321,6 +327,8 @@ python3 experiments/christmas_2026/solid_cpsat.py partials.csv solid.csv --keep_
 
 ## Thank you
 
-A merry Christmas night it was. Thank you for the generous present and the freedom to play.
-Nothing new to beat your records yet, but two ties, a two-bottomed Frankenstein, and a
-little theorem per partial that says where the next record can hide.
+A merry Christmas night (and day) it was. Thank you for the generous present and the
+freedom to play. Nothing new to beat your records yet, but two ties, a two-bottomed
+Frankenstein, a census that settles 249 for the whole corpus, and a little theorem per
+partial that says where the next record can hide: for completions of these partials, in
+four of them at most, and beyond that in the halo, where the pieces get to move.

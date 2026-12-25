@@ -172,3 +172,13 @@ python3 experiments/christmas_2026/ceiling.py beam_cb8s10b6w5k.csv ceil.csv --ti
 awk -F, '$4>=466' ceil.csv | wc -l          # partials that could still reach 466 (about a quarter)
 python3 experiments/christmas_2026/ceiling.py beam_cb8s10b6w5k.csv joint.csv --from_ceiling ceil.csv \
   --target 466 --joint_time 900 --workers 4 --boards found466.csv > joint.out 2>&1
+
+# 2026-12-25: the last four doors (body fixed): the only strong centre-block partials whose joint 466 question is still open; needs a big machine
+#   (Dec21 lines 5407, 9325, 10611 and Dec18 line 5087; build lastfour.csv from those lines, ids suffixed #r<row>)
+python3 experiments/christmas_2026/ceiling.py lastfour.csv lastfour_ceil.csv --time 60 --workers 8
+python3 experiments/christmas_2026/ceiling.py lastfour.csv lastfour_466.csv --from_ceiling lastfour_ceil.csv \
+    --target 466 --joint_time 3600 --workers 16 --boards found466.csv
+# 2026-12-25: the halo hunt: 466 with row 10 and the centre block's outer columns free (ceilings 468-472)
+python3 experiments/christmas_2026/ceiling.py top.csv top_g1.csv --grow 1 --k0 3 --time 120 --workers 8
+python3 experiments/christmas_2026/ceiling.py top.csv top_g1_466.csv --grow 1 --from_ceiling top_g1.csv \
+    --target 466 --joint_time 3600 --workers 16 --boards found466.csv

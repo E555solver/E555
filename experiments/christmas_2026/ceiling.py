@@ -26,11 +26,12 @@ cannot reach T; OPEN means some split ran out of time.  Rows: id, lb_TL, lb_TR,
 ceiling, T, verdict (--from_ceiling reuses a scan of the same input instead of the climb).
 
 Measured on the Dec 18/21 centre-block corpus: 5-10 s per partial on one worker; 77% of a
-random sample has ceiling <= 465; 130 partials asked for 466 jointly (every partial whose
-best completion was 464 or 465 among them), 130 refuted: ceiling-466 partials in 4-30 s on
-one worker, ceilings 467-470 in 1-5 min on three.  --grow 1 lifts the 45 top partials'
-ceilings by about 2.5 (to 468-472) at 30-150 s per partial, but its joint splits were
-still open after 10-15 min on 4 workers, even the tightest.
+random sample has ceiling <= 465.  --target 466 on all 1,328 partials of screen or best
+>= 462 whose ceiling allows 466 (plus the random sample's 23): 0 found, all refuted but 4;
+a ceiling-466 split takes 4-30 s on one worker, ceilings 467-470 need 1-5 min on three.
+--grow 1 lifts the 45 top partials' ceilings by about 2.5 (to 468-472) at 30-150 s per
+partial, but its joint splits were still open after 10-15 min on 4 workers, even the
+tightest.
 
 --grow D frees D more rows below each hole and D more columns towards the centre (D <= 3,
 so the holes never touch): with D = 1, row 10 and the centre block's outer columns join
@@ -170,8 +171,10 @@ def joint(holes, limits, time_limit, workers):
     m = cp_model.CpModel()
     by_piece = collections.defaultdict(list)
     xs = [h.add_to(m, by_piece, k) for h, k in zip(holes, limits)]
+    # a pool exactly the holes' size must be used up: a stronger (and valid) model
+    once = m.AddExactlyOne if len(by_piece) == sum(len(h.cells) for h in holes) else m.AddAtMostOne
     for vs in by_piece.values():
-        m.AddAtMostOne(vs)
+        once(vs)
     sol = cp_model.CpSolver()
     sol.parameters.max_time_in_seconds = time_limit
     sol.parameters.num_workers = workers
