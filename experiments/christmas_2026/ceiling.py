@@ -2,7 +2,7 @@
 """ceiling.py -- a proven upper bound on the edges any completion of a centre-block partial can reach.
 
     python3 experiments/christmas_2026/ceiling.py partials.csv out.csv [--start N --num N]
-        [--k0 4 --kmax 10 --time 20 --workers 1]
+        [--k0 4 --kmax 10 --time 20 --workers 1 --grow D]
 
 A centre-block partial (rows 0..10 and columns 4..11 up to row 15, all matched) leaves
 two 5 x 4 holes at the top corners. Each hole is solved alone, as a yes/no question to
@@ -28,7 +28,14 @@ ceiling, T, verdict (--from_ceiling reuses a scan of the same input instead of t
 Measured on the Dec 18/21 centre-block corpus: 5-10 s per partial on one worker; 77% of a
 random sample has ceiling <= 465; 130 partials asked for 466 jointly (every partial whose
 best completion was 464 or 465 among them), 130 refuted: ceiling-466 partials in 4-30 s on
-one worker, ceilings 467-470 in 1-5 min on three.
+one worker, ceilings 467-470 in 1-5 min on three.  --grow 1 lifts the 45 top partials'
+ceilings by about 2.5 (to 468-472) at 30-150 s per partial, but its joint splits were
+still open after 10-15 min on 4 workers, even the tightest.
+
+--grow D frees D more rows below each hole and D more columns towards the centre (D <= 3,
+so the holes never touch): with D = 1, row 10 and the centre block's outer columns join
+the holes, 30 cells each, their pieces join the pool.  Any breaks left in the fixed body
+(a complete board as input, say) are counted and taken off the ceiling and the budget.
 
 Output rows: id, lb_TL, lb_TR, ceiling, status_TL, status_TR (status: the answer at
 k = lb: EXACT means a fill with lb breaks exists, so lb is that hole's minimum; UNKNOWN
@@ -45,6 +52,26 @@ SEED = Path(__file__).resolve().parents[2] / "data" / "seed_Edge5.txt"
 NB = ((1, 0), (0, 1), (-1, 0), (0, -1))      # side d = top, right, bottom, left -> (dr, dc)
 HOLES = {"TL": [r * 16 + c for r in range(11, 16) for c in range(0, 4)],
          "TR": [r * 16 + c for r in range(11, 16) for c in range(12, 16)]}
+
+
+def grown_holes(g):
+    """The two holes with g more rows below and g more columns towards the centre."""
+    return {"TL": [r * 16 + c for r in range(11 - g, 16) for c in range(0, 4 + g)],
+            "TR": [r * 16 + c for r in range(11 - g, 16) for c in range(12 - g, 16)]}
+
+
+def body_breaks(seed, at):
+    """Mismatched junctions between two placed cells of at (cell -> (piece, spin))."""
+    n = 0
+    for c, (p, s) in at.items():
+        r, k = divmod(c, 16)
+        for d in (0, 1):                              # top and right: each junction once
+            rr, kk = r + NB[d][0], k + NB[d][1]
+            c2 = rr * 16 + kk
+            if rr < 16 and kk < 16 and c2 in at:
+                q, t = at[c2]
+                n += seed[p][(d + s) % 4] != seed[q][(d + 2 + t) % 4]
+    return n
 
 
 def read_seed(path):
@@ -121,6 +148,7 @@ class Hole:
                 m.Add(mj <= sum(ys))
                 matched.append(mj)
         m.Add(sum(matched) >= len(self.junc) - k)
+        self.matched = matched                        # the last model's, for an objective
         return x
 
     def feasible(self, k, time_limit, workers):
@@ -173,9 +201,12 @@ def main():
     ap.add_argument("--joint_time", type=float, default=60, help="seconds per joint split")
     ap.add_argument("--from_ceiling", help="a ceiling CSV of this input (same rows): skip the climb")
     ap.add_argument("--boards", help="append the completions --target finds here")
+    ap.add_argument("--grow", type=int, default=0, choices=range(4),
+                    help="free D more rows below and columns beside each hole")
     ap.add_argument("--seed_file", default=str(SEED))
     a = ap.parse_args()
     seed = read_seed(a.seed_file)
+    holes_at = grown_holes(a.grow)
     rows = [l for l in open(a.inp) if l.strip() and l[0] not in "#%"]
     rows = rows[a.start:a.start + a.num if a.num else None]
     out = open(a.out, "a")
@@ -187,13 +218,14 @@ def main():
         f = [x.strip() for x in line.split(",")]
         v = [int(x) for x in f[-512:]]
         at = {v[p]: (p, v[256 + p]) for p in range(256) if v[p] != 999}
-        for cells in HOLES.values():
+        for cells in holes_at.values():
             for c in cells:
                 at.pop(c, None)
+        fixed_breaks = body_breaks(seed, at)
         t0 = time.time()
         res = {}
-        holes = {name: Hole(seed, at, cells) for name, cells in HOLES.items()}
-        for name in HOLES:
+        holes = {name: Hole(seed, at, cells) for name, cells in holes_at.items()}
+        for name in holes_at:
             h = holes[name]
             if known:
                 res[name] = (int(known[i][1 if name == "TL" else 2]), known[i][4 if name == "TL" else 5])
@@ -206,14 +238,15 @@ def main():
                     break
                 k += 1
             res[name] = (k, st if k <= a.kmax else "CAP")
-        ceil = 480 - res["TL"][0] - res["TR"][0]
+        ceil = 480 - fixed_breaks - res["TL"][0] - res["TR"][0]
+        body = f" body breaks {fixed_breaks}" if fixed_breaks else ""
         print(f"{a.start + i} {f[0]} TL>={res['TL'][0]} ({res['TL'][1]}) TR>={res['TR'][0]} "
-              f"({res['TR'][1]}) ceiling<={ceil} {time.time() - t0:.1f}s", flush=True)
+              f"({res['TR'][1]}){body} ceiling<={ceil} {time.time() - t0:.1f}s", flush=True)
         if not a.target:
             out.write(f"{f[0]},{res['TL'][0]},{res['TR'][0]},{ceil},{res['TL'][1]},{res['TR'][1]}\n")
             out.flush()
             continue
-        budget = 480 - a.target                       # breaks allowed in all
+        budget = 480 - a.target - fixed_breaks        # breaks allowed in the holes
         verdict = "BELOW"                             # every split refuted: ceiling < target
         for ta in range(res["TL"][0], budget - res["TR"][0] + 1):
             tb = budget - ta
@@ -224,6 +257,10 @@ def main():
                 verdict = "FOUND"
                 if a.boards:
                     pos, rot = v[:256], v[256:]
+                    freed = set(holes_at["TL"]) | set(holes_at["TR"])
+                    for p in range(256):
+                        if pos[p] in freed:
+                            pos[p] = 999
                     for c, (p, o) in fill.items():
                         pos[p] = c
                         rot[p] = next(s_ for s_ in range(4)

@@ -15,7 +15,8 @@ Boards (canonical E555 CSV rows, any tool reads them):
 
 Tools (Python >= 3.9; `ceiling.py` and `solid_cpsat.py` need `pip install ortools`):
 
-- `ceiling.py`: proven upper bound on the edges of any completion of a centre-block partial, and
+- `ceiling.py`: proven upper bound on the edges of any completion of a centre-block partial
+  (`--grow D` frees the holes' halo too), and
   `--target T` joint proofs (or completions).
 - `solid_cpsat.py`: exact maximum break-free fill of a region.
 - `frame_closures.py`: exact count of perfect frame closures of a partial's open border cells.

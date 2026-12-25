@@ -17,7 +17,8 @@ of play found.
 | solid pieces, no breaks | 248 / 256 | **248**, a tie | 46 distinct boards from 46 different partials, each one a proven optimum of its holes (`solid_248.csv`) |
 | meet in the middle (your idea) | new game | **455** | rows 0..3 of one partial under rows 0..3 of another, turned upside down (`frankenstein_455.csv`) |
 
-No 466 and no 249 tonight. But the night ended with something I did not expect at the start:
+No 466 and no 249 tonight; for 249 that is now a theorem about every partial of the corpus
+(section 5). But the night ended with something I did not expect at the start:
 **a proof, for each top partial, of how high it could ever go**, whatever solver finishes it.
 It turns the question "why do we keep landing on 465?" into numbers. See section 4.
 
@@ -103,10 +104,10 @@ ceiling = 480 - (fewest breaks TL could have) - (fewest breaks TR could have)
 ```
 
 is a theorem about the partial: no completion of it can beat that number, whatever finds
-it. Only moving the body can (local search does, see below). The surprise of the night: asked as a yes/no question, CP-SAT
-answers in a fraction of a second (one TL: "<= 5?" INFEASIBLE in 0.9 s), while asked to
-*minimise*, it had not proved the same hole's optimum after 60 s. About 5-10 s per partial
-on one core (`ceiling.py`).
+it. Only moving the body can (local search does, see below). The surprise of the night:
+asked as a yes/no question, CP-SAT answers in a fraction of a second (one TL: "<= 5?"
+INFEASIBLE in 0.9 s), while asked to *minimise*, it had not proved the same hole's optimum
+after 60 s. About 5-10 s per partial on one core (`ceiling.py`).
 
 The 419 top partials scanned (every partial with best known >= 463, and 54 with 462),
 by best known score and proven ceiling:
@@ -139,8 +140,8 @@ What it says:
   7-30 s, and on a ceiling-466 partial that single split decides everything. The middle
   splits need company: three CP-SAT workers prove in one or two minutes what one worker
   leaves open after 100 s.
-  Tonight's verdicts: **130 partials asked "466?" jointly, 130 times "no"**, and not one
-  split left open:
+  The night's verdicts: **130 partials asked "466?" jointly, 130 times "no"**, and not one
+  split left open (the afternoon added 691 more, see below):
   - **all 45 partials whose best completion is 464 or 465**;
   - **the four partials that gave 465 by plain dives are now solved exactly**: their 465
     is the best any completion can do. Dec21 lines 7809 (`f_rndb1787l0`), 10453
@@ -149,13 +150,23 @@ What it says:
     now there are four.
   - 62 partials with a best of 463 and ceiling 466 (one split each, 4-30 s on one worker);
   - all 23 random-sample partials whose ceiling allowed a 466.
-- On the 470 partial, TR with at most 4 breaks can be filled in exactly **6** distinct ways
-  (as piece sets); at most 5 breaks already allows hundreds. That is why the middle splits
-  are hard: freedom grows very fast with each break.
 
 **The highest ceiling of the corpus, cleared.** The 470 partial (`d_rndb1853l0`, Dec18
 line 7961) needed five joint splits, TL <= 6..10 with TR <= 8..4: all INFEASIBLE, in 4.6
 minutes on 3 workers. Its relaxed 470 drops to at most 465 once the two holes must share.
+
+**Why sharing costs so much: the holes split the pool exactly.** The pool is exactly the
+holes' size: 2 corners, 14 edges and 24 inner pieces for 2 corner, 14 edge and 24 inner
+cells. So the holes do not merely compete. Whatever 20 pieces TR takes, TL gets the other 20.
+On the 470 partial, TR has exactly six fills with 4 breaks (as piece sets; with 5 breaks,
+more than 160) and TL five with 6 breaks. Every one of TR's six uses corner 2 and edges 4, 26 and 36 (CSV piece ids, from
+0). Five inner pieces, **75, 80, 140, 167 and 185**, are in every best fill of *both* holes.
+Only one hole can have them. Give TR any of its six best fills, and TL's exact minimum with
+the 20 pieces left over is **12 or 13** breaks, not 6: 16 or 17 in all, 463-464 at best.
+The other way round is worse: give TL any of its five best fills and TR needs 13 or 14
+breaks with what is left. The good completions live in the middle, with neither hole at its
+best, and that is exactly where the proofs are hardest: freedom grows very fast with each
+break.
 
 **Moving the body: the loophole, closed too.** A ceiling is about completions; local search
 may also move body pieces, and on the 470 partial it did. It carried body piece 63 from (8,11)
@@ -166,12 +177,42 @@ of time at 15 minutes each, so that one stays open.) Then each local-search boar
 treated as a partial of its own and asked whether its holes could do one break better: the
 three bodies with one break and the one with two said no, every split refuted.
 
-**What it means for the whole corpus.** In the random sample, 78 of 101 partials have a
-ceiling of 465 or less, and the other 23 failed the joint test: none of the 101 can reach
-466. So (rule of three) at most about 3% of the corpus, some 900 partials, could still
-hold a 466, and ceiling plus joint test find them for a few seconds to a few minutes each.
-For your own runs: **about 77% of the partials can be skipped outright in a record hunt**,
-because their ceiling is 465 or less.
+**Freeing the halo: more room, much harder proofs.** `ceiling.py --grow 1` also frees row
+10 under each hole and the centre block's outer column beside it: two regions of 30 cells
+and 60 pieces. On the 45 partials whose best completion is 464 or 465 the ceilings rise by
+about 2.5: 468 (3 partials), 469 (16), 470 (21), 471 (2), 472 (3); the 470 partial goes to
+472 (TL >= 5, TR >= 3). But the joint questions get much harder. On the 470 partial the
+split TL <= 5 / TR <= 9 was refuted in 108 s, then TL <= 6 / TR <= 8 was still open after
+15 minutes, and so was even the tightest split of a grown-468 partial after 10 minutes on 4
+workers. Trying to *find* instead of prove: CP-SAT maximising both halo regions, started
+from a 465 board (two bodies, 8 minutes each), did not gain a single edge. So the halo is
+where a 466 could still hide, and it is out of reach of these proofs in minutes. A good job
+for a long night on a big machine (section 8).
+
+**What it means for the whole corpus.** In the afternoon the scan went on until **every
+partial with a screen or best known of 462 or more, 1,809 in all, had a proven ceiling**,
+and every one whose ceiling is exactly 466 was asked the joint question:
+
+| the 1,809 strongest partials | partials |
+|---|---|
+| ceiling 465 or less | 481 |
+| ceiling 466, joint 466 refuted | **765, every one** |
+| ceiling 467-470, joint 466 refuted | 33 |
+| ceiling 467-469, not asked yet | 530 (467: 435, 468: 83, 469: 12) |
+
+So **1,279 of the 1,809 strongest partials (71%) provably cannot be completed to 466**, and
+a completion record can only hide in the other 530. They are the rows of
+`partials_ranked.csv` with a ceiling of 467 or more and no joint verdict, and each needs
+two to four splits of a minute or so. In the random sample of the whole corpus, 78 of 101
+partials have a ceiling of 465 or less and the other 23 failed the joint test, so (rule of
+three) at most about 3% of the corpus could still hold a 466. For your own runs: **about
+three partials in four can be skipped outright in a record hunt**, because their ceiling is
+465 or less.
+
+Two smaller facts: the holes are equally hard (mean lower bound 6.9 breaks for TL and 6.9
+for TR over the 520 partials with a ceiling, each the larger one about a third of the time),
+and on the random sample the ceiling ranks the partials much like 2000 dives do (Spearman
+0.46 against the best known score), for a few seconds of CP-SAT.
 
 So the reason we keep landing on 465 is not that the dives are weak. The partials themselves
 leave room for at most two or three more edges, and the two holes fight over the same
@@ -242,7 +283,7 @@ rows 0..K-1 turned 180 degrees as the top (`mitm.py`).
 
 | tool | what it does | needs |
 |---|---|---|
-| `ceiling.py` | proven edge ceiling per partial, and `--target T` joint proofs or completions | ortools |
+| `ceiling.py` | proven edge ceiling per partial, `--target T` joint proofs or completions, `--grow D` frees the halo too | ortools |
 | `solid_cpsat.py` | exact maximum break-free fill of any region (`--region EXPR`, `--min`) | ortools |
 | `frame_closures.py` | exact count (and `--frames` output) of perfect frame closures | stdlib |
 | `mitm.py` | disjoint bottoms paired into sandwich boards, with `--framed` side frames | stdlib |
@@ -262,9 +303,15 @@ python3 experiments/christmas_2026/solid_cpsat.py partials.csv solid.csv --keep_
 - **Feed the ceiling back into the beamer.** It costs seconds per partial, so the beamer (or
   a filter after it) could keep only partials whose ceiling is at least 466. That spends the
   dives where a record is still possible.
-- **Teach the ceiling about the pool.** The two holes compete for 24 inner pieces. Colour
-  counting cuts, or a meet-in-the-middle over the few piece sets that fill one hole at its
-  minimum (6 for the 470 partial's TR), could settle the middle splits.
+- **Teach the ceiling about the pool.** The holes split the pool exactly (section 4), so the
+  joint question is a partition of 40 pieces into two piles of 20. Listing one hole's best
+  piece sets and pricing the other hole with the leftovers settles the tight splits in
+  seconds; branching first on the few contested pieces (five inner pieces on the 470
+  partial) might settle the middle splits too.
+- **The halo is the next frontier.** With row 10 and the centre block's outer columns free,
+  the ceilings rise to 468-472 and the proofs stall after 10-15 minutes per split on 4 cores.
+  An hour per split on a big machine could find the first 466 of this corpus there, or prove
+  that even the halo cannot hold one. `ceiling.py --grow 1 --target 466` is ready.
 - **Other block shapes.** The holes are where every break lives. A 7- or 9-wide block, or an
   off-centre one, changes the holes' shape, and the ceiling tells in seconds whether the
   new holes leave more room.
