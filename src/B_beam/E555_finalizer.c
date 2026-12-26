@@ -4649,9 +4649,10 @@ static void print_cmd(const char *a0, const char *seed_path, const char *csv_pat
         printf(" --emit_score %d", g_emit_score);
         if (g_corners_req) printf(" --corner_seeds %d", g_corner_seeds);
     }
-    /* budget */
-    printf(" --time_limit %g --wall_time %g --max_emitted %" PRIu64 " --max_per_line %" PRIu64,
-           g_config_time_sec, g_max_wall_sec, g_max_partials, g_max_per_line);
+    /* budget (--max_per_line is refused with --end_dive) */
+    printf(" --time_limit %g --wall_time %g --max_emitted %" PRIu64,
+           g_config_time_sec, g_max_wall_sec, g_max_partials);
+    if (!g_end_dive) printf(" --max_per_line %" PRIu64, g_max_per_line);
     /* threads, seed and files */
     printf(" --threads %d --rng_seed %" PRIu64 " --out_dir %s", g_nthreads, g_master_seed, g_out_dir);
     if (g_keep_ids)       printf(" --keep_ids");
