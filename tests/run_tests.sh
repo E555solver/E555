@@ -130,7 +130,7 @@ ALL_STEPS=(
     "cpsat_chain|extra|cpsat|topper -> ender -> ender, each fed by the last; topper --solid proved, one piece more refuted"
     "ender_repair|core|cpsat,diver|REGRESSION: a scrambled synthetic solution comes back 480/480; a real board redives and comes back no worse"
     "beamer_micro|extra|beamer|random_edges micro-run: builds the real 6.4 GB database; no border runs twice"
-    "beamer_backtrack_dive|extra|beamer,diver|--backtrack_row then --end_dive/--end_polish: legal cores, scores that recount, E555_diver replays it exactly; --lambda_reserve keeps the reserve for last"
+    "beamer_backtrack_dive|extra|beamer,diver|--backtrack_row then --end_dive/--end_polish and --solid: legal cores, scores that recount, E555_diver replays them exactly; --lambda_reserve keeps the reserve for last"
     "beamer_exhaust_exact|extra|beamer|--exhaust_inner_color with a stop-row tolerance: the edge rules drop no board the faces-left check alone keeps; --blackwood's default checks, replaced by an explicit --exhaust_check"
     "beamer_min_col|extra|beamer|--backtrack_min_col: the column check drops no written board, random column 0 too; near-duplicate filter; --cap_top closes every filled row-14 cell; log and score line; --incomplete_top one-break rows; --backtrack_unlock_right H,R block with --incomplete_top and --max_partials; --emit_hinges"
     "beamer_resume|extra|beamer|a sweep stopped in its second border row and resumed writes exactly the uninterrupted sweep's boards"
@@ -4099,6 +4099,63 @@ for score, pos, rot in boards(sys.argv[3]):
 assert n >= len(plain), "fewer dived boards than stop-row boards"
 print("ok: %d stop-row boards legal with the frame; %d dived boards complete, "
       "scores recount, cores untouched" % (len(plain), n))
+EOF
+
+    # --solid: the same stop-row boards get solid dives (pieces with no break)
+    # and, with --end_dive, the passing fills are dived and walked. Both files
+    # must be legal and E555_diver --solid must replay each byte for byte.
+    local SOL=(--solid 200 --solid_min 0) f
+    "${CMD[@]}" "${SOL[@]}" --out_dir "$OUT/btd_sol" > "$OUT/btd_sol.log" \
+        || { tail -5 "$OUT/btd_sol.log"; fail "--solid run exited non-zero"; }
+    "${CMD[@]}" "${SOL[@]}" --end_dive 100 --end_polish 50 --emit_score 0 --out_dir "$OUT/btd_sold" \
+        > "$OUT/btd_sold.log" || { tail -5 "$OUT/btd_sold.log"; fail "--solid --end_dive run exited non-zero"; }
+    grep -q "^\[sum\] boards: found [0-9]*, solid-searched " "$OUT/btd_sold.log" || fail "no solid summary"
+    for f in sol sold; do
+        local more=()
+        [ "$f" = sold ] && more=(--end_dive 100 --end_polish 50 --emit_score 0)
+        bin/E555_diver data/seed_Edge5.txt "$OUT/btd_plain/beam_completions_0_10.csv" \
+            "$OUT/btd_${f}_replay.csv" --rotations data/borders_annealed_fix12.csv "${SOL[@]}" \
+            "${more[@]}" --polish_top 32 --rng_seed 7 --threads 3 > "$OUT/btd_${f}_replay.log" \
+            || fail "E555_diver --solid replay exited non-zero"
+        grep -v '^#' "$OUT/btd_$f/beam_completions_0_10.csv" > "$OUT/btd_${f}_rows.csv" || true
+        cmp -s "$OUT/btd_${f}_rows.csv" "$OUT/btd_${f}_replay.csv" \
+            || fail "E555_diver --solid differs from the beamer's own (btd_$f)"
+    done
+    python3 - data/seed_Edge5.txt "$OUT/btd_plain/beam_completions_0_10.csv" \
+              "$OUT/btd_sol_rows.csv" "$OUT/btd_sold_rows.csv" <<'EOF' || exit 1
+import sys
+seed = [list(map(int, l.split())) for l in open(sys.argv[1]) if l.strip()]
+def boards(p):
+    for l in open(p):
+        if not l.strip() or l[0] in "#%": continue
+        v = [x.strip() for x in l.split(",")]
+        yield v[0], int(v[1]), list(map(int, v[-512:-256])), list(map(int, v[-256:]))
+def edges(pos, rot):
+    c = {pos[p]: (p, rot[p]) for p in range(256) if pos[p] != 999}
+    s = lambda x, d: seed[c[x][0]][(d + c[x][1]) % 4]
+    m = b = 0
+    for x in c:
+        for y, d, e in ((x + 1, 1, 3), (x + 16, 0, 2)):
+            if (d == 1 and x % 16 == 15) or y not in c: continue
+            if s(x, d) == s(y, e): m += 1
+            else: b += 1
+    return len(c), m, b
+n_in = sum(1 for _ in boards(sys.argv[2]))
+sol = list(boards(sys.argv[3]))
+assert len(sol) == n_in, "--solid --solid_min 0 wrote %d of %d boards" % (len(sol), n_in)
+for bid, score, pos, rot in sol:
+    placed = [p for p in pos if p != 999]
+    assert len(placed) == len(set(placed)), "a solid board repeats a cell"
+    k, _, b = edges(pos, rot)
+    assert b == 0 and score == k and bid.endswith("_s%d" % k), "a solid row is not k pieces, no break"
+dived = list(boards(sys.argv[4]))
+assert len(dived) == n_in, "--solid --end_dive wrote %d of %d boards" % (len(dived), n_in)
+for bid, score, pos, rot in dived:
+    assert sorted(pos) == list(range(256)), "a dived solid board is not complete"
+    assert edges(pos, rot)[1] == score and "_s" in bid, "a dived solid row does not recount"
+print("ok: --solid wrote %d boards with no break, score = pieces (best %d); --solid --end_dive "
+      "%d complete boards that recount (best %d); E555_diver replays both byte for byte"
+      % (len(sol), max(r[1] for r in sol), len(dived), max(r[1] for r in dived)))
 EOF
 
     # The column-major extension (on by default under --backtrack_row): the
