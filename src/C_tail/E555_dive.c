@@ -2499,7 +2499,11 @@ void dv_run(const char *id) {
     const size_t n = g_dv_qn;
     g_dv_qn = 0;
     g_dv_run.last_best = -1;
-    if (!n) return;
+    if (!n) {                /* an empty batch: nothing of the last one reads back */
+        g_dv_grpn = 0; g_dv_ran = false; g_dv_multi = false;
+        g_dv_last_undived = 0;
+        return;
+    }
     const double t0 = omp_get_wtime();
     const int nt = g_p.threads > 0 ? g_p.threads : omp_get_max_threads();
     const bool polish = g_sl || g_p.polish >= 0;      /* solid mode always polishes */
