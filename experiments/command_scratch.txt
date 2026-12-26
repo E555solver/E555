@@ -166,3 +166,13 @@ bin/E555_backtracker data/seed_Edge5.txt rf_partials.csv rf_closed.csv --break_m
   --threads 20 --print_cmd > rf_closed.out 2>&1
 bin/E555_diver data/seed_Edge5.txt rf_closed.csv rf_closed_ls.csv --local_search all --end_polish 20000 --emit_score 463 \
   --threads 20 --print_cmd > rf_closed_ls.out 2>&1
+
+# 2026-12-26: the beamer's new defaults with the solid chain: only boards whose fill reaches 245 solid pieces, dived and walked, written at 460+ (about 2400-2800 an hour on 4 threads).
+bin/E555_beamer data/seed_Edge5.txt --random_edges --samples 0 --solid --end_dive --emit_score 460 \
+  --db_file chain_center.db --threads 4 --wall_time 3600 --prefix --out_dir solid_run --print_cmd > solid_run.log 2>&1
+
+# 2026-12-26: the same with the sideburns top (more 247s and 462s per row, fewer rows); solid-only output (no dives) keeps the 246+ fills.
+bin/E555_beamer data/seed_Edge5.txt --random_edges --samples 0 --sideburns 3 --solid --end_dive --emit_score 460 \
+  --db_file chain_center.db --threads 4 --wall_time 3600 --out_dir solid_sb3 --print_cmd > solid_sb3.log 2>&1
+bin/E555_beamer data/seed_Edge5.txt --random_edges --samples 0 --solid \
+  --db_file chain_center.db --threads 4 --wall_time 3600 --out_dir solid_only --print_cmd > solid_only.log 2>&1

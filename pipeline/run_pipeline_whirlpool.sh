@@ -115,6 +115,10 @@ TOOLS=$PWD/tools; SRC=$PWD/src; BIN=$PWD/bin
 mkdir -p "$RUN_DIR"; cd "$RUN_DIR"
 
 CLUE_ARG=(); [ "$CLUES" = 1 ] && CLUE_ARG=(--clue_center --clue_corners)
+# The beamer's defaults are its measured setting (PROJECT_E555.md 5.13); this
+# script keeps the settings it was tuned with: OLD_BEAM pins them.
+OLD_BEAM=(--backtrack_row 0 --lambda_J 1 --lambda_Mahalanobis 1)
+[ "${#CLUE_ARG[@]}" -gt 0 ] || OLD_BEAM+=(--no_clue_center)
 DB_ARG=();   [ -n "$DB_FILE" ] && DB_ARG=(--db_file "$DB_FILE")
 
 echo "[cfg] repo=$REPO  seed=$SEED"
@@ -146,7 +150,7 @@ BEAM_CMD=("$BIN/E555_beamer" "$SEED" --random_edges
     --tau_bottoms "$BEAM_TAU_BOTTOMS" --tau_columns "$BEAM_TAU_COLUMNS"
     --frac_rand "$BEAM_FRAC_RAND"
     --bc_window "$BC_WINDOW"
-    --max_emitted "$BEAM_BOARDS" --wall_time "$BEAM_WALL" --verbose "${CLUE_ARG[@]}")
+    --max_emitted "$BEAM_BOARDS" --wall_time "$BEAM_WALL" --verbose "${CLUE_ARG[@]}" "${OLD_BEAM[@]}")
 [ -n "$DB_FILE" ] && BEAM_CMD+=(--db_file "$DB_FILE")
 [ "$RNG_SEED" != "0" ] && BEAM_CMD+=(--rng_seed "$RNG_SEED")
 "${BEAM_CMD[@]}"

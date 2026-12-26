@@ -19,7 +19,7 @@ REPO=$(cd "$(dirname "$0")/.." && pwd)  # E555 checkout. Set this if you copied
 SEED=data/seed_Edge5.txt                # paths below are relative to REPO
 OUT_DIR=beam_out
 THREADS=8
-BEAM_WIDTH=50000        # boards kept per row; the tool's own default is 250000
+BEAM_WIDTH=50000        # boards kept per row; the tool's own default is 3000
 STOP_ROW=10             # last row filled. Higher = harder = slower
 MAX_WALL=0              # seconds for the whole run, 0 = unlimited
 DB_FILE=                # cache the 6.4 GB chain database here (~6.5 GB on
@@ -61,7 +61,7 @@ cd "$REPO"
 [ "$STEPS" -ge 250000 ] || echo "[warn] STEPS=$STEPS is below 250000, the point where"\
     " the annealer reliably finds a legal border at all. Expect few or none."
 
-CLUE_ARG=(); [ "$CLUES" = 1 ] && CLUE_ARG=(--clue_center --clue_corners)
+CLUE_ARG=(--no_clue_center); [ "$CLUES" = 1 ] && CLUE_ARG=(--clue_center --clue_corners)
 
 if [ "$ANNEAL" = 1 ]; then
     # Anneal four times as many borders as we need, then keep the best quarter.
@@ -86,8 +86,11 @@ else
 fi
 
 DB_ARG=(); [ -n "$DB_FILE" ] && DB_ARG=(--db_file "$DB_FILE")
-FINISH_ARG=()
-[ "$BACKTRACK_ROW" -gt 0 ] && FINISH_ARG+=(--backtrack_row "$BACKTRACK_ROW")
+# The beamer's defaults are its measured setting (PROJECT_E555.md 5.13); this
+# example keeps the plain beam it was written for: the backtracker only when
+# BACKTRACK_ROW asks (factor 2, no min_col), the score weights at 1.
+FINISH_ARG=(--backtrack_row "$BACKTRACK_ROW" --lambda_J 1 --lambda_Mahalanobis 1)
+[ "$BACKTRACK_ROW" -gt 0 ] && FINISH_ARG+=(--backtrack_row_factor 2 --backtrack_min_col 0)
 [ "$END_DIVE" -gt 0 ]      && FINISH_ARG+=(--end_dive "$END_DIVE")
 [ "$END_DIVE" -gt 0 ] && [ "$END_POLISH" -ge 0 ] && FINISH_ARG+=(--end_polish "$END_POLISH")
 

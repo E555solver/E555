@@ -284,7 +284,11 @@ if [ -z "$INPUT" ]; then
     read -r -a BEAM_MORE <<< "$BEAM_EXTRA"
     EXT=(--extend_nodes 0)
     [ "$MIN_COL" -eq 0 ] || EXT=(--extend_nodes "$EXTEND_NODES" --backtrack_min_col "$MIN_COL")
-    BEAM=(--random_edges --samples "$SAMPLES" --top_columns "$COLUMNS"
+    # The beamer's defaults are its measured setting (PROJECT_E555.md 5.13); the
+    # cycles keep the settings they were tuned with: no clue, factor 2.
+    [ "$BACKTRACK_ROW" -gt 0 ] && EXT+=(--backtrack_row_factor 2)
+    [ "$BACKTRACK_ROW" -gt 0 ] && [ "$MIN_COL" -eq 0 ] && EXT+=(--backtrack_min_col 0)
+    BEAM=(--random_edges --samples "$SAMPLES" --top_columns "$COLUMNS" --no_clue_center
           --beam_width "$BEAM_WIDTH" --backtrack_row "$BACKTRACK_ROW" --stop_row "$STOP_ROW" "${EXT[@]}"
           --lambda_Mahalanobis "$LAMBDA_MAHA" --lambda_J "$LAMBDA_J" --frac_rand "$FRAC_RAND"
           --tau_bottoms "$TAU" --tau_columns "$TAU" --max_emitted "$MAX_EMITTED"
@@ -504,7 +508,7 @@ else
     #    start, since two beamers building it at once would clash on DB_FILE.tmp.
     [ -s "$DB_FILE" ] || echo "[cycles] building the chain database into $DB_FILE (~2 min on 4 threads)"
     mkdir -p "$RUN_DIR/db_check"
-    run_tool 0 bin/E555_beamer "$SEED" --random_edges --samples 1 --top_columns 1 --stop_row 2 \
+    run_tool 0 bin/E555_beamer "$SEED" --random_edges --samples 1 --top_columns 1 --stop_row 2 --no_clue_center \
         --beam_width 16 --wall_time 1 --db_file "$DB_FILE" --threads "$THREADS" \
         --out_dir "$RUN_DIR/db_check" > "$RUN_DIR/db_check/log.txt" 2>&1
     [ -s "$DB_FILE" ] || { tail -5 "$RUN_DIR/db_check/log.txt"; die "no chain database in $DB_FILE"; }

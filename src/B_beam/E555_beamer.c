@@ -134,15 +134,27 @@
 
 static uint64_t g_master_seed = 0;
 
-static uint32_t g_beam_width      = 250000;
-static uint32_t g_stop_row        = 11;
+/* Measured defaults (PROJECT_E555.md 5.13). The backtracker's, its factor and
+   min_col and the centre clue are applied in main after the parse, where their
+   flags are not given. */
+#define DEF_WIDTH     3000
+#define DEF_STOP_ROW  10
+#define DEF_BT_ROW    6        /* --backtrack_row, when --stop_row is above it */
+#define DEF_BT_FACTOR 16       /* --backtrack_row_factor, with the backtracker */
+#define DEF_MIN_COL   3        /* --backtrack_min_col, with the column extension */
+#define DEF_LAMBDA_J  3.0
+#define DEF_LAMBDA_M  2.0
+static uint32_t g_beam_width      = DEF_WIDTH;
+static uint32_t g_stop_row        = DEF_STOP_ROW;
 /* --backtrack_row N (0 = off): the beam stops at row N, and its roots are
    searched exhaustively, cell by cell, up to --stop_row. */
 static uint32_t g_backtrack_row   = 0;
+static bool     g_backtrack_off   = false;   /* --backtrack_row 0 */
+static bool     g_no_clue_center  = false;   /* --no_clue_center */
 /* --backtrack_row_factor M: row N is an ordinary beam row and its best
    M x (row width) boards are the roots; 0 = every row-N candidate, expanded
    as a stop row and kept raw (the behaviour before the flag). */
-static uint32_t g_bt_factor       = 2;
+static uint32_t g_bt_factor       = 2;       /* DEF_BT_FACTOR unless given */
 /* --root_with_Maha: the roots that factor selects are ranked with the
    Mahalanobis correction too (maha_scores); by default it is left out there. */
 static bool     g_root_maha       = false;
@@ -248,8 +260,9 @@ static inline bool row_is_stop(uint32_t row) {
 /* --end_dive M (0 = off): stop-row boards are completed by M random dives
    each and emitted by score (>= --emit_score S) instead of written as found. */
 #define DV_M_DEFAULT 10000         /* --end_dive without a value */
-#define SL_M_DEFAULT 2000          /* --solid without a value */
+#define SL_M_DEFAULT 500           /* --solid without a value (5.13) */
 #define SL_MIN_DEFAULT 246         /* --solid_min */
+#define SL_MIN_DIVE_DEFAULT 245    /* --solid_min, under --end_dive (5.13) */
 #define SL_DIVE_DEFAULT 1000       /* --end_dive without a value, under --solid */
 #define SL_POLISH_DEFAULT 3000     /* --end_polish, under --solid --end_dive */
 static uint32_t g_end_dive       = 0;
@@ -288,7 +301,7 @@ static inline bool score_cuts(void) {
 }
 static uint32_t g_beam_expand     = 1;
 static uint32_t g_beam_expand_row = 7;
-static double   g_lambda_maha     = 1.0;   /* --lambda_Mahalanobis, in score-SD */
+static double   g_lambda_maha     = DEF_LAMBDA_M;   /* --lambda_Mahalanobis, in score-SD */
 static double   g_frac_rand       = 0.10;  /* flat across rows; see below */
 /* Share of the beam reserved as a per-orientation floor, split evenly over the
    four orientations (so K/8 each). Not a CLI knob: it exists to stop one
@@ -296,7 +309,7 @@ static double   g_frac_rand       = 0.10;  /* flat across rows; see below */
    back to the score ranking, so there is nothing to tune. */
 #define CLUE_FLOOR_FRAC 0.5
 static uint16_t g_clue_ci[4][CLUE_N];      /* catalog index of each oriented clue */
-static double   g_lambda_J        = 1.0;    /* --lambda_J, the closure weight */
+static double   g_lambda_J        = DEF_LAMBDA_J;   /* --lambda_J, the closure weight */
 static bool     g_free_demand     = true;   /* --no_free_demand turns it off */
 static uint32_t g_bc_nB           = 7;      /* --bc_window nB,nC; 1,1 = legacy */
 static uint32_t g_bc_nC           = 7;
@@ -8499,14 +8512,14 @@ static void usage(const char *a0) {
 "                         the 4th\n"
 "\n"
 "Beam and search:\n"
-"  --beam_width K         boards kept per row (default 250000)\n"
-"  --stop_row R           last row filled, 1..13 (default 11)\n"
+"  --beam_width K         boards kept per row (default 3000)\n"
+"  --stop_row R           last row filled, 1..13 (default 10)\n"
 "  --backtrack_row N      beam to row N, then search each root exhaustively, cell by\n"
 "                         cell, to the stop row; every stop-row board is kept (default\n"
-"                         0 = off)\n"
+"                         6 when the stop row is above it; 0 = off)\n"
 "  --backtrack_row_factor M\n"
 "                         roots = the best M x width boards of row N; 0 = every\n"
-"                         candidate, raw (default 2)\n"
+"                         candidate, raw (default 16)\n"
 "  --root_with_Maha       rank those roots with the Mahalanobis correction too\n"
 "                         (default: closure and lookahead only)\n"
 "  --extend_nodes N       with --backtrack_row: extend each stop-row board column by\n"
@@ -8515,7 +8528,7 @@ static void usage(const char *a0) {
 "  --cap_top [N]          the extension also places the top-left border, so every\n"
 "                         filled row-14 cell is closed above (default 1; 0 = off)\n"
 "  --backtrack_min_col K  write only boards whose extension fills columns 1..K whole;\n"
-"                         the search prunes what cannot (default 0)\n"
+"                         the search prunes what cannot (default 3; 0 = off)\n"
 "  --no_top_dedup         keep stop-row boards that nearly repeat the previous one\n"
 "  --sideburns K[,F]      instead of the extension: complete columns 0..K-1 and\n"
 "                         16-K..15 (K = 2..7) of every stop-row board up to row 15,\n"
@@ -8593,9 +8606,9 @@ static void usage(const char *a0) {
 "\n"
 "Scoring:\n"
 "  --lambda_J F           weight of the closure term, the primary colour objective\n"
-"                         (default 1.0; 0 = off)\n"
+"                         (default 3.0; 0 = off)\n"
 "  --lambda_Mahalanobis F weight of the piece-structure correction, in row score SDs\n"
-"                         (default 1.0; 0 = off)\n"
+"                         (default 2.0; 0 = off)\n"
 "  --lambda_corners [F]   top-corner supply: score children by the corner blocks\n"
 "                         still buildable (bare = 0.5; default 0 = off). Needs a\n"
 "                         rotations file and --stop_row <= 12\n"
@@ -8603,7 +8616,9 @@ static void usage(const char *a0) {
 "                         (default 0 = off; not with --random_edges)\n"
 "\n"
 "Clues:\n"
-"  --clue_center          pin the centre clue (piece 138)\n"
+"  --clue_center          pin the centre clue (piece 138; the default)\n"
+"  --no_clue_center       leave the centre clue free (a --db_file cache is per clue\n"
+"                         setting)\n"
 "  --clue_corners         pin the two row-2 corner clues; the row-13 pair is reserved\n"
 "  --free_top_clue        with --clue_corners and --backtrack_row: the extension may\n"
 "                         place the top-left clue anywhere; the top-right one is left\n"
@@ -8624,8 +8639,8 @@ static void usage(const char *a0) {
 "                         that leave holes instead of breaks, its 4 best then walked\n"
 "                         by window refills; only fills with >= --solid_min pieces\n"
 "                         are written (score = pieces), or with --end_dive dived and\n"
-"                         written by edges, ids tagged _s<pieces> (bare = 2000)\n"
-"  --solid_min K          pieces a --solid fill needs (default 246)\n"
+"                         written by edges, ids tagged _s<pieces> (bare = 500)\n"
+"  --solid_min K          pieces a --solid fill needs (default 246; 245 with --end_dive)\n"
 "                         Under --solid: a bare --end_dive is 1000 dives, and\n"
 "                         --end_polish R (default 3000; 0 = climb only) walks each\n"
 "                         dived board over the whole board, R kicks, never worse\n"
@@ -8709,6 +8724,7 @@ static void print_cmd(const char *a0, const char *seed_path, const char *csv_pat
     /* --pin_clue turns CLUE_CENTER on itself, so printing both is not a
        contradiction -- the line stays correct if the implication ever changes. */
     if (g_clue_mask & CLUE_CENTER)  printf(" --clue_center");
+    else                            printf(" --no_clue_center");
     if (g_clue_mask & CLUE_CORNERS) printf(" --clue_corners");
     if (g_pin_clue)      printf(" --pin_clue %d", g_pin_clue);
     if (g_free_top_clue) printf(" --free_top_clue");
@@ -8736,8 +8752,10 @@ static void print_cmd(const char *a0, const char *seed_path, const char *csv_pat
     if (g_root_maha) printf(" --root_with_Maha");
     if (g_backtrack_row) printf(" --backtrack_row %u --backtrack_row_factor %u --extend_nodes %lld",
                                 g_backtrack_row, g_bt_factor, ext_nodes_arg());
+    else if (g_stop_row > DEF_BT_ROW) printf(" --backtrack_row 0");
     if (g_unlock_right)  printf(" --backtrack_unlock_right %u,%u", g_unlock_right, g_unlock_row);
-    if (g_bt_min_col || g_unlock_right) printf(" --backtrack_min_col %u", g_bt_min_col);
+    if (g_bt_min_col || g_unlock_right || (g_backtrack_row && g_extend_nodes && !alt_ext()))
+        printf(" --backtrack_min_col %u", g_bt_min_col);
     if (g_sb_K)          printf(" --sideburns %d,%d", g_sb_K, g_sb_F);
     if (g_sb_K && g_sb_T < PUZZLE_SIDE - 1) printf(" --sideburns_top %d", g_sb_T);
     if (g_cb_C)          printf(" --center_block %d,%d", g_cb_C, g_cb_R);
@@ -9046,7 +9064,9 @@ int main(int argc, char *argv[]) {
         else if (!strcmp(argv[i], "--blackwood"))               g_blackwood = true;
         else if (!strcmp(argv[i], "--backtrack_row") && i+1 < argc) {
             int v = atoi(argv[++i]);
-            g_backtrack_row = v > 0 ? (uint32_t)v : 0; g_backtrack_row_set = true;
+            g_backtrack_row = v > 0 ? (uint32_t)v : 0;
+            g_backtrack_row_set = v > 0;     /* 0: off, the default not applied */
+            g_backtrack_off = v <= 0;
         }
         else if (!strcmp(argv[i], "--backtrack_row_factor") && i+1 < argc) {
             char *end; long v = strtol(argv[++i], &end, 10);
@@ -9238,6 +9258,7 @@ int main(int argc, char *argv[]) {
         }
         else if (!strcmp(argv[i], "--no_free_demand"))            g_free_demand = false;
         else if (!strcmp(argv[i], "--clue_center"))               g_clue_mask |= CLUE_CENTER;
+        else if (!strcmp(argv[i], "--no_clue_center"))            g_no_clue_center = true;
         else if (!strcmp(argv[i], "--clue_corners"))              g_clue_mask |= CLUE_CORNERS;
         else if (!strcmp(argv[i], "--lambda_reserve") && i+1 < argc) g_lambda_reserve = atof(argv[++i]);
         else if (!strcmp(argv[i], "--pin_clue")    && i+1 < argc) g_pin_clue = atoi(argv[++i]);
@@ -9280,6 +9301,12 @@ int main(int argc, char *argv[]) {
         else if (!strcmp(argv[i], "--verbose"))         g_verbose = true;
         else { fprintf(stderr, "Unknown argument: %s\n\n", argv[i]); usage(argv[0]); return 1; }
     }
+    /* Measured default (5.13): the backtracker from row DEF_BT_ROW when the
+       stop row is above it. The rest of the defaults follow the presets. */
+    if (!g_backtrack_row_set && !g_backtrack_off && g_stop_row > DEF_BT_ROW) {
+        g_backtrack_row = DEF_BT_ROW;
+        g_backtrack_row_set = true;
+    }
     if (g_blackwood) {                   /* the preset: explicit flags win */
         if (!g_random_edges) fatal("--blackwood samples its borders: it needs --random_edges");
         if (g_exin_auto) fatal("--blackwood fixes its marks (c%d, c%d): not with --exhaust_inner_color auto%u",
@@ -9298,6 +9325,16 @@ int main(int argc, char *argv[]) {
         }
         g_top_dedup = false;             /* near-twin tops can extend differently */
     }
+    /* Measured defaults, where the flags are not given: the centre clue, the
+       backtracker's roots factor, and with the column extension its min_col. */
+    if (g_no_clue_center) {
+        if ((g_clue_mask & CLUE_CENTER) || g_pin_clue)
+            fatal("--no_clue_center with --clue_center or --pin_clue: drop one of the two");
+    } else g_clue_mask |= CLUE_CENTER;
+    if (g_backtrack_row_set && !g_bt_factor_set) g_bt_factor = DEF_BT_FACTOR;
+    if (g_backtrack_row_set && !g_min_col_set && !g_sb_K && !g_cb_C && !g_unlock_right
+        && g_extend_nodes)
+        g_bt_min_col = DEF_MIN_COL;
 
     if (g_nthreads <= 0) g_nthreads = omp_get_max_threads();
     /* An explicit --rng_seed 0 is a SUPPLIED seed, not an absent one. Keying the
@@ -9515,6 +9552,7 @@ int main(int argc, char *argv[]) {
     if (g_solid) {
         if (g_end_dive_bare) g_end_dive = SL_DIVE_DEFAULT;
         if (g_end_dive && !g_end_polish_set) g_end_polish = SL_POLISH_DEFAULT;
+        if (g_end_dive && !g_solid_min_set) g_solid_min = SL_MIN_DIVE_DEFAULT;
         if (g_hinges) fatal("--emit_hinges writes raw rows: not with --solid");
     }
     if (g_end_polish >= 0 && !g_end_dive)

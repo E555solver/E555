@@ -83,10 +83,10 @@ a wide beam guided by the colour heuristic.
 | setting | default | meaning |
 |---|---|---|
 | `STOP_ROW` | 10 | last row filled |
-| `BEAM_WIDTH` | 50000 | boards kept per row (the tool's default is 250000) |
+| `BEAM_WIDTH` | 50000 | boards kept per row (the tool's default is 3000; the example keeps the plain beam, see PROJECT_E555.md 5.13) |
 | `ANNEAL` | 0 | 1: run Stage A first; anneal 4 x `BORDERS` borders and keep the best quarter |
 | `STEPS` | 500000 | annealing steps per restart; below 250000 the annealer often places no legal border |
-| `BACKTRACK_ROW` | 0 | N: stop the beam at row N and search every row-N board exhaustively up to `STOP_ROW` |
+| `BACKTRACK_ROW` | 0 | N: stop the beam at row N and search every row-N board exhaustively up to `STOP_ROW` (factor 2, no min_col) |
 | `END_DIVE`, `END_POLISH` | 0, -1 | finish every stop-row board with dives (and polish); field 2 is then the score |
 | `DB_FILE` | none | cache the chain database here |
 | `CLUES` | 0 | 1: hold the five published clue pieces |

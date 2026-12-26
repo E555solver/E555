@@ -133,6 +133,10 @@ case "$CLUES" in
     center) CLUE_ARG=(--clue_center) ;;
     all|1)  CLUE_ARG=(--clue_center --clue_corners) ;;
 esac
+# The beamer's defaults are its measured setting (PROJECT_E555.md 5.13); this
+# script keeps the settings it was tuned with: OLD_BEAM pins them.
+OLD_BEAM=(--backtrack_row 0 --lambda_J 1 --lambda_Mahalanobis 1)
+[ "${#CLUE_ARG[@]}" -gt 0 ] || OLD_BEAM+=(--no_clue_center)
 DB_ARG=();   [ -n "$DB_FILE" ] && DB_ARG=(--db_file "$DB_FILE")
 SEED_ARG=(); [ -n "$RNG_SEED" ] && SEED_ARG=(--rng_seed "$RNG_SEED")
 
@@ -193,7 +197,7 @@ echo "$BEAM_MAX_PARTIALS ends the sweep once that many boards have been written.
 echo "The first run builds the 6.4 GB chain database: expect a few quiet minutes."
 echo
 
-"$BIN/E555_beamer" "$SEED" "${BORDER_ARG[@]}" "${CLUE_ARG[@]}" "${DB_ARG[@]}" \
+"$BIN/E555_beamer" "$SEED" "${BORDER_ARG[@]}" "${CLUE_ARG[@]}" "${OLD_BEAM[@]}" "${DB_ARG[@]}" \
     "${SEED_ARG[@]}" \
     --out_dir beam --threads "$THREADS" \
     --beam_width "$BEAM_WIDTH" --stop_row "$BEAM_STOP_ROW" \
