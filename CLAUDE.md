@@ -71,7 +71,8 @@ Stage B  src/B_beam/E555_beamer.c             5-5-5 chain DB + wide beam + colou
                                                --columns [a,b,..] slides a W-column window (or
                                                visits the listed ones), refilling it bottom-up
                                                (no column ends lower)
-Stage C  src/C_tail/E555_topper.py            CP-SAT break minimizer over bands / --holes masks
+Stage C  src/C_tail/E555_topper.py            CP-SAT break minimizer over bands / --holes masks;
+                                               --solid: the most pieces with no break (--solid_min proves)
          src/C_tail/E555_backtracker.c        greedy dives + exhaustive DFS + ratchet + break schedule; --holes auto repair;
                                                --stop_row/--stop_column bands
          src/C_tail/E555_diver.c              the beamer's --end_dive/--end_polish on any board file; no DB;

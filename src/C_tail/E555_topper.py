@@ -32,6 +32,13 @@ EXAMPLE RUNS
     python3 E555_topper.py seed_Edge5.txt corner.csv left.csv \
             --side L --band_depth 4
 
+    # Solid mode: the most pieces with no break, fast (many boards) ...
+    python3 E555_topper.py seed_Edge5.txt partials.csv solid.csv \
+            --solid --clue_center --time_limit 5 --threads 1
+    # ... and thorough (an elite board, one layer of its pieces free too).
+    python3 E555_topper.py seed_Edge5.txt elite.csv solid249.csv \
+            --solid --halo 1 --solid_min 249 --clue_center --time_limit 600 --threads 4
+
 THE MODEL
 
     - Constraint formulation: the board is a grid of (piece, rotation, four
@@ -101,6 +108,27 @@ WHAT IS OPEN FOR MUTATION
     border band -- an L round a corner, a ragged patch round a cluster of
     breaks, or the interior a band can never reach. --locked_rows is defined
     in terms of the bands, so it cannot be combined with a mask.
+
+SOLID MODE (--solid)
+
+    The most placed pieces with no break: no broken edge anywhere, and cells
+    may stay empty. Open: every empty cell, both pieces of every broken joint
+    (lifted; a pinned clue stays), plus --holes FILE, else --halo D (D layers
+    of placed cells around the empty ones), else a --side band when
+    --band_depth is given. A Bool model: one literal per (cell, piece, spin)
+    the frame and the fixed neighbours allow, at most one piece per cell and
+    one cell per piece, matching colours between open neighbours.
+
+    Two phases per rank: (1) maximise the pieces -- with --solid_min K at
+    least K, so INFEASIBLE proves no fill reaches K and nothing is written --
+    with 90% of the time; (2) with at least that many pieces fixed, minimise
+    the hole bias, 8 per joint between a hole and a piece plus each hole's
+    distance to the nearest frame side (holes together first, then near the
+    frame: this is the topper), hinted from phase 1. --det_time D bounds each
+    board by CP-SAT's deterministic time as well, which repeats exactly at
+    --threads 1 with a fixed --rng_seed. Score field = pieces placed. A wide
+    region is warm-started from a quick solve of the empty cells alone.
+    Not with --locked_rows or --relax_breaks.
 
 CLUE PIECES
 
@@ -635,6 +663,279 @@ def solve_frontier(pos, rot, tiles, free_cells, args, verbose, pins=()):
 
     return results, rsn, wall
 
+# ---------------------------------------------------------------------------
+# --solid: the most pieces with NO broken edge, holes pulled together and out
+# ---------------------------------------------------------------------------
+HOLE_SEP_WEIGHT = 8          # one hole/piece joint outweighs any border distance (0..7)
+
+def dist_to_frame(cell):
+    """Steps from a cell to the nearest frame side (0 on the frame, 7 at most)."""
+    return min(_v(cell), _h(cell))
+
+def real_breaks(pos, rot, tiles):
+    """Joints between two PLACED cells whose colours differ."""
+    col = {pos[p]: rotate_edges(tiles[p], rot[p]) for p in range(NUM_PIECES) if pos[p] != CSV_UNPLACED}
+    return [(a, b) for a, b, da, db in ALL_JUNCTIONS
+            if a in col and b in col and col[a][da] != col[b][db]]
+
+def hole_bias(pos):
+    """(sep, dist) of a board's holes: joints between a hole and a placed piece,
+    and the summed distance of the holes to the frame. The bias is
+    HOLE_SEP_WEIGHT * sep + dist; smaller is better."""
+    filled = {pos[p] for p in range(NUM_PIECES) if pos[p] != CSV_UNPLACED}
+    sep = sum(1 for a, b, _da, _db in ALL_JUNCTIONS if (a in filled) != (b in filled))
+    dist = sum(dist_to_frame(c) for c in range(NUM_PIECES) if c not in filled)
+    return sep, dist
+
+def halo_cells(pos, empty, layers, keep):
+    """`layers` rings of placed cells around the empty ones (never a cell in keep)."""
+    filled = {pos[p] for p in range(NUM_PIECES) if pos[p] != CSV_UNPLACED}
+    out, front = set(), set(empty)
+    for _ in range(layers):
+        ring = {n for c in front for n in neighbours(c)} & filled
+        ring -= out | keep
+        if not ring:
+            break
+        out |= ring
+        front = ring
+    return out
+
+def _cp_solve(model, budget, det, args, seed_index, stall):
+    """One CP-SAT solve with the run's solver settings and a stall watchdog on
+    strict objective improvements. Returns (status, solver)."""
+    solver = cp_model.CpSolver()
+    if hasattr(solver.parameters, "num_workers"):
+        solver.parameters.num_workers = args.threads
+    else:
+        solver.parameters.num_search_workers = args.threads
+    solver.parameters.linearization_level = args.linearization_level
+    solver.parameters.symmetry_level = args.symmetry_level
+    seed = args.rng_seed + seed_index if args.rng_seed != 0 else random.randrange(1 << 31)
+    solver.parameters.random_seed = seed & 0x7fffffff
+    solver.parameters.max_time_in_seconds = max(0.05, float(budget))
+    if det:
+        solver.parameters.max_deterministic_time = max(0.01, float(det))
+    if args.log_search:
+        solver.parameters.log_search_progress = True
+
+    class _Stall(cp_model.CpSolverSolutionCallback):
+        def __init__(self):
+            cp_model.CpSolverSolutionCallback.__init__(self)
+            self.best, self.last, self.found = None, time.monotonic(), 0
+        def on_solution_callback(self):
+            self.found += 1
+            v = self.ObjectiveValue()
+            if self.best is None or v != self.best:
+                self.best, self.last = v, time.monotonic()
+
+    cb, done = _Stall(), threading.Event()
+    def watchdog():
+        while not done.wait(0.25):
+            if stall > 0 and cb.found and time.monotonic() - cb.last > stall:
+                solver.StopSearch()
+                return
+    w = threading.Thread(target=watchdog, daemon=True)
+    w.start()
+    status = solver.Solve(model, cb)
+    done.set(); w.join()
+    return status, solver
+
+def solve_solid(pos, rot, tiles, free_cells, args, verbose, pins=(), hint=None, count_only=False):
+    """Fill the open cells with the most pieces and no broken edge, then, at that
+    count, pull the holes together and toward the frame. Returns
+    (boards, infos, reason, seconds): one board per --top rank, each with its
+    info dict (pieces, bound, status, sep, dist). Under --solid_min a rank that
+    cannot reach the minimum is not returned. `hint` is a board (pos, rot) to
+    start from instead of the input; `count_only` skips the bias phase."""
+    piece_at = {pos[p]: p for p in range(NUM_PIECES) if pos[p] != CSV_UNPLACED}
+    fixed = {c: p for c, p in piece_at.items() if c not in free_cells}
+    pool = [p for p in range(NUM_PIECES) if p not in set(fixed.values())]
+    fcol = {c: rotate_edges(tiles[p], rot[p]) for c, p in fixed.items()}
+    region = sorted(free_cells)
+    regset = set(region)
+
+    def cell_class(cell):
+        return "corner" if cell in CORNER_CELLS else "edge" if cell in BORDER_CELLS else "inner"
+
+    m = cp_model.CpModel()
+    x = {}
+    cell_l = {c: [] for c in region}
+    x_at = {c: [] for c in region}
+    piece_l = {}
+    colterms = {c: [dict() for _ in range(4)] for c in region}
+    nbs = {c: [(c + SIDE if c // SIDE < SIDE - 1 else -1), (c + 1 if c % SIDE < SIDE - 1 else -1),
+               (c - SIDE if c // SIDE > 0 else -1), (c - 1 if c % SIDE > 0 else -1)] for c in region}
+    by_class = {"corner": [], "edge": [], "inner": []}
+    for p in pool:
+        by_class[piece_class(tiles[p])].append(p)
+    for c in region:
+        r, k = divmod(c, SIDE)
+        for p in by_class[cell_class(c)]:
+            for s in range(4):
+                o = rotate_edges(tiles[p], s)
+                if not frame_rule_ok(r, k, o):
+                    continue
+                if any(nb in fcol and fcol[nb][(d + 2) % 4] != o[d] for d, nb in enumerate(nbs[c])):
+                    continue
+                v = m.NewBoolVar("")
+                x[c, p, s] = v
+                x_at[c].append((p, s, v))
+                cell_l[c].append(v)
+                piece_l.setdefault(p, []).append(v)
+                for d in range(4):
+                    colterms[c][d].setdefault(o[d], []).append(v)
+    occ = {}
+    for c in region:
+        occ[c] = m.NewBoolVar("")
+        if cell_l[c]:
+            m.Add(sum(cell_l[c]) == occ[c])
+        else:
+            m.Add(occ[c] == 0)
+    for lits in piece_l.values():
+        m.AddAtMostOne(lits)
+    for cell, piece, spin in pins:
+        if (cell, piece, spin) not in x:
+            return [], [], "clue-unplaceable", 0.0
+        m.Add(x[cell, piece, spin] == 1)
+    lit_cache = {}
+    def lit(c, d, k):                       # 1 iff cell c shows colour k on side d
+        key = (c, d, k)
+        if key not in lit_cache:
+            ls = colterms[c][d].get(k, [])
+            if not ls:
+                lit_cache[key] = None
+            elif len(ls) == 1:
+                lit_cache[key] = ls[0]
+            else:
+                v = m.NewBoolVar("")
+                m.Add(v == sum(ls))
+                lit_cache[key] = v
+        return lit_cache[key]
+    sep_terms = []                          # hole/piece joints: 1 - occ, or |occ_a - occ_b|
+    for a, b, da, db in ALL_JUNCTIONS:
+        ina, inb = a in regset, b in regset
+        if ina and inb:
+            ka, kb = set(colterms[a][da]), set(colterms[b][db])
+            for k in ka:                    # a shows k and b is filled => b shows k
+                la, lb = lit(a, da, k), lit(b, db, k)
+                m.Add(la + occ[b] <= 1) if lb is None else m.Add(la + occ[b] - lb <= 1)
+            for k in kb - ka:
+                m.Add(lit(b, db, k) + occ[a] <= 1)
+            s = m.NewBoolVar("")
+            m.Add(s >= occ[a] - occ[b])
+            m.Add(s >= occ[b] - occ[a])
+            sep_terms.append(s)
+        elif ina and b in fixed:
+            sep_terms.append(1 - occ[a])
+        elif inb and a in fixed:
+            sep_terms.append(1 - occ[b])
+    total = sum(occ.values())
+    n_fixed = len(fixed)
+    bias = HOLE_SEP_WEIGHT * sum(sep_terms) + sum(dist_to_frame(c) * (1 - occ[c]) for c in region)
+    if args.solid_min:
+        m.Add(total + n_fixed >= args.solid_min)
+    hpos, hrot = hint if hint is not None else (pos, rot)
+    hint_at = {hpos[p]: (p, hrot[p]) for p in range(NUM_PIECES) if hpos[p] != CSV_UNPLACED}
+    for (c, p, s), v in x.items():
+        m.AddHint(v, 1 if hint_at.get(c) == (p, s) else 0)
+
+    ranks = max(1, args.top)
+    if ranks == 1:
+        shares = [1.0]
+    elif args.rank1_fraction > 0.0:
+        shares = [args.rank1_fraction] + [(1 - args.rank1_fraction) / (ranks - 1)] * (ranks - 1)
+    else:
+        shares = [1.0 / ranks] * ranks
+    boards, infos, wall, reason = [], [], 0.0, "no-sol"
+    best_first = None
+
+    def det_used(sv):
+        try:
+            return sv.ResponseProto().deterministic_time
+        except Exception:
+            return 0.0
+
+    for rank in range(ranks):
+        budget = args.time_limit * shares[rank]
+        det = args.det_time * shares[rank] if args.det_time else 0.0
+        t0 = time.monotonic()
+        m.Maximize(total)
+        st1, sv1 = _cp_solve(m, budget * 0.9 if budget > 1 else budget, det * 0.9, args, 2 * rank, args.stall_time)
+        wall += sv1.WallTime()
+        name1 = {cp_model.OPTIMAL: "optimal", cp_model.FEASIBLE: "feasible",
+                 cp_model.INFEASIBLE: "infeasible", cp_model.MODEL_INVALID: "model-invalid"}.get(st1, "unknown")
+        if rank == 0:
+            reason = name1
+        if st1 not in (cp_model.OPTIMAL, cp_model.FEASIBLE):
+            if verbose and rank:
+                print(f"      [beam] rank {rank+1}: no distinct board ({name1})", flush=True)
+            break
+        count = int(round(sv1.ObjectiveValue()))
+        bound = int(round(sv1.BestObjectiveBound()))
+        sol = {key: sv1.Value(v) for key, v in x.items()}
+        if count_only:
+            tpos, trot = list(pos), list(rot)
+            for p in pool:
+                tpos[p], trot[p] = CSV_UNPLACED, 0
+            for (c, p, s), val in sol.items():
+                if val:
+                    tpos[p], trot[p] = c, s
+            sep, dist = hole_bias(tpos)
+            boards.append((tpos, trot))
+            infos.append({"pieces": count + n_fixed, "bound": bound + n_fixed, "status": name1,
+                          "sep": sep, "dist": dist})
+            break
+        # Phase 2: at this count, the fewest hole/piece joints, then holes nearest the frame.
+        m2 = m.clone()
+        m2.Add(total >= count)
+        m2.Minimize(bias)
+        m2.ClearHints()
+        for key, v in x.items():
+            m2.AddHint(v, sol[key])
+        left = budget - (time.monotonic() - t0)
+        dleft = det - det_used(sv1) if det else 0.0
+        st2, sv2 = _cp_solve(m2, max(left, 0.1 * budget), max(dleft, 0.1 * det) if det else 0.0,
+                             args, 2 * rank + 1, args.stall_time)
+        wall += sv2.WallTime()
+        if verbose:             # phase 1's own bias, recounted (its sep literals are unconstrained)
+            filled1 = set(fixed) | {c for (c, _p, _s), val in sol.items() if val}
+            sep1 = sum(1 for a, b, _da, _db in ALL_JUNCTIONS if (a in filled1) != (b in filled1))
+            b1 = HOLE_SEP_WEIGHT * sep1 + sum(dist_to_frame(c) for c in range(NUM_PIECES) if c not in filled1)
+            print(f"      [solid] rank {rank+1}: {count + n_fixed} pieces ({name1}, {sv1.WallTime():.1f}s); "
+                  f"bias {b1} -> {sv2.Value(bias) if st2 in (cp_model.OPTIMAL, cp_model.FEASIBLE) else b1} "
+                  f"({'optimal' if st2 == cp_model.OPTIMAL else 'not proved'}, {sv2.WallTime():.1f}s)",
+                  flush=True)
+        if st2 in (cp_model.OPTIMAL, cp_model.FEASIBLE):
+            sol = {key: sv2.Value(v) for key, v in x.items()}
+        tpos, trot = list(pos), list(rot)
+        for p in pool:
+            tpos[p], trot[p] = CSV_UNPLACED, 0
+        state = {}
+        for (c, p, s), val in sol.items():
+            if val:
+                tpos[p], trot[p] = c, s
+                state[c] = (p, s)
+        sep, dist = hole_bias(tpos)
+        boards.append((tpos, trot))
+        infos.append({"pieces": count + n_fixed, "bound": bound + n_fixed, "status": name1,
+                      "sep": sep, "dist": dist})
+        if rank == 0:
+            best_first = count
+            if ranks > 1:
+                m.Add(total >= best_first - args.beam_slack)
+        if rank + 1 < ranks:            # the next rank differs in >= --beam_diff cells
+            diffs = []
+            for c in region:
+                if c in state:
+                    p, s = state[c]
+                    same = sum(v for pp, ss, v in x_at[c]
+                               if pp == p and (args.beam_diff_mode == "piece" or ss == s))
+                else:
+                    same = 1 - occ[c]
+                diffs.append(1 - same)
+            m.Add(sum(diffs) >= min(args.beam_diff, len(diffs)))
+    return boards, infos, reason, wall
+
 def neighbours(cell):
     """The orthogonally adjacent cells of `cell`, clipped to the board."""
     r, c = cell // SIDE, cell % SIDE
@@ -689,6 +990,94 @@ def band_map(free, unused, pos):
     return ("\n".join(out) +
             "\n      (# open+filled, o open+empty, x locked empty, . locked)")
 
+def solid_board(i, partial, tiles, args, holes, band_given, CL, clue_mask, write_row, tally):
+    """--solid on one input board: open region, clue pins, solve, write."""
+    pos, rot = list(partial.pos), list(partial.rot)
+    clue_cells, orient = set(), None
+    if clue_mask:
+        if args.clue_orient == "auto":
+            orient, _n = CL.clue_orient(pos, rot, clue_mask)
+        else:
+            orient = int(args.clue_orient)
+        if orient is not None:
+            # a clue already right stays where it is: never lifted, never opened
+            clue_cells = {c for c, p, s in CL.clue_list(orient, clue_mask)
+                          if pos[p] == c and rot[p] == s}
+    before = sum(1 for p in range(NUM_PIECES) if pos[p] != CSV_UNPLACED)
+    lifted = {c for pair in real_breaks(pos, rot, tiles) for c in pair} - clue_cells
+    for p in range(NUM_PIECES):
+        if pos[p] in lifted:
+            pos[p], rot[p] = CSV_UNPLACED, 0
+    empty = {c for c in range(NUM_PIECES)} - {pos[p] for p in range(NUM_PIECES) if pos[p] != CSV_UNPLACED}
+    if holes is not None:
+        extra = set(holes)
+    elif args.halo:
+        extra = halo_cells(pos, empty, args.halo, clue_cells)
+    elif band_given:
+        extra = side_cells(args.side, args.band_depth)
+    else:
+        extra = set()
+    free = (empty | extra) - clue_cells
+    pins = []
+    if clue_mask and orient is not None:
+        pins, _ok, skipped = CL.clue_pins(pos, rot, free, orient, clue_mask)
+        if skipped:
+            print(f"[{i:04d}] clue: skip " + "; ".join(why for _c, _p, _s, why in skipped), flush=True)
+    start = sum(1 for p in range(NUM_PIECES) if pos[p] != CSV_UNPLACED)
+    print(f"[{i:04d}] ID: {partial.config_id:<12} | pieces {before}"
+          + (f" ({len(lifted)} lifted at breaks)" if lifted else "")
+          + f" | open {len(free)} ... ", end="", flush=True)
+    hint, sec0 = None, 0.0
+    if free - empty and empty:
+        # A wider region starts from the best fill of the empty cells alone,
+        # which is quick to find (a fifth of the budget at most).
+        quick = argparse.Namespace(**vars(args))
+        quick.top, quick.solid_min = 1, 0
+        quick.time_limit, quick.det_time = args.time_limit / 5, args.det_time / 5
+        qp = [t for t in pins if t[0] in empty]
+        qb, qi, _qr, sec0 = solve_solid(pos, rot, tiles, empty - clue_cells, quick, False, qp,
+                                        count_only=True)
+        if qb:
+            hint = qb[0]
+            if args.verbose:
+                print(f"\n      [solid] start: {qi[0]['pieces']} pieces from the empty cells alone "
+                      f"({qi[0]['status']}, {sec0:.1f}s)", flush=True)
+    boards, infos, reason, sec = solve_solid(pos, rot, tiles, free, args, args.verbose, pins, hint=hint)
+    sec += sec0
+    if not boards:
+        if reason == "infeasible" and args.solid_min:
+            tally["refuted"] += 1
+            print(f"none >= {args.solid_min} (proved) {sec:.1f}s", flush=True)
+        elif reason == "clue-unplaceable":
+            print("the clue cannot sit on its cell against its fixed neighbours; skipped", flush=True)
+        else:
+            tally["open"] += 1
+            if args.solid_min:
+                print(f"none >= {args.solid_min} found, not proved ({reason}) {sec:.1f}s", flush=True)
+            else:            # nothing found in time: the board as it starts
+                sep, dist = hole_bias(pos)
+                boards, infos = [(pos, rot)], [{"pieces": start, "bound": NUM_PIECES,
+                                                "status": reason, "sep": sep, "dist": dist}]
+                print(f"no solution in time ({reason}); writing the board as it starts", flush=True)
+        if not boards:
+            return
+    f = infos[0]
+    proved = f["status"] == "optimal"
+    tally["proved" if proved else "open"] += 1
+    tally["by"][f["pieces"]] = tally["by"].get(f["pieces"], 0) + 1
+    print(f"placed {start}->{f['pieces']} "
+          + ("(proved the most)" if proved else f"(bound {f['bound']}, {f['status']})")
+          + f" | holes: sep {f['sep']}, dist {f['dist']} | {sec:.1f}s"
+          + (f" | {len(boards)} ranks" if args.top > 1 else ""), flush=True)
+    for rank, ((bpos, brot), info) in enumerate(zip(boards, infos), 1):
+        cid = partial.config_id if '#' in partial.config_id else f"{partial.config_id}#{i}"
+        if args.top > 1:
+            cid += f"_r{rank}"
+        if args.tag_id:
+            cid += f"_s{info['pieces']}"
+        write_row([cid, str(info["pieces"])] + [str(v) for v in bpos] + [str(v) for v in brot])
+        tally["written"] += 1
+
 def main():
     """Entry point for parsing arguments and running the CP-SAT processing loop."""
     ap = argparse.ArgumentParser(description="Eternity II Break Minimizer using OR-Tools CP-SAT.")
@@ -705,7 +1094,9 @@ def main():
                     help="Which border band(s) to open: T B R L (one side), "
                          "TR TL BR BL (L-shaped corner), TB (both horizontal "
                          "borders), LR (both vertical borders).")
-    ap.add_argument("--band_depth", type=int,   default=4, help="Depth of EACH open band, in rows (T/B) or columns (R/L).")
+    ap.add_argument("--band_depth", type=int,   default=None,
+                    help="Depth of EACH open band, in rows (T/B) or columns (R/L) "
+                         "(default 4; under --solid: no band unless given).")
     ap.add_argument("--holes", default=None,
                     help="16x16 0/1 mask of movable cells (see data/holes_*.csv). "
                          "Replaces --side / --band_depth and is taken literally; "
@@ -729,6 +1120,21 @@ def main():
                          "for rank 1; 0 restores equal splitting (default 0.60)")
     ap.add_argument("--relax_breaks", action="store_true",
                     help="allow break count to trade against a longer corner push")
+
+    # --solid: the most pieces with no broken edge
+    ap.add_argument("--solid", action="store_true",
+                    help="most pieces with NO broken edge instead of fewest breaks: open "
+                         "cells may stay empty; every empty cell and both pieces of every "
+                         "broken joint are open, plus --holes, --halo or an explicit band; "
+                         "at the best count the holes are pulled together, then to the frame")
+    ap.add_argument("--solid_min", type=int, default=0,
+                    help="with --solid: ask for at least K pieces; boards that cannot reach "
+                         "K are not written (INFEASIBLE is a proof)")
+    ap.add_argument("--halo", type=int, default=0,
+                    help="with --solid: also open D layers of placed cells around the empty ones")
+    ap.add_argument("--det_time", type=float, default=0.0,
+                    help="CP-SAT deterministic time per board (counted work, repeats at "
+                         "--threads 1 with a fixed --rng_seed); 0 = off")
 
     # Clue Options: hold the published Eternity II hint pieces in place.
     ap.add_argument("--clue_center", action="store_true",
@@ -763,6 +1169,20 @@ def main():
     ap.add_argument("--verbose", action="store_true", help="Print detailed solver telemetry")
     args = ap.parse_args()
 
+    band_given = args.band_depth is not None
+    if args.band_depth is None:
+        args.band_depth = 4
+    if args.solid:
+        if args.locked_rows:
+            sys.exit("[ERROR] --locked_rows empties cells; --solid fills them. Leave it out.")
+        if args.relax_breaks:
+            sys.exit("[ERROR] --relax_breaks trades breaks; --solid allows none.")
+        if args.halo and (args.holes or band_given):
+            sys.exit("[ERROR] --halo, --holes and --band_depth each name the extra open cells; give one.")
+    elif args.solid_min or args.halo:
+        sys.exit("[ERROR] --solid_min and --halo need --solid.")
+    if args.halo < 0 or args.solid_min < 0 or args.det_time < 0:
+        sys.exit("[ERROR] --halo, --solid_min and --det_time must be >= 0.")
     if not (1 <= args.band_depth <= SIDE): sys.exit(f"[ERROR] --band_depth must be in 1..{SIDE}.")
     if not (0 <= args.locked_rows < args.band_depth):
         sys.exit(f"[ERROR] --locked_rows must be in 0..{args.band_depth - 1} (below --band_depth).")
@@ -794,7 +1214,14 @@ def main():
     print("\n=== E555 corners ===\n")
     for arg, value in vars(args).items():
         print(f"[cfg] {arg} = {value}")
-    if holes is not None:
+    if args.solid:
+        extra = (f"the {len(holes)} cells of the --holes mask" if holes is not None
+                 else f"{args.halo} layer(s) of placed cells around them" if args.halo
+                 else f"the {' + '.join(SIDES[args.side])} band, {args.band_depth} deep" if band_given
+                 else "nothing else")
+        print(f"[cfg] --solid: open = every empty cell, both pieces of every broken joint, "
+              f"and {extra}" + (f"; at least {args.solid_min} pieces" if args.solid_min else ""))
+    elif holes is not None:
         print(f"[cfg] open cells: {len(holes)} from the --holes mask "
               "(--side / --band_depth do not apply)")
     else:
@@ -803,6 +1230,7 @@ def main():
     print("[init] starting process loop...", flush=True)
 
     script_start_time = time.time()
+    solid_tally = {"written": 0, "proved": 0, "refuted": 0, "open": 0, "by": {}}
     processed_count = 0
     skipped_count = 0
     short_beams = 0
@@ -833,9 +1261,25 @@ def main():
         stop = None if args.num_rows == 0 else args.start_row + args.num_rows
         iterator = itertools.islice(boards, args.start_row, stop)
 
+        def write_row(out_row):
+            # Resilient Write (catches transient NFS/Lustre I/O errors on clusters)
+            try:
+                writer.writerow(out_row)
+                out.flush()
+            except IOError as e:
+                print(f"\n      [!] Storage I/O Error: {e}. Retrying write in 2s...", flush=True)
+                time.sleep(2)
+                writer.writerow(out_row)
+                out.flush()
+
         for i, row in enumerate(iterator, args.start_row):
             if _STOP: break
             partial = parse_partial_line(row)
+            if args.solid:
+                solid_board(i, partial, tiles, args, holes, band_given, CL, clue_mask,
+                            write_row, solid_tally)
+                processed_count += 1
+                continue
             free, unused = build_free(partial.pos, partial.rot, tiles,
                                       args.side, args.band_depth, args.locked_rows,
                                       holes)
@@ -933,6 +1377,12 @@ def main():
     print("\n=== run summary ===")
     print(f"[sum] {processed_count} boards processed in {total_time:.1f}s"
           + (f" ({skipped_count} already clean, no solve)" if skipped_count else ""))
+    if args.solid:
+        t = solid_tally
+        by = ", ".join(f"{k}:{v}" for k, v in sorted(t["by"].items(), reverse=True))
+        print(f"[sum] --solid: {t['written']} rows written (best per board by pieces: {by or 'none'}); "
+              f"{t['proved']} proved the most, {t['open']} not proved"
+              + (f", {t['refuted']} proved short of {args.solid_min}" if args.solid_min else ""))
     if short_beams:
         print(f"[sum] {short_beams} board(s) emitted fewer than {args.top} ranks: "
               f"no board >= {args.beam_diff} cells different stayed within "
