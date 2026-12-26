@@ -127,7 +127,7 @@ ALL_STEPS=(
     "whirlpool_lap|extra|backtracker,finalizer,tools|one whirlpool lap: turn, re-cut rows 0..5, re-grow to row 11"
     "clue_orient|extra|finalizer|a band carrying no clue is searched at all four orientations"
     "band_with_frame|extra|backtracker,finalizer|--with_frame carries all 60 frame cells, so the finalizer fixes the sides"
-    "cpsat_chain|extra|cpsat|topper -> ender -> ender, each fed by the last"
+    "cpsat_chain|extra|cpsat|topper -> ender -> ender, each fed by the last; topper --solid proved, one piece more refuted"
     "ender_repair|core|cpsat,diver|REGRESSION: a scrambled synthetic solution comes back 480/480; a real board redives and comes back no worse"
     "beamer_micro|extra|beamer|random_edges micro-run: builds the real 6.4 GB database; no border runs twice"
     "beamer_backtrack_dive|extra|beamer,diver|--backtrack_row then --end_dive/--end_polish: legal cores, scores that recount, E555_diver replays it exactly; --lambda_reserve keeps the reserve for last"
@@ -3764,6 +3764,46 @@ step_cpsat_chain() {
         echo "note: only $rows rank emitted (no distinct board within slack)"
     fi
     echo "ok: three stages chained, all outputs canonical"
+    # --solid: the most pieces with no break, then one piece more refuted
+    python3 src/C_tail/E555_topper.py data/seed_Edge5.txt data/board_example_462.csv \
+        "$OUT/solid1.csv" --solid --time_limit 20 --threads 4 --rng_seed 1 > "$OUT/topper_solid.log" \
+        || fail "topper --solid failed"
+    local k
+    k=$(python3 - data/seed_Edge5.txt data/board_example_462.csv "$OUT/solid1.csv" <<'EOF'
+import sys
+seed = [tuple(map(int, l.split()[:4])) for l in open(sys.argv[1]) if l.strip() and l[0] != "#"]
+def board(line):
+    f = [x.strip() for x in line.split(",")]
+    pos, rot = [int(x) for x in f[-512:-256]], [int(x) for x in f[-256:]]
+    g = {}
+    for p in range(256):
+        if pos[p] == 999: continue
+        if pos[p] in g: sys.exit("!!! two pieces on cell %d" % pos[p])
+        g[pos[p]] = [seed[p][(d + rot[p]) % 4] for d in range(4)]
+    bad = set()
+    for x, e in g.items():
+        r, c = divmod(x, 16)
+        if [k == 0 for k in e] != [r == 15, c == 15, r == 0, c == 0]: sys.exit("!!! cell %d breaks the frame" % x)
+        for y, d in ((x + 16, 0), (x + 1 if c < 15 else -1, 1)):
+            if y in g and g[y][d ^ 2] != e[d]: bad |= {x, y}
+    return f, g, bad
+_, g0, bad0 = board(open(sys.argv[2]).readline())
+rows = [l for l in open(sys.argv[3]) if l.strip()]
+if len(rows) != 1: sys.exit("!!! --solid wrote %d rows for one board" % len(rows))
+f, g, bad = board(rows[0])
+if bad: sys.exit("!!! --solid left %d cells at a break" % len(bad))
+if int(f[1]) != len(g): sys.exit("!!! score field %s, pieces %d" % (f[1], len(g)))
+if len(g) < 256 - len(bad0): sys.exit("!!! %d pieces, fewer than the %d away from a break" % (len(g), 256 - len(bad0)))
+print(len(g))
+EOF
+) || fail "topper --solid wrote a bad board"
+    grep -q "proved the most" "$OUT/topper_solid.log" || fail "topper --solid did not prove its count"
+    python3 src/C_tail/E555_topper.py data/seed_Edge5.txt data/board_example_462.csv \
+        "$OUT/solid2.csv" --solid --solid_min $((k + 1)) --time_limit 20 --threads 4 --rng_seed 1 \
+        > "$OUT/topper_solid2.log" || fail "topper --solid --solid_min failed"
+    [ ! -s "$OUT/solid2.csv" ] || fail "--solid_min $((k + 1)) wrote a board"
+    grep -q "proved short of $((k + 1))" "$OUT/topper_solid2.log" || fail "--solid_min $((k + 1)) was not refuted"
+    echo "ok: --solid placed $k pieces with no break, proved; --solid_min $((k + 1)) refuted"
 }
 
 step_ender_repair() {

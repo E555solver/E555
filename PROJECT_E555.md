@@ -3060,15 +3060,47 @@ load.
 - Budgets: `--time_limit` (300 s per board, split over ranks), `--stall_time`
   (120 s), `--threads` (8).
 
+**Solid mode** (`--solid`): the most pieces with no break, where cells may stay
+empty. Open: every empty cell and both pieces of every broken joint (a pinned clue
+stays), plus `--holes FILE`, else `--halo D` (D layers of placed cells around the
+empty ones), else a `--side` band when `--band_depth` is given. Each rank is solved
+in two phases:
+
+1. **Pieces.** Maximise the pieces placed, with 90% of the time. With
+   `--solid_min K` the model requires at least K, so INFEASIBLE proves that no fill
+   of the region reaches K, and nothing is written for that board.
+2. **Bias.** Keep at least that many pieces and minimise the *hole bias*: 8 per edge
+   between an empty cell and a placed piece, plus each empty cell's distance to the
+   nearest frame side (0..7). Empty cells that touch come first, then those near the
+   frame. Reflow and the solid dives use the same bias.
+
+The score field is the pieces placed, so `sort -k2,2nr` ranks by solid count. The log
+gives `placed a->b (proved the most | bound B)` and the bias. A wide region is
+warm-started from a quick solve of the empty cells alone. `--det_time D` also bounds
+each board by CP-SAT's deterministic time (counted work); at `--threads 1` with a fixed
+`--rng_seed`, the output repeats exactly. Not with `--locked_rows` or `--relax_breaks`.
+
+- **Fast:** `--solid --time_limit 5 --threads 1`, one process per core over
+  `--start_row/--num_rows`. On 43 centre-block partials (40 open cells), 42 were proved
+  optimal at a mean of 245.9 pieces, mostly in under a second each.
+- **Thorough:** `--solid --halo 1 --solid_min K+1 --time_limit 600 --threads 4`
+  asks whether an elite board with K pieces can take one more piece when its pieces
+  next to the holes may move as well. Not proved in 270 s on a 248 board (58 open
+  cells).
+
 | option | default | meaning |
 |---|---|---|
-| `--side`, `--band_depth N` | T, 4 | bands to open |
+| `--side`, `--band_depth N` | T, 4 (none under `--solid`) | bands to open |
 | `--locked_rows N` | 0 | outer rows/cols of each band unset and kept empty |
 | `--holes FILE` | -- | explicit mask instead of bands |
 | `--top N`, `--beam_diff N`, `--beam_slack N` | 1, 4, 1 | distinct ranks per board |
 | `--beam_diff_mode {piece,placement}` | piece | whether a rotation-only change counts as a difference |
 | `--rank1_fraction F` | 0.60 | share of the board's time reserved for rank 1 when `--top > 1` |
 | `--relax_breaks` | off | let the break count trade against a longer corner pull |
+| `--solid` | off | the most pieces with no break (above); score = pieces |
+| `--solid_min K` | -- | `--solid`: require at least K pieces; INFEASIBLE proves none |
+| `--halo D` | -- | `--solid`: also free D layers of placed cells around the empty ones |
+| `--det_time D` | off | also stop each board after D units of CP-SAT deterministic time |
 | `--clue_center`, `--clue_corners`, `--clue_orient` | off, off, auto | clues |
 | `--time_limit S`, `--stall_time S` | 300, 120 | per board (split over ranks); per rank without improvement |
 | `--threads N`, `--rng_seed S` | 8, 0 = OS entropy | |
