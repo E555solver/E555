@@ -310,7 +310,6 @@ static double   g_frac_rand       = 0.10;  /* flat across rows; see below */
 #define CLUE_FLOOR_FRAC 0.5
 static uint16_t g_clue_ci[4][CLUE_N];      /* catalog index of each oriented clue */
 static double   g_lambda_J        = DEF_LAMBDA_J;   /* --lambda_J, the closure weight */
-static bool     g_free_demand     = true;   /* --no_free_demand turns it off */
 static uint32_t g_bc_nB           = 7;      /* --bc_window nB,nC; 1,1 = legacy */
 static uint32_t g_bc_nC           = 7;
 static double   g_bc_accept       = 1.0;    /* --bc_window_accept F: P(keep the best) */
@@ -655,7 +654,7 @@ static void beam_init_border(BeamEntry *p, const BottomOrder *bot, const LeftOrd
         }
         for (int c = COLOR_MIN; c <= COLOR_MAX; c++)
             p->req_exposed[INNER_IDX(c)] = (int16_t)(p->req_exposed[INNER_IDX(c)] + g_top_border_inner_count[c]);
-    } else if (g_free_demand) {
+    } else {
         /* Free mode owes exactly the same demands; only the bookkeeping differs.
            An edge piece carries ONE inner color, and in either remaining role --
            frame-right (inner side faces left) or frame-up (inner side faces down)
@@ -714,7 +713,7 @@ static void commit_row_narrow(BeamEntry *p, int row, const RowChoice *rc) {
     }
     p->rtop[0] = g_cur_left->p[row]->top;
     p->req_exposed[INNER_IDX(g_cat[rc->ci[W - 1]].right)]++;
-    if (!g_free_edges || g_free_demand) {
+    {
         const int la = g_cur_left->right[row];     /* segment-A interface satisfied */
         if (color_is_inner(la)) p->req_exposed[INNER_IDX(la)]--;
     }
@@ -745,7 +744,7 @@ static void commit_row(BeamEntry *p, int row, const RowChoice *rc) {
     }
     for (int c = 0; c < PUZZLE_SIDE; c++) p->rtop[c] = new_top[c];
 
-    if (!g_free_edges || g_free_demand) {
+    {
         int la = g_cur_left->right[row];           /* segment-A interface satisfied */
         if (color_is_inner(la)) p->req_exposed[INNER_IDX(la)]--;
         int tl = term->left;                       /* right-edge interface satisfied */
@@ -764,16 +763,13 @@ static inline void bt_commit(BeamEntry *p, int row, const RowChoice *rc) {
    whenever the demand vector is complete. S_c counts the free half-edges of
    color c -- those not spoken for by any committed interface -- and they can
    only be spent pairing with EACH OTHER, so an odd S_c proves the board cannot
-   complete. That holds under fixed edges, and also in free mode once
-   --no_free_demand is not in force (see beam_init_border: the demands are exact
-   there too). With an incomplete demand vector S is overstated and its parity
-   is meaningless, which is why the test was originally skipped in free mode. */
+   complete. That holds under fixed edges and in free mode alike (see
+   beam_init_border: the demands are exact there too). */
 static bool parity_ok(const BeamEntry *p) {
-    const bool demand_exact = (!g_free_edges || g_free_demand);
     for (int c = COLOR_MIN; c <= COLOR_MAX; c++) {
         int S = g_inner_color_total[c] - p->color_consumed[INNER_IDX(c)] - p->req_exposed[INNER_IDX(c)];
         if (S < 0) return false;
-        if (demand_exact && (S & 1)) return false;
+        if (S & 1) return false;
     }
     return true;
 }
@@ -784,11 +780,10 @@ static bool parity_ok(const BeamEntry *p) {
    the board must break against them once more -- a single break overall is
    impossible. Every other colour is held to the usual rule. */
 static bool parity_ok_break(const BeamEntry *p, int a, int b) {
-    const bool demand_exact = (!g_free_edges || g_free_demand);
     for (int c = COLOR_MIN; c <= COLOR_MAX; c++) {
         int S = g_inner_color_total[c] - p->color_consumed[INNER_IDX(c)] - p->req_exposed[INNER_IDX(c)];
         if (S < 0) return false;
-        if (demand_exact && (S & 1) && c != a && c != b) return false;
+        if ((S & 1) && c != a && c != b) return false;
     }
     return true;
 }
@@ -2171,7 +2166,7 @@ static inline double color_term(const BeamEntry *t, int row) {
 static bool g_clue_debug  = false;   /* E555_CLUE_DEBUG=1 */
 /* --pin_clue N: 0 = off (hedge over all four frames, the default), 1..4 = pin
    the frame whose center clue sits in that quadrant. Kept as the raw N rather
-   than the resolved orientation so --print_cmd can echo back what was typed. */
+   than the resolved orientation so the [cmd] line can echo back what was typed. */
 static int  g_pin_clue    = 0;
 static uint64_t g_dbg_nA[EDGE_LEN+2], g_dbg_nB[EDGE_LEN+2], g_dbg_nC[EDGE_LEN+2], g_dbg_calls[EDGE_LEN+2];
 static int  g_clue_first[4];         /* lowest row that owes a pin, per orientation */
@@ -8483,6 +8478,7 @@ static void usage(const char *a0) {
 "Stage B 5-5-5 beam search. Sweeps (bottom row x left column) configurations of a\n"
 "Stage A border (or random borders) and grows each board row by row; boards that\n"
 "reach --stop_row go to <out_dir>/beam_completions_<border>_<stop_row>.csv.\n"
+"The log's [cmd] line is the full command, every value in force, to replay the run.\n"
 "Details of every option: PROJECT_E555.md section 5 (Options table 5.16).\n"
 "\n"
 "Input / output:\n"
@@ -8492,7 +8488,7 @@ static void usage(const char *a0) {
 "  --start_row N          first data row of rotation.csv (default 0)\n"
 "  --num_rows N           border rows to sweep (default 0 = all remaining)\n"
 "  --db_file PATH         cache of the inner chain database: built once, then mmapped\n"
-"  --print_cmd            print the full command line, defaults included\n"
+
 "\n"
 "Borders:\n"
 "  --free_edges           any edge piece may end a row on the right (default: only the\n"
@@ -8592,7 +8588,7 @@ static void usage(const char *a0) {
 "                         TOL. ROW:fK: at most K marked faces left after ROW. S:K: at\n"
 "                         most K marked faces left at the stop row (0 = exact).\n"
 "                         Defaults S-1:6,S:4N (auto1 8:10,S:4; auto2 8:14,S:13;\n"
-"                         --blackwood a ramp, see --print_cmd). Given, it replaces\n"
+"                         --blackwood a ramp, see the [cmd] line). Given, it replaces\n"
 "                         every default: rows not listed, the stop row too, are not\n"
 "                         checked. --verbose prints each row's share cut and the\n"
 "                         spread of both measures, to set them from\n"
@@ -8657,8 +8653,7 @@ static void usage(const char *a0) {
 "                         chains per segment-A record and keep the best (default 7,7)\n"
 "  --bc_window_accept F   keep the window's best child with probability F, else the\n"
 "                         second best (default 1)\n"
-"  --no_free_demand       turn off free-mode demand accounting (and so the exact\n"
-"                         colour parity test)\n"
+
 "\n"
 "Sweep control:\n"
 "  --top_bottoms N        bottoms per border row, best first (<1 = all; default 10)\n"
@@ -8688,56 +8683,71 @@ static void usage(const char *a0) {
 "  --threads N            OpenMP threads (default: all cores)\n"
 "  --rng_seed S           RNG seed (default: clock + pid; 0 is a valid seed)\n"
 "  --verbose              per-row [beam], every [sweep], [rank]/[bail], [dfs]/[dive]\n"
+"  --print_cmd            accepted and ignored: the [cmd] line is always printed\n"
 "  --help                 this text\n", a0, a0);
 }
 
-/* -- --print_cmd ----------------------------------------------------------
- * The whole invocation, every flag carrying the value the run will actually
- * use, whether that came from the command line or from a default. Copy the
- * line and you have the run: no scrolling back through a log, no guessing
- * which defaults were in force on the day.
+/* -- The [cmd] line -----------------------------------------------------------
+ * The whole invocation, printed at the start of every run: each flag carries
+ * the value the run uses, whether it came from the command line or from a
+ * default, so the line replays the run whatever the defaults are later.
  *
- * It prints and then the run continues, so an example can pass it on every run
- * and teach while it works.
+ * Grouped in the order of a run: borders and the sweep over them, clues, the
+ * beam and the search, the top of the board, colours, score, selection, the
+ * finish, budget, then threads, seed and files. A flag that has no effect in
+ * this run (one implied by another, or inert without its parent flag) is left
+ * out; every other value is printed, defaults included.
  *
  * Every flag the parser accepts must appear here. tests/check_script_flags.py
  * enforces that, because a hand-written printer drifts from its parser within
  * about two commits. */
 static void print_cmd(const char *a0, const char *seed_path, const char *csv_path,
                       bool resume) {
+    /* --print_cmd is accepted, so old scripts still run, and never printed:
+       it changes nothing. */
     static const char *corner[4] = { "--BL", "--BR", "--TL", "--TR" };
+    const bool col_ext = g_backtrack_row && g_extend_nodes && !g_unlock_right && !alt_ext();
     printf("[cmd] %s %s", a0, seed_path);
     if (csv_path) printf(" %s", csv_path);
-    /* Grouped, most important first: borders, clues, beam, score, the top of the
-       board, the finish, budget, I/O. A flag at its default or inert without its
-       parent flag is left out; everything else is printed, so the line replays. */
-    if (g_random_edges)  printf(" --random_edges --samples %u", g_samples);
-    else                 printf(" --start_row %u --num_rows %u", g_start_row, g_num_rows);
-    if (g_exhaust)       printf(" --exhaust_border_color");
-    if (g_free_edges)    printf(" --free_edges");
+    /* borders and the sweep over them (--random_edges implies --free_edges,
+       and --top_bottoms ranks a rotations file's bottoms only) */
+    if (g_random_edges) printf(" --random_edges --samples %u", g_samples);
+    else {
+        printf(" --start_row %u --num_rows %u --top_bottoms %ld", g_start_row, g_num_rows, g_top_bottoms);
+        if (g_free_edges) printf(" --free_edges");
+    }
+    if (g_exhaust) printf(" --exhaust_border_color");
     for (int k = 0; k < 4; k++)
         if (g_fixed_corner_pid[k] >= 0) printf(" %s %d", corner[k], g_fixed_corner_pid[k]);
-    printf(" --top_bottoms %ld --top_columns %ld", g_top_bottoms, g_top_columns);
-    printf(" --tau_bottoms %g --tau_columns %g", g_tau_bottoms, g_tau_columns);
-    printf(" --bail_columns %u", g_bail_columns);
-    printf(" --rng_seed %" PRIu64, g_master_seed);
-    /* --pin_clue turns CLUE_CENTER on itself, so printing both is not a
-       contradiction -- the line stays correct if the implication ever changes. */
-    if (g_clue_mask & CLUE_CENTER)  printf(" --clue_center");
-    else                            printf(" --no_clue_center");
+    printf(" --top_columns %ld --tau_bottoms %g --tau_columns %g --bail_columns %u",
+           g_top_columns, g_tau_bottoms, g_tau_columns, g_bail_columns);
+    /* clues (--pin_clue turns the centre clue on itself) */
+    printf("%s", (g_clue_mask & CLUE_CENTER) ? " --clue_center" : " --no_clue_center");
     if (g_clue_mask & CLUE_CORNERS) printf(" --clue_corners");
     if (g_pin_clue)      printf(" --pin_clue %d", g_pin_clue);
     if (g_free_top_clue) printf(" --free_top_clue");
-    printf(" --beam_width %u --beam_expand %u --beam_expand_row %u",
-           g_beam_width, g_beam_expand, g_beam_expand_row);
-    printf(" --pool_factor %u --bc_window %u,%u", g_pool_factor, g_bc_nB, g_bc_nC);
-    if (g_bc_accept < 1.0) printf(" --bc_window_accept %g", g_bc_accept);
-    printf(" --parent_cap %u --frac_rand %g", g_parent_cap, g_frac_rand);
-    printf(" --lambda_J %g --lambda_Mahalanobis %g", g_lambda_J, g_lambda_maha);
-    if (g_lambda_corners > 0.0) printf(" --lambda_corners %g", g_lambda_corners);
-    if (g_lambda_reserve > 0.0) printf(" --lambda_reserve %g", g_lambda_reserve);
-    if (!g_free_demand)  printf(" --no_free_demand");
+    /* the beam and the search */
+    printf(" --beam_width %u --beam_expand %u", g_beam_width, g_beam_expand);
+    if (g_beam_expand > 1) printf(" --beam_expand_row %u", g_beam_expand_row);
     printf(" --stop_row %u", g_stop_row);
+    if (g_backtrack_row) {
+        printf(" --backtrack_row %u --backtrack_row_factor %u", g_backtrack_row, g_bt_factor);
+        if (g_root_maha) printf(" --root_with_Maha");
+        printf(" --extend_nodes %lld", ext_nodes_arg());
+    } else if (g_stop_row > DEF_BT_ROW) printf(" --backtrack_row 0");
+    /* the top of the board */
+    if (col_ext) printf(" --cap_top %d", g_cap_top ? 1 : 0);
+    if (g_bt_min_col || g_unlock_right || col_ext) printf(" --backtrack_min_col %u", g_bt_min_col);
+    if (g_backtrack_row && !g_top_dedup && !alt_ext()) printf(" --no_top_dedup");
+    if (g_sb_K) {
+        printf(" --sideburns %d,%d", g_sb_K, g_sb_F);
+        if (g_sb_T < PUZZLE_SIDE - 1) printf(" --sideburns_top %d", g_sb_T);
+    }
+    if (g_cb_C)          printf(" --center_block %d,%d", g_cb_C, g_cb_R);
+    if (g_unlock_right)  printf(" --backtrack_unlock_right %u,%u", g_unlock_right, g_unlock_row);
+    if (g_incomplete_top) printf(" --incomplete_top");
+    if (g_hinges)        printf(" --emit_hinges %u", g_hinges);
+    /* colours */
     if (g_blackwood) printf(" --blackwood");
     if (g_exhaust_inner) {
         printf(" --exhaust_inner_color %s%u --lambda_exhaust_inner %g --exhaust_check ",
@@ -8747,34 +8757,32 @@ static void print_cmd(const char *a0, const char *seed_path, const char *csv_pat
             if (g_exin_tol[r] >= 0) printf("%s%d:%s%d", k++ ? "," : "", r, g_exin_f[r] ? "f" : "", g_exin_tol[r]);
         if (!k) printf("none");
     }
-    if (g_incomplete_top) printf(" --incomplete_top");
-    if (!g_cap_top && !g_unlock_right) printf(" --cap_top 0");
-    if (g_root_maha) printf(" --root_with_Maha");
-    if (g_backtrack_row) printf(" --backtrack_row %u --backtrack_row_factor %u --extend_nodes %lld",
-                                g_backtrack_row, g_bt_factor, ext_nodes_arg());
-    else if (g_stop_row > DEF_BT_ROW) printf(" --backtrack_row 0");
-    if (g_unlock_right)  printf(" --backtrack_unlock_right %u,%u", g_unlock_right, g_unlock_row);
-    if (g_bt_min_col || g_unlock_right || (g_backtrack_row && g_extend_nodes && !alt_ext()))
-        printf(" --backtrack_min_col %u", g_bt_min_col);
-    if (g_sb_K)          printf(" --sideburns %d,%d", g_sb_K, g_sb_F);
-    if (g_sb_K && g_sb_T < PUZZLE_SIDE - 1) printf(" --sideburns_top %d", g_sb_T);
-    if (g_cb_C)          printf(" --center_block %d,%d", g_cb_C, g_cb_R);
-    if (g_backtrack_row && !g_top_dedup && !alt_ext()) printf(" --no_top_dedup");
-    if (g_hinges) printf(" --emit_hinges %u", g_hinges);
+    /* score */
+    printf(" --lambda_J %g --lambda_Mahalanobis %g", g_lambda_J, g_lambda_maha);
+    if (g_lambda_corners > 0.0) printf(" --lambda_corners %g", g_lambda_corners);
+    if (g_lambda_reserve > 0.0) printf(" --lambda_reserve %g", g_lambda_reserve);
+    /* selection (the window's second best needs a window of two) */
+    printf(" --pool_factor %u --bc_window %u,%u", g_pool_factor, g_bc_nB, g_bc_nC);
+    if (g_bc_nB * g_bc_nC > 1) printf(" --bc_window_accept %g", g_bc_accept);
+    printf(" --parent_cap %u --frac_rand %g", g_parent_cap, g_frac_rand);
+    /* the finish (no corner seeds under --solid) */
     if (g_solid) printf(" --solid %u --solid_min %d", g_solid, g_solid_min);
-    if (g_end_dive) printf(" --end_dive %u", g_end_dive);
-    if (g_end_dive && g_end_polish >= 0) printf(" --end_polish %d", g_end_polish);
+    if (g_end_dive) {
+        printf(" --end_dive %u", g_end_dive);
+        if (g_end_polish >= 0) printf(" --end_polish %d", g_end_polish);
+    }
     if (g_end_dive || score_cuts()) printf(" --emit_score %d", g_emit_score);
-    if (g_end_dive && g_corners_on && g_corner_seeds != 4) printf(" --corner_seeds %d", g_corner_seeds);
-    printf(" --time_limit %g --wall_time %g --max_emitted %" PRIu64 " --threads %d",
-           g_config_time_sec, g_max_wall_sec, g_max_partials, g_nthreads);
+    if (g_end_dive && g_corners_on && !g_solid) printf(" --corner_seeds %d", g_corner_seeds);
+    /* budget */
+    printf(" --time_limit %g --wall_time %g --max_emitted %" PRIu64,
+           g_config_time_sec, g_max_wall_sec, g_max_partials);
     if (g_incomplete_top) printf(" --max_partials %" PRIu64, g_partial_cap);
-    printf(" --out_dir %s", g_out_dir);
+    /* threads, seed and files */
+    printf(" --threads %d --rng_seed %" PRIu64 " --out_dir %s", g_nthreads, g_master_seed, g_out_dir);
     if (g_prefix[0])     printf(" --prefix %s", g_prefix);
     if (g_db_file)       printf(" --db_file %s", g_db_file);
     if (resume)          printf(" --resume");
     if (g_verbose)       printf(" --verbose");
-    if (g_print_cmd)     printf(" --print_cmd");
     printf("\n");
 }
 
@@ -9256,7 +9264,6 @@ int main(int argc, char *argv[]) {
                 if (end != argv[i + 1] && *end == '\0') { g_lambda_corners = v; i++; }
             }
         }
-        else if (!strcmp(argv[i], "--no_free_demand"))            g_free_demand = false;
         else if (!strcmp(argv[i], "--clue_center"))               g_clue_mask |= CLUE_CENTER;
         else if (!strcmp(argv[i], "--no_clue_center"))            g_no_clue_center = true;
         else if (!strcmp(argv[i], "--clue_corners"))              g_clue_mask |= CLUE_CORNERS;
@@ -9285,6 +9292,7 @@ int main(int argc, char *argv[]) {
         else if (!strcmp(argv[i], "--tau_bottoms") && i+1 < argc) g_tau_bottoms = atof(argv[++i]);
         else if (!strcmp(argv[i], "--tau_columns") && i+1 < argc) g_tau_columns = atof(argv[++i]);
         else if (!strcmp(argv[i], "--bail_columns") && i+1 < argc) g_bail_columns = (uint32_t)atoi(argv[++i]);
+        else if (!strcmp(argv[i], "--print_cmd"))       { /* accepted, nothing to do: [cmd] always prints */ }
         else if (!strcmp(argv[i], "--threads")     && i+1 < argc) g_nthreads = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--rng_seed")    && i+1 < argc) { unsigned long long s; if (!parse_u64_token(argv[++i], &s)) fatal("--rng_seed needs an integer"); g_master_seed = (uint64_t)s; g_seed_given = true; }
         else if (!strcmp(argv[i], "--time_limit")  && i+1 < argc) { g_config_time_sec = parse_secs(argv[i], argv[i + 1]); i++; }
@@ -9297,7 +9305,6 @@ int main(int argc, char *argv[]) {
             g_partial_cap = (uint64_t)v; g_partial_cap_set = true;
         }
         else if (!strcmp(argv[i], "--resume"))          resume = true;
-        else if (!strcmp(argv[i], "--print_cmd"))       g_print_cmd = true;
         else if (!strcmp(argv[i], "--verbose"))         g_verbose = true;
         else { fprintf(stderr, "Unknown argument: %s\n\n", argv[i]); usage(argv[0]); return 1; }
     }
@@ -9509,8 +9516,6 @@ int main(int argc, char *argv[]) {
     if (g_exhaust_inner) {
         if (g_stop_row < 2)
             fatal("--exhaust_inner_color checks row stop_row-1: it needs --stop_row 2 or more");
-        if (g_free_edges && !g_free_demand)
-            fatal("--exhaust_inner_color needs exact demands: not with --no_free_demand");
         if (g_exin_auto) {
             if (gen_stop_row() <= EXIN_AUTO_ROW)
                 fatal("--exhaust_inner_color auto%u votes after beam row %d: the beam must run past it "
@@ -9596,7 +9601,7 @@ int main(int argc, char *argv[]) {
 
     /* --num_rows 0 means "the rest of the file" (fixed/rotation mode only; under
        --random_edges there is no file to exhaust, and --samples governs that
-       mode's count instead). Resolved before the banner so [cfg] and --print_cmd
+       mode's count instead). Resolved before the banner so [cfg] and [cmd]
        report the count the run will really use. */
     /* The rotations file is checked here, before anything slow: with an
        explicit --num_rows it used to be opened only after the chain database
@@ -9626,7 +9631,7 @@ int main(int argc, char *argv[]) {
      * chain database -- so that stays an explicit flag.
      *
      * Resolved here for the same reason --num_rows is, just above: the banner
-     * and --print_cmd must report the frame the run will really use. */
+     * and the [cmd] line must report the frame the run will really use. */
     if (g_pin_clue) {
         g_clue_mask   |= CLUE_CENTER;
         g_clue_orients = (uint8_t)(1u << clue_orient_for_pin(g_pin_clue));
@@ -9644,7 +9649,7 @@ int main(int argc, char *argv[]) {
 
     printf("\n=== E555 beamer ===\n\n");
     print_time_stamp("started", -1.0);
-    if (g_print_cmd) print_cmd(argv[0], seed_path, csv_path, resume);
+    print_cmd(argv[0], seed_path, csv_path, resume);
     printf("[cfg] seed_file=%s rotations_file=%s out_dir=%s\n",
            seed_path, csv_path ? csv_path : "(none: --random_edges)", g_out_dir);
     if (g_random_edges)
@@ -9828,8 +9833,8 @@ int main(int argc, char *argv[]) {
             if (clue_row_pinned(r)) { printf("%s%d", sep, r); sep = ","; }
         printf("%s (a clue pins its own row and the one below it)\n", *sep ? "" : "none");
     }
-    printf("[cfg] lambda_J=%.3f lambda_Maha=%.3f free_demand=%d bc_window=%u,%u",
-           g_lambda_J, g_lambda_maha, g_free_demand?1:0, g_bc_nB, g_bc_nC);
+    printf("[cfg] lambda_J=%.3f lambda_Maha=%.3f bc_window=%u,%u",
+           g_lambda_J, g_lambda_maha, g_bc_nB, g_bc_nC);
     if (g_bc_accept < 1.0) printf(" accept=%.2f", g_bc_accept);
     if (g_backtrack_row && g_bt_factor > 0 && g_lambda_maha != 0.0)
         printf(" roots_Maha=%s", g_root_maha ? "on" : "off");
