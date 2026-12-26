@@ -1132,6 +1132,7 @@ typedef struct {
     uint8_t  seeded;
     int8_t   top_row;
     int16_t  tag;                    /* _s<tag> in the id; 0 = none */
+    bool     sl;                     /* kept from a solid batch: score is a solid key */
 } DvKeep;
 
 static DvRoot  *g_dv_q = NULL;       /* this batch's roots */
@@ -1937,7 +1938,8 @@ static void dv_job_s2(DvWork *k, uint32_t ri, uint32_t a, uint32_t cnt) {
         dv_dive(&k->b, &k->f, k->cells, k->ncell, &rng, &pol, k->ordered ? k->tpos : NULL);
         const int sc = dv_eval(&k->b);
         s->rsc[i] = sc;
-        uint8_t *pl = s->rec + (size_t)i * k->ncell;     /* each cell's piece slot; 0xFF a hole */
+        uint8_t *pl = s->rec + (size_t)i * k->ncell;     /* each cell's piece slot; 0xFF a hole
+                                                            (slot 255 exists only on an empty board) */
         for (int j = 0; j < k->ncell; j++) {
             const int p = k->b.c[k->cells[j]].piece_id;
             pl[j] = p == DV_EMPTY ? 0xFF : (uint8_t)k->pslot[p];
@@ -2456,6 +2458,8 @@ static double dv_cpu_seconds(void) {
 /* Keep, for dv_flush, the kept copy of every board of the last batch whose
    best is >= S; returns how many. */
 uint64_t dv_keep_last(void) {
+    const bool sl0 = g_sl;           /* the last batch's mode, whatever is set now */
+    g_sl = g_dv_last_sl;
     const DvRoot *q = g_dv_q;
     uint64_t kept = 0;
     bool cfg_named = false;
@@ -2489,9 +2493,11 @@ uint64_t dv_keep_last(void) {
         kp->seq = r->seq; kp->cfg = cfg; kp->score = r->best; kp->seeded = r->seeded;
         kp->top_row = r->top_row;
         kp->tag = g_sl ? (int16_t)dv_shown(r->best) : r->tag;
+        kp->sl = g_sl;
         kept++;
     }
     g_dv_run.kept += kept;
+    g_sl = sl0;
     return kept;
 }
 
@@ -2782,8 +2788,10 @@ void dv_flush_max(FILE *fp, int64_t max) {
     uint64_t *hs = xmalloc(hsz * sizeof *hs);
     memset(hs, 0, hsz * sizeof *hs);
     char *line = xmalloc(4096);
+    const bool sl0 = g_sl;           /* each row is read and counted in its own mode */
     for (size_t i = 0; i < g_dv_kn; i++) {
         const DvKeep *kp = &g_dv_keep[i];
+        g_sl = kp->sl;
         if (g_p.max_written && dv_written() >= g_p.max_written) break;
         if (max >= 0 && n >= (uint64_t)max) break;
         size_t h = (size_t)kp->fp & (hsz - 1);
@@ -2810,6 +2818,7 @@ void dv_flush_max(FILE *fp, int64_t max) {
         if (kp->top_row > g_dv_run.top_max) g_dv_run.top_max = kp->top_row;
         if (!g_sl) dv_break_places(kp);
     }
+    g_sl = sl0;
     free(line); free(hs);
     for (size_t c = 0; c < g_dv_ncfg; c++) free(g_dv_cfg[c]);
     g_dv_ncfg = 0;
