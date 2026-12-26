@@ -1672,7 +1672,12 @@ in its configuration's batch:
    board is written at `--emit_score`, by edges, its id tagged `_s<pieces>`
    (the solid count before the dive).
 
-One row per board, in the completions file. The solid batch gets `--time_limit`,
+One row per board, in the completions file. A configuration's solid batch takes
+at most 262,144 boards (the dive engine holds ~2.3 KB a board); the rest are
+dropped and counted (`[sweep] solid_dropped=N`). `--sideburns --incomplete_top`
+can find millions of partials a configuration (2,000,000 in the first 24 s of
+one, measured): without `--incomplete_top`, `--sideburns 3` hands on about 9,000
+boards a configuration. The solid batch gets `--time_limit`,
 the dive batch and the walk batch theirs. `[sweep]` adds `solid=best/passed`;
 the summary adds solid lines (5.14). Raw or plainly dived boards come from
 a run without `--solid`; `E555_diver --solid` runs the same chain on any file.
