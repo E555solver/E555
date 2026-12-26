@@ -310,7 +310,8 @@ bash examples/12_reflow_quickstart.sh BOARDS=best.csv HOLES=top:6 CORE=3        
 | `TOP` | 20 | the best boards of the run, best first, in `<OUT>_top.csv` |
 | `HOLES`, `HOLES_ONLY` | none, 0 | pieces to free: mask files or `top:K`, `left:K`, `box:R0-R1,C0-C1`, ...; 1 = no other piece moves |
 | `CORE` | 1 | twins change a cell at least this far from every empty cell; use 3 with `HOLES` |
-| `SLIDE`, `JOIN_HOLES` | 0, off | two ways to get empty cells that touch, at the price of more of them |
+| `SLIDE` | 0 | 1 = sliding columns: empty cells that touch, at the price of more of them |
+| `HOLE_BIAS` | 1 | of equal fills, prefer empty cells that touch, then near the frame (0 = at random) |
 | `TWIN_COLUMNS`, `SIDES` | 4 to 12, `auto` | widths of the column groups tiled anew; sides they (and the sliding columns) start from |
 | `CLUE_CENTER` | 0 | 1 keeps the centre clue on its cell |
 

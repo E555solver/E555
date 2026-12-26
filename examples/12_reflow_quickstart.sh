@@ -31,7 +31,7 @@ HOLES_ONLY=0            # 1 = no other placed piece moves
 CORE=1                  # twins change a cell at least so far from every empty cell; 3 with HOLES
 SLIDE=0                 # 1 = fill with sliding windows of whole columns (--columns):
                         # more empty cells, but touching
-JOIN_HOLES=             # 0.25 to 0.4: accept more empty cells when they touch; empty = off
+HOLE_BIAS=1             # 1 = of equal fills, prefer empty cells that touch, then near the frame
 TWIN_COLUMNS=           # widths of the groups re-tiled, e.g. 6,7,8; empty = 4 to 12
 SIDES=auto              # sides the groups (and the sliding columns) start from: b,l,t,r
 CLUE_CENTER=0           # 1 = the centre clue piece stays on its cell
@@ -55,7 +55,7 @@ OPT=()
 for h in $HOLES; do OPT+=(--holes "$h"); done
 [ "$HOLES_ONLY" = 1 ]     && OPT+=(--holes_only)
 [ "$SLIDE" = 1 ]          && OPT+=(--columns)
-[ -n "$JOIN_HOLES" ]      && OPT+=(--join_holes "$JOIN_HOLES")
+[ "$HOLE_BIAS" = 0 ]      && OPT+=(--no_hole_bias)
 [ -n "$TWIN_COLUMNS" ]    && OPT+=(--twin_columns "$TWIN_COLUMNS")
 [ "$CLUE_CENTER" = 1 ]    && OPT+=(--clue_center)
 

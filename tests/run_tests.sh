@@ -3355,9 +3355,9 @@ EOF
         bin/E555_reflow data/seed_Edge5.txt "$OUT/rfl_real.csv" "$OUT/rfl_slide_$th.csv" --columns \
             --clue_center --no_twins --nodes 50000000 --copies 2 --threads $th > "$OUT/rfl_slide_$th.log" \
             || fail "E555_reflow --columns failed on the cut 464"
-        bin/E555_reflow data/seed_Edge5.txt "$OUT/rfl_real.csv" "$OUT/rfl_join_$th.csv" --join_holes 0.35 \
-            --clue_center --no_twins --nodes 50000000 --copies 2 --threads $th > "$OUT/rfl_join_$th.log" \
-            || fail "E555_reflow --join_holes failed on the cut 464"
+        bin/E555_reflow data/seed_Edge5.txt "$OUT/rfl_real.csv" "$OUT/rfl_nobias_$th.csv" --no_hole_bias \
+            --clue_center --no_twins --nodes 50000000 --copies 2 --threads $th > "$OUT/rfl_nobias_$th.log" \
+            || fail "E555_reflow --no_hole_bias failed on the cut 464"
         bin/E555_reflow data/seed_Edge5.txt "$OUT/rfl_real.csv" "$OUT/rfl_holes_$th.csv" --holes box:4-7,6-9 \
             --holes data/holes_open_border_TR.csv --holes_only --clue_center --ties 40 --nodes 50000000 \
             --copies 2 --threads $th > "$OUT/rfl_holes_$th.log" || fail "E555_reflow --holes failed on the cut 464"
@@ -3366,7 +3366,7 @@ EOF
     cmp "$OUT/rfl_real_1.csv" "$OUT/rfl_real_4.csv" || fail "cut 464: 1 and 4 threads differ"
     cmp "$OUT/rfl_twins_1.csv" "$OUT/rfl_twins_4.csv" || fail "--twins_out: 1 and 4 threads differ"
     cmp "$OUT/rfl_slide_1.csv" "$OUT/rfl_slide_4.csv" || fail "--columns: 1 and 4 threads differ"
-    cmp "$OUT/rfl_join_1.csv" "$OUT/rfl_join_4.csv" || fail "--join_holes: 1 and 4 threads differ"
+    cmp "$OUT/rfl_nobias_1.csv" "$OUT/rfl_nobias_4.csv" || fail "--no_hole_bias: 1 and 4 threads differ"
     cmp "$OUT/rfl_holes_1.csv" "$OUT/rfl_holes_4.csv" || fail "--holes: 1 and 4 threads differ"
     python3 - "$OUT" <<'EOF' || exit 1
 import sys
@@ -3416,7 +3416,7 @@ for g in (g for n, g in load(out + "/rfl_slide_1.csv", "data/seed_Edge5.txt")):
     for c in range(16):                         # one run of empty cells a column
         rows = [r for r in range(16) if r * 16 + c not in g]
         if rows and rows[-1] - rows[0] >= len(rows): sys.exit("!!! --columns: column %d has two holes" % c)
-load(out + "/rfl_join_1.csv", "data/seed_Edge5.txt")
+load(out + "/rfl_nobias_1.csv", "data/seed_Edge5.txt")
 free = [k == "1" for l in open("data/holes_open_border_TR.csv") if l[0] not in "#%" for k in l if k in "01"]
 free = [k or (4 <= x // 16 <= 7 and 6 <= x % 16 <= 9) for x, k in enumerate(free)]
 starts = dict(load(out + "/rfl_real.csv", "data/seed_Edge5.txt", False))     # a turned board: other holes

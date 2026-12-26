@@ -3407,14 +3407,15 @@ carry the breaks are lifted first. It needs no chain database.
 | a file of many boards | first `--time_limit 5 --no_twins --top N`, then more time for the original partials of the best |
 | a different deep core | `--holes top:6 --core 3 --twins_out F`, then the diver on `F` |
 | other fills of the same core | `--holes SPEC --holes_only` |
-| empty cells that touch each other | `--columns`, or `--join_holes 0.35` |
+| empty cells that touch each other | the default `--hole_bias` among equal fills, at no cost; `--columns` for more |
 | the best score of a complete board | the diver on the partial board, rather than `--breaks` |
 
 **Steps for each board**, sharing `--time_limit`:
 
 1. **Fill.** Lift a window of 6-9 cells at an empty cell, search all its refills with
-   the lifted and the unplaced pieces, and keep one with the fewest empty cells, at
-   random among equals. After 4 s start again from the input board, with a few
+   the lifted and the unplaced pieces, and keep one with the fewest empty cells: of
+   the first 4 equal refills, the one with the smallest hole bias (below), at random
+   among equal bias (`--no_hole_bias`: at random among equals). After 4 s start again from the input board, with a few
    placed pieces exchanged for unplaced ones (`--no_swaps`: without). Pieces up to
    `--halo` layers from the empty cells may move too.
 2. **Twins.** Take every group of `--twin_columns` neighbouring columns, from the
@@ -3458,17 +3459,24 @@ the others, and the twins, start without them. Other pieces may move as usual; w
 - The diver finishes twins better unfilled (`--twins_out`) than filled.
 - Of two boards with as many empty cells, the one whose cells touch usually finishes
   better. But making them touch leaves more cells empty, which usually costs more than
-  it gains. `--columns` from all four sides scatters them again.
+  it gains. `--columns` from all four sides scatters them again. The hole bias only
+  chooses among equal counts: on 43 centre-block partials and 43 dived boards it left
+  the empty cells as they were (9.4 and 8.9 per board) and cut the bias by 8%
+  (shared edges 0.6 -> 1.7 and 0.9 -> 2.2 per board).
 
 **Order and output.** Boards are ranked by fewest empty cells, then fewest breaks,
-then the highest *closing score*: the score once every empty cell takes a leftover
-piece, chosen together for the most matches. Written per input: up to `--ties` fills,
+then (`--hole_bias`) the smallest *hole bias*: 8 per edge between an empty cell and a
+placed piece, plus each empty cell's distance to the nearest frame side (0..7), so
+empty cells that touch come first and then empty cells near the frame (the topper's
+and the solid dives' bias). Then the highest *closing score*: the score once every
+empty cell takes a leftover piece, chosen together for the most matches. Written per input: up to `--ties` fills,
 at least `--min_diff` cells apart, and the best fill of **every** twin. Ids are
 `<input id>_<input line>f<empty>_<k>` for fills and
 `<input id>_<input line>t<side><first column>w<width>_<empty>_<k>` for twins. A board
 repeated in the input, turned or not, is searched once; a board within
 `--dedup_diff` cells of one already written is dropped. In the log, `groups` counts
-the groups of touching empty cells and `joined` the edges inside them.
+the groups of touching empty cells, `joined` the edges inside them and `bias` the hole
+bias.
 
 **Time.** 30 s per board and thread. `--time_limit auto --wall_time S` shares S over
 the boards. With more threads than boards, each board gets several independent
@@ -3480,12 +3488,12 @@ same on any machine and at any thread count.
 | `--time_limit S` | 30 | seconds per board and copy; `auto` = share `--wall_time` equally |
 | `--nodes N` | off | counted work per board and copy instead of time |
 | `--copies K` | threads / boards, at least 1; 1 with `--nodes` | independent searches per board |
-| `--breaks N` | 0 | allow up to N breaks a board where they place more pieces; not with `--columns` or `--join_holes` |
+| `--breaks N` | 0 | allow up to N breaks a board where they place more pieces; not with `--columns` |
 | `--holes SPEC` | -- | free the pieces of these cells: mask file, `top:K`/`bottom:K`/`left:K`/`right:K`, `box:R0-R1,C0-C1`; repeat it to add cells |
 | `--holes_only` | off | no other piece moves, except those lifted for their breaks: no `--halo`, swaps, twins or last check; not with `--columns` |
 | `--halo N` | 2 | layers of placed cells around the empty ones that the small windows may move; small regions grow by themselves |
 | `--no_swaps` | off | start every try from the input board itself |
-| `--join_holes X` | 0 | an edge shared by two empty cells counts as X empty cells less, 0..0.4; not with `--columns` |
+| `--hole_bias`, `--no_hole_bias` | on | among refills and boards with as many empty cells (and breaks), prefer the smallest hole bias |
 | `--columns [a,b,..]` | off | fill with sliding columns; the list: only windows starting at those columns (rows for the sides l and r) |
 | `--strip_width LIST` | 2,3,4 | columns of a sliding window (1..8) |
 | `--sides LIST` | auto | sides the twins' groups stand on (auto = all four) and the sliding columns grow from (auto = two facing sides): `b,l,t,r` |
