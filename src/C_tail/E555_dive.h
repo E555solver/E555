@@ -28,6 +28,8 @@
  *            hill-climbed (K = 32; diver --polish_top, default 64), then R kick-and-polish
  *            rounds run over K/2 walks
  *   keep     boards whose best is >= S, written by dv_flush sorted by score
+ *   (solid mode, dv_solid: S = min pieces, the dives leave holes instead of
+ *   breaks, and window-refill walks replace the polish)
  *
  * Every dive's random stream is keyed by its board and its index, so the result
  * does not depend on the thread count.
@@ -98,6 +100,8 @@ typedef struct {
     const uint8_t  *orders;    /* copy k fills in order orders[k % norders] (DvOrder) */
     int             norders;   /* 0 = every copy MRV */
     uint64_t        salt;      /* keys the copies' streams too; 0 with one copy = dv_add's */
+    int             solid;     /* the solid count of the board it came from: written into
+                                  the id as _s<solid> (solid mode tags its own); 0 = none */
 } DvQueue;
 
 /* Once, after the seed is loaded. */
@@ -144,6 +148,8 @@ void     dv_set_deadline(double t);
 uint64_t dv_last_undived(void);
 /* The best score of the last dv_run batch, -1 when it dived nothing. */
 int      dv_last_best(void);
+/* Boards queued (dv_add/dv_queue calls) in the last dv_run batch: dv_result's range. */
+size_t   dv_last_boards(void);
 uint64_t dv_boards(void);
 /* Written boards at a score (matched edges), and the time spent diving. */
 uint64_t dv_score_count(int score);
@@ -164,6 +170,29 @@ uint64_t dv_keep_last(void);
    whose pieces may move; the incumbent holds them. Boards without an
    incumbent get no result. */
 void     dv_local_search(bool on);
+/* DvParams.polish for the batches run next (a chain polishes one batch only). */
+void     dv_set_polish(int rounds);
+/* Solid mode (off, the default) for the batches queued and run next: a dive
+   places exact fits only, and a cell left with none stays a hole. A board's
+   rank is its pieces, then the hole bias (8 per joint between a hole and a
+   piece, plus each hole's distance to the frame, smaller first). M = dives per
+   board (0: DvParams.dives). dv_queue lifts both pieces of every broken joint
+   except a clue in place (dv_on_clue) and seeds no corners; no incumbents;
+   dv_fits checks only for repeated pieces. Each board's 4 best distinct dives
+   are then walked by exact window refills over its open cells and the placed
+   cells 2 steps around them (clues in place stay), ranked as the dives; the
+   walks replace the stock polish (DvParams.polish acts on stock batches).
+   Boards with >= min pieces are kept; dv_flush writes the pieces as
+   the score and _s<pieces> in the id, holes as 999; dv_result returns the
+   pieces and DV_EMPTY on holes. A front-end chains a solid batch into dives
+   with dv_keeping(false), dv_result and DvQueue.solid. Solid batches count
+   apart: dv_boards, dv_score_count and dv_seconds are the stock batches'. */
+void     dv_solid(bool on, int min, uint32_t dives);
+/* Is piece pid at spin rot on cell x a clue in place, in any of the 4 frames? */
+bool     dv_on_clue(int x, uint16_t pid, uint8_t rot);
+uint64_t dv_solid_boards(void);
+uint64_t dv_solid_count(int pieces);
+double   dv_solid_seconds(void);
 void     dv_print_summary(double wall_total);
 /* The polish's hill-climb on a complete board, in place, over cells[0..n):
    turn one piece or swap two, with frame-legal spins under the current

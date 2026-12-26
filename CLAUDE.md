@@ -77,7 +77,8 @@ Stage C  src/C_tail/E555_topper.py            CP-SAT break minimizer over bands 
                                                --stop_row/--stop_column bands
          src/C_tail/E555_diver.c              the beamer's --end_dive/--end_polish on any board file; no DB;
                                                --holes/--pin_clue/--stop_row rebuild the top like the beamer first;
-                                               --reopen re-dives a complete board's band, --local_search walks from it
+                                               --reopen re-dives a complete board's band, --local_search walks from it;
+                                               --solid: the beamer's --solid on any board file
          src/C_tail/E555_reflow.c             most pieces with NO breaks on a partial, several fills each (--columns:
                                                sliding column windows instead of small ones); twins: whole
                                                columns/rows of the core re-tiled (--twin_columns, --core);

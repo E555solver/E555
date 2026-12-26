@@ -2921,6 +2921,9 @@ The breaks a dive leaves in the top rows of a Stage B board are forced by the pi
   - 9 unpolished boards (459-461: `data/E565_lowB_baseline.csv` finished with 3000/10000), 20 s each: `--reopen auto --copies 8 --end_dive 1000 --end_polish 10000` +0.89 per board (7 improved), `--local_search auto` +0.67 (5), `--local_search all` +0.44 (3). Then 10 s of `--local_search all` on the reopened boards: nothing.
   - The 38 boards of `data/best_463.csv`, `--local_search all --end_polish 20000 --rounds 3` (about 0.4 s a board): two reach 464.
 
+**Solid pieces** (`--solid [M]`). The engine's solid mode (5.11a) on any board file: broken joints lifted (clues in place stay), M solid dives (bare 2000) and the window-refill walks; complete boards are searched too. The fills with `>= --solid_min` pieces (default 0: all) are written, score = pieces, id tagged `_s<pieces>`. With `--end_dive` given as well, they are dived instead, then walked over the whole board with `--end_polish R` kicks (any R >= 0; `--polish_top K` sets the walks), one row each, by edges. On a beamer file with the run's settings (and `--polish_top 32`) this replays the beamer's `--solid` byte for byte. Not with `--reopen` or `--corner_seeds`.
+- **Measured** on the 29,280 Dec centre-block partials (`--solid 2000`, 4 threads): 0.034 s a board; fills 248: 50, 247: 2,591, 246: 16,473, 245: 9,256, 244: 580. An exact search of each partial's open region (CP-SAT, `experiments/christmas_2026/solid_cpsat.py`) found 46 partials at 248, in 37 configurations; the best fill of those configurations is 248 in 20, 247 in 15 and 246 in 2, and 15 other configurations reach 248, because the walks also move placed pieces near the holes. `--solid_min 246` passes 66% of the boards and keeps the best fill of all 37 configurations; 247 passes 9% and keeps 35.
+
 | option | default | meaning |
 |---|---|---|
 | `--start_row R`, `--num_rows N` | 0, 0 (all) | input records R..R+N-1 |
@@ -2932,6 +2935,8 @@ The breaks a dive leaves in the top rows of a Stage B board are forced by the pi
 | `--extend_nodes N` | 100000 | node budget of each extension (0 = the first board to reach S) |
 | `--cap_top [N]` | 1 | of the longest extensions keep the one whose top-left border closes over the most whole columns, and place that closure (0 = off); the beamer's now commits the cap inside its extension (5.10) |
 | `--end_dive M` | 10000 | dives per board; 0 = write the prepared boards |
+| `--solid [M]` | off; bare 2000 | the most pieces with no break: M solid dives and the walks (5.11a); with `--end_dive`, the passing fills dived |
+| `--solid_min K` | 0 | `--solid`: fills need >= K pieces |
 | `--end_polish R` | off | polish plus R kick rounds (`--local_search`: 10000) |
 | `--polish_top K` | 64 | dives polished per board, K/2 walks (1..256) |
 | `--emit_score S` | 450 | write boards whose best is >= S |
