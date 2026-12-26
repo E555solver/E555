@@ -257,6 +257,16 @@ static uint32_t g_solid          = 0;     /* --solid [M]: solid dives per board;
 static int      g_solid_min      = SL_MIN_DEFAULT;   /* --solid_min K */
 static bool     g_solid_min_set  = false;
 static uint64_t g_solid_queued   = 0;     /* boards queued into this configuration's solid batch */
+/* Boards a configuration's solid batch takes, at most: each costs ~2.3 KB in the
+   dive engine, and --incomplete_top can find millions (--sideburns). */
+#define SL_QUEUE_CAP (1u << 18)
+static uint64_t g_solid_dropped = 0, g_solid_dropped_total = 0;   /* past the cap */
+/* Room in this configuration's solid batch? Counts a drop when there is none. */
+static inline bool solid_room(void) {
+    if (g_solid_queued < SL_QUEUE_CAP) return true;
+    g_solid_dropped++;
+    return false;
+}
 static int      g_solid_cfg_best = -1;    /* this configuration's solid batch: best pieces, */
 static uint64_t g_solid_cfg_pass = 0;     /* ... boards with >= --solid_min */
 static uint64_t g_solid_pass_total = 0;
@@ -1810,10 +1820,12 @@ static void emit_incomplete(const BeamCtx *ctx, const BeamEntry *parent,
             g_partial_count++;
             uint64_t sol_idx = g_partial_total++;
             if (g_solid) {
-                uint16_t pid[NUM_PIECES];
-                memcpy(pid, line, sizeof pid);
-                dv_add(pid, (const uint8_t *)line + sizeof pid);
-                g_solid_queued++;
+                if (solid_room()) {
+                    uint16_t pid[NUM_PIECES];
+                    memcpy(pid, line, sizeof pid);
+                    dv_add(pid, (const uint8_t *)line + sizeof pid);
+                    g_solid_queued++;
+                }
             } else {
                 fprintf(*fp, "%s, %" PRIu64, g_board_id_str, sol_idx);
                 fwrite(line, 1, (size_t)len, *fp);
@@ -4043,6 +4055,7 @@ static int prepare_board(const RowChoice rows[EDGE_LEN], int row, int orient,
    written to (UINT64_MAX when queued). */
 static uint64_t emit_board_line(const char *slot, size_t len) {
     if (dive_form()) {
+        if (g_solid && !solid_room()) return UINT64_MAX;
         uint16_t pid[NUM_PIECES];
         memcpy(pid, slot, sizeof pid);
         dv_add(pid, (const uint8_t *)slot + sizeof pid);
@@ -7050,6 +7063,7 @@ static void bt_emit_top(const BtNode *o, uint32_t i, size_t end) {
    batch of the partials. */
 static void bt_partial_out(const BtNode *o, uint32_t i, size_t end, uint64_t sol_idx) {
     if (g_solid) {                  /* the same solid batch as the perfect boards */
+        if (!solid_room()) return;
         uint16_t pid[NUM_PIECES];
         memcpy(pid, o->buf + o->off[i], sizeof pid);
         dv_add(pid, (const uint8_t *)o->buf + o->off[i] + sizeof pid);
@@ -7986,6 +8000,8 @@ static void print_summary(double wall_total, double init_s, double sweep_s) {
     if (g_solid)                              printf(", solid-searched %" PRIu64 ", %" PRIu64
                                                      " with >= %d pieces", dv_solid_boards(),
                                                      g_solid_pass_total, g_solid_min);
+    if (g_solid_dropped_total)                printf(", %" PRIu64 " dropped at the solid queue cap",
+                                                     g_solid_dropped_total);
     if (g_end_dive && !g_solid)               printf(", dived %" PRIu64, dv_boards());
     if (g_undived_total) printf(" (%" PRIu64 " left without a dive: --time_limit)", g_undived_total);
     printf(", written %" PRIu64 "\n", g_written_total);
@@ -8197,6 +8213,7 @@ static void solid_config(void) {
     g_solid_cfg_best = dv_last_best();
     const size_t n = dv_last_boards();
     g_solid_queued = 0;
+    g_solid_dropped_total += g_solid_dropped;
     g_solid_cfg_pass = 0;
     if (!g_end_dive) {
         const uint64_t w0 = dv_written();
@@ -8895,6 +8912,7 @@ static void sweep_report(const char *group, long li, const BeamResult *br, doubl
             if (g_unlock_right && g_bt_run.cfg_root_rep)
                 printf(" root_repeats=%" PRIu64, g_bt_run.cfg_root_rep);
             if (g_solid) printf(" solid=%d/%" PRIu64, g_solid_cfg_best, g_solid_cfg_pass);
+            if (g_solid_dropped) printf(" solid_dropped=%" PRIu64 " (queue cap)", g_solid_dropped);
             printf(" written=%" PRIu64, g_cfg_written);
             if (g_end_dive && g_dive_cfg_best >= 0) printf(" best=%d", g_dive_cfg_best);
             if (g_incomplete_top && g_partial_count) printf(" partials=%zu", g_partial_count);
@@ -8935,6 +8953,7 @@ static void sweep_report(const char *group, long li, const BeamResult *br, doubl
     if (g_incomplete_top) printf(" partials=%zu part_total=%zu", g_partial_count, g_partial_total);
     if (g_dive_cfg_undived) printf(" undived=%" PRIu64 " (time)", g_dive_cfg_undived);
     if (g_solid) printf(" solid=%d/%" PRIu64, g_solid_cfg_best, g_solid_cfg_pass);
+    if (g_solid_dropped) printf(" solid_dropped=%" PRIu64 " (queue cap)", g_solid_dropped);
     if (dive_form()) printf(" written=%" PRIu64 " wall=%.1fs\n", dv_written() - g_brk_written, wall);
     else            printf(" sol_total=%" PRIu64 " wall=%.1fs\n", g_solution_idx, wall);
     fflush(stdout);
@@ -10058,6 +10077,7 @@ int main(int argc, char *argv[]) {
                 g_bt_run.cfg_near_dup = g_bt_run.cfg_root_rep = g_bt_run.cfg_cut_score = 0;
                 g_bt_run.cfg_ext_max = 0;
                 if (g_incomplete_top) partial_config_reset();
+                g_solid_dropped = 0;
                 double tc0 = omp_get_wtime();
                 double slice_end = tc0 + g_config_time_sec;
                 if (g_max_wall_sec > 0.0) { double ge = t_start + g_max_wall_sec; if (ge < slice_end) slice_end = ge; }
@@ -10212,6 +10232,7 @@ int main(int argc, char *argv[]) {
                 g_bt_run.cfg_near_dup = g_bt_run.cfg_root_rep = g_bt_run.cfg_cut_score = 0;
                 g_bt_run.cfg_ext_max = 0;
                 if (g_incomplete_top) partial_config_reset();
+                g_solid_dropped = 0;
                 double tc0 = omp_get_wtime();
                 double slice_end = tc0 + g_config_time_sec;
                 if (g_max_wall_sec > 0.0) { double ge = t_start + g_max_wall_sec; if (ge < slice_end) slice_end = ge; }
