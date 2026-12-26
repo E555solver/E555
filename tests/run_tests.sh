@@ -206,9 +206,11 @@ first_match() { local f; for f in "$@"; do [ -e "$f" ] && { printf '%s\n' "$f"; 
 # built at that command's --threads, often 1 -- minutes instead of seconds.
 # The beamer checks pin the settings they were written for, from before the
 # measured defaults (PROJECT_E555.md 5.13): no centre clue (a clue run builds a
-# database of its own), the old lambdas, and per run the backtracker's old
-# off / factor 2 / min_col 0 where it relies on them.
-OLDB=(--no_clue_center --lambda_J 1 --lambda_Mahalanobis 1)
+# database of its own), the old lambdas and selection, and per run the
+# backtracker's old off / factor 2 / min_col 0 where it relies on them. Every
+# beamer check passes its own --top_columns, and --emit_score with --end_dive.
+OLDB=(--no_clue_center --lambda_J 1 --lambda_Mahalanobis 1 --pool_factor 64 --bc_window 7,7
+      --bc_window_accept 1)
 OLDBT=(--backtrack_row_factor 2 --backtrack_min_col 0)
 
 gate_db() {
