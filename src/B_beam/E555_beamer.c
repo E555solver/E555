@@ -144,6 +144,7 @@ static uint64_t g_master_seed = 0;
 #define DEF_MIN_COL   3        /* --backtrack_min_col, with the column extension */
 #define DEF_LAMBDA_J  3.0
 #define DEF_LAMBDA_M  2.0
+#define DEF_EMIT_DIVE 450      /* --emit_score with --end_dive; 0 without */
 static uint32_t g_beam_width      = DEF_WIDTH;
 static uint32_t g_stop_row        = DEF_STOP_ROW;
 /* --backtrack_row N (0 = off): the beam stops at row N, and its roots are
@@ -285,7 +286,7 @@ static uint64_t g_solid_cfg_pass = 0;     /* ... boards with >= --solid_min */
 static uint64_t g_solid_pass_total = 0;
 /* Boards go to the dive engine (its cell form), not to the file as text. */
 static inline bool dive_form(void) { return g_end_dive || g_solid; }
-static int      g_emit_score     = 0;     /* --emit_score S: 0 = every dived board */
+static int      g_emit_score     = 0;     /* --emit_score S; resolved after the parse */
 static int      g_end_polish     = -1;    /* --end_polish R; -1 = off */
 static int      g_corner_seeds   = 4;     /* --corner_seeds N; 0 = off */
 static bool     g_emit_score_set = false;
@@ -8628,8 +8629,8 @@ static void usage(const char *a0) {
 "                         ones) and write the best (bare = 10000; default off)\n"
 "  --end_polish R         with --end_dive: hill-climb the best dives, then R\n"
 "                         kick-and-polish rounds (0 = polish only; default off)\n"
-"  --emit_score S         edges (of 480) a dived board needs to be written; stage-2\n"
-"                         dives go to boards within 4 of S (default 0 = every board)\n"
+"  --emit_score S         edges (of 480) a dived board needs to be written (default\n"
+"                         450 with --end_dive, else 0)\n"
 "  --solid [M]            the most pieces with no break: every stop-row board (and\n"
 "                         --incomplete_top partial), its breaks lifted, gets M dives\n"
 "                         that leave holes instead of breaks, its 4 best then walked\n"
@@ -9552,6 +9553,9 @@ int main(int argc, char *argv[]) {
         g_exin_bias = g_lambda_exin > 0.0;
         g_aux_on = g_aux_on || g_exin_bias;
     }
+    /* With dives, the default bar is 450; without them it only matters given
+       (under --backtrack_unlock_right), so 0 never cuts by default. */
+    if (!g_emit_score_set) g_emit_score = g_end_dive ? DEF_EMIT_DIVE : 0;
     if (g_emit_score < 0 || g_emit_score > 480) fatal("--emit_score must be in 0..480");
     if (g_solid_min_set && !g_solid) fatal("--solid_min is the floor of --solid: add --solid");
     if (g_solid) {

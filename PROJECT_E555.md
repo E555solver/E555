@@ -176,8 +176,8 @@ finishes and the 120 it probes (one value per cycle):
 `examples/01_beamer_quickstart.sh`); `pipeline/` holds long unattended runs
 (`run_pipeline.sh`, the board farm `run_farm.py`, the whirlpool, the halo loop
 `run_halo.sh`, the topper sweeps and `slurm_wrapper.sh`). Scripts take their
-settings as `NAME=value` arguments and pass `--print_cmd` (the beamer always
-prints its command), so logs record the exact commands.
+settings as `NAME=value` arguments and pass `--print_cmd` (the beamer and the
+finalizer always print their command), so logs record the exact commands.
 
 ---
 
@@ -641,8 +641,7 @@ inner colour `c`) is fixed by the seed. The `S_c >= 0` half rarely fires either
 
 Under `--free_edges` the demands stay exact without knowing which edge ends up
 on which side: an edge piece exposes its one inner colour inward in either role.
-The finalizer's `--no_free_demand` turns this accounting off; the beamer always
-keeps it.
+The beamer and the finalizer always keep this accounting.
 
 ### 5.7 Clues in the beam
 
@@ -1594,8 +1593,7 @@ side under `--free_edges`/`--random_edges`/`--backtrack_unlock_right`.
 
 1. **Stage 1**: M/10 dives per board.
 2. **Stage 2**: boards whose stage-1 best is `>= S-4` (`S` = `--emit_score`,
-   default 0 in the beamer, so every board; 450 in the finalizer and the
-   diver), or the configuration's top 10% when that is fewer than 20%, get
+   default 450), or the configuration's top 10% when that is fewer than 20%, get
    the remaining dives in 18 **cross-entropy rounds**. A weight `w(piece, cell)`
    steers only choices that would otherwise be random or ranked by room; after
    each round the top 5% of dives vote and
@@ -2059,7 +2057,7 @@ same stop-row boards or roots they write the same file at any thread count.
 | `--end_polish R` | off (3000 under `--solid --end_dive`) | polish plus R kick rounds; under `--solid`, R kicks over the whole dived board (0 = climb only) |
 | `--solid [M]` | off; bare 500 | the most pieces with no break, then the filter (5.11a) |
 | `--solid_min K` | 246; 245 with `--end_dive` | pieces a `--solid` fill needs to pass |
-| `--emit_score S` | 0 | matched edges a finished board needs to be written (and the stage-2 bar, 5.11); without `--end_dive`, under `--backtrack_unlock_right` only and when given, the extended board's |
+| `--emit_score S` | 450 with `--end_dive`, else 0 | matched edges a finished board needs to be written (and the stage-2 bar, 5.11); without `--end_dive`, under `--backtrack_unlock_right` only and when given, the extended board's |
 | `--corner_seeds N` | 4 | corner-seeded copies per board (with `--lambda_corners`) |
 | `--frac_rand F` | 0.10 | random selection band |
 | `--parent_cap N` | 4 (16 with `--blackwood`) | children per parent in the score band; 0 = uncapped |
@@ -2320,13 +2318,16 @@ enumeration grows explosively as rows are freed; 7 is a practical value.
 | `--frac_rand F`, `--parent_cap N`, `--pool_factor N` | 0.30, 4, 8 | selection |
 | `--accept_best F` | 1 | probability of taking each score-band candidate, else the next |
 | `--end_dive [M]`, `--end_polish R`, `--emit_score S`, `--corner_seeds N` | off, off, 450, 4 | end dives (5.11) |
-| `--no_free_demand` | -- | disable the free-edge demand accounting (5.6) |
 | `--top_columns N` | 12 | sampled columns per repeat; <= 0 enumerates all |
 | `--tau_columns T`, `--bail_columns N` | 0, 0 | column sampling temperature; abandon a line after N barren columns |
 | `--time_limit S`, `--wall_time S`, `--max_emitted N` | 600, 0, 0 | budgets; SIGINT/SIGTERM stop cleanly, a second signal kills |
 | `--max_per_line N` | 0 = off | at most N boards per input line (6.8) |
 | `--keep_ids` | off | ids `<input id>.<n>` (6.8) |
-| `--threads N`, `--rng_seed S`, `--verbose`, `--print_cmd` | all, random, off, off | |
+| `--threads N`, `--rng_seed S`, `--verbose` | all, random, off | |
+
+The log's `[cmd]` line, printed at the start of every run, is the full command
+with every value in force, as in the beamer (5.16). `--print_cmd` is accepted
+and ignored.
 
 ---
 
