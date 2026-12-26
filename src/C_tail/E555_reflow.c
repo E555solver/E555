@@ -24,7 +24,8 @@
  *        one with the fewest empty cells, at random among equals. Now and then
  *        one empty cell more is accepted. Every state is a legal board without
  *        breaks. --halo layers of placed cells around the empty ones may move.
- *        --join_holes lets more cells stay empty when they share edges.
+ *        --hole_bias: among equal refills, the one whose holes touch each other
+ *        and the frame most (the hole bias, below).
  *      sliding columns (--columns, slide_try). A window of --strip_width whole
  *        columns sweeps across the board. The ends of its columns are lifted
  *        and refilled by an exact search; the empty cells of a column stay
@@ -53,10 +54,12 @@
  * twins: --holes top:6 --core 3 is a good start for a new core. --holes_only
  * keeps every other piece where it is.
  *
- * ORDER OF BOARDS. Fewest empty cells, then fewest breaks, then the highest
- * closing score: the score once every empty cell takes a leftover piece, chosen
- * together for the most matches (the best possible when no two empty cells
- * touch).
+ * ORDER OF BOARDS. Fewest empty cells, then fewest breaks, then (--hole_bias)
+ * the smallest hole bias, 8 x the joints between a hole and a placed piece plus
+ * every hole's distance to the frame (holes together first, then outward), then
+ * the highest closing score: the score once every empty cell takes a leftover
+ * piece, chosen together for the most matches (the best possible when no two
+ * empty cells touch).
  *
  * OUTPUT. Up to --ties fills per board, at least --min_diff cells apart, and the
  * best fill of every twin; at least one row for every board searched, unless
@@ -101,9 +104,16 @@
 #define FL_BACK      3                  /* ... while within this many of the best */
 #define FL_TRY_SEC   4.0                /* one try */
 #define FL_BRK_COST  3                  /* --breaks: an empty cell costs 3 breaks */
-#define JN_TIES      2                  /* --join_holes: equal refills seen, */
-#define JN_WORSE     0.02               /* chance to allow a worse one, */
-#define JN_SLACK     133                /* by at most so many hundredths of a cell */
+#ifndef HB_DEFAULT
+#define HB_DEFAULT   1                  /* --hole_bias unless --no_hole_bias */
+#endif
+#if HB_DEFAULT
+#define HB_DEFAULT_STR "on"
+#else
+#define HB_DEFAULT_STR "off"
+#endif
+#define HB_SEP       8                  /* hole bias: a hole/piece joint, against */
+                                        /* one step of a hole from the frame (0..7) */
 #define SL_MAX_W     8                  /* --columns: columns of a window, at most */
 #define SL_CAP       2000               /* nodes of one window */
 #define SL_TIES      4
@@ -143,7 +153,7 @@ static int      o_check     = -1;       /* --check_columns N; -1 = 3, or 0 with 
 static int      o_core      = 1;
 static int      o_max_twins = 0;        /* 0 = auto */
 static int      o_halo      = 2;
-static int      o_join      = 0;        /* --join_holes, in hundredths of a cell */
+static bool     o_bias      = HB_DEFAULT;  /* --hole_bias / --no_hole_bias */
 static bool     o_slide     = false;    /* --columns */
 static int      o_starts[64], o_nstarts = 0;    /* its list; none = every column */
 static int      o_strip[SL_MAX_W] = { 2, 3, 4 }, o_nstrip = 3;
@@ -394,23 +404,31 @@ static int closing_score(const int16_t *g, int score) {
     return count_board(b).score;
 }
 
+/* The hole bias of a board: HB_SEP per joint between a hole and a placed piece,
+   plus each hole's distance to the frame. Smaller is better. */
+static uint8_t g_frame_dist[NC];
+static int board_bias(const int16_t *g) {
+    int b = 0;
+    for (int x = 0; x < NC; x++) {
+        if (g[x] < 0) b += g_frame_dist[x];
+        for (int d = 0; d < 2; d++) {
+            const int y = cell_at(x, d);
+            if (y >= 0 && (g[x] < 0) != (g[y] < 0)) b += HB_SEP;
+        }
+    }
+    return b;
+}
+
 /* -- Candidates: the best different boards of one source --------------------- */
 
-typedef struct { int16_t g[NC]; int empty, breaks, score, close; } Cand;
+typedef struct { int16_t g[NC]; int empty, breaks, score, close, bias; } Cand;
 typedef struct { Cand *c; int n, cap; } CandList;
 
-static inline int64_t cand_key(int empty, int breaks, int close) {
-    return (int64_t)empty * 1000000 + breaks * 1000 - close;
+static inline int64_t cand_key(int empty, int breaks, int bias, int close) {
+    return (int64_t)empty * 10000000000LL + (int64_t)breaks * 10000000 + (o_bias ? bias : 0) * 1000 - close;
 }
-/* Empty cells, in hundredths under --join_holes: there every joint two of them
-   share, or one has on the frame, counts o_join less. (Of a cell's 4 sides the
-   others are loose joints, counted once.) */
-static inline int cost_of(int empty, int loose) {
-    return o_join ? (100 - 4 * o_join) * empty + o_join * loose : empty;
-}
-#define ALL_JOINTS (2 * PUZZLE_SIDE * (PUZZLE_SIDE - 1))
-static inline int64_t key_part(const Cand *c, int close) {      /* a placed joint is not loose */
-    return cand_key(cost_of(c->empty, ALL_JOINTS - c->score - c->breaks), c->breaks, close);
+static inline int64_t key_part(const Cand *c, int close) {
+    return cand_key(c->empty, c->breaks, c->bias, close);
 }
 static inline int64_t key_of(const Cand *c) { return key_part(c, c->close); }
 
@@ -446,6 +464,7 @@ static void cand_make(Cand *c, const int16_t *g) {
     const Count k = count_board(g);
     c->empty = k.empty; c->breaks = k.breaks; c->score = k.score;
     c->close = closing_score(g, k.score);
+    c->bias = board_bias(g);
 }
 
 /* The groups of touching empty cells, and the joints inside them. */
@@ -524,11 +543,12 @@ typedef struct {
     int16_t  st[NC];
     uint64_t av[FL_W];                          /* unused pieces */
     int      empty, brk, fixed_brk;             /* brk: breaks touching the region */
-    int      loose;                             /* --join_holes: joints with an empty side */
+    int      bias;                              /* the board's hole bias */
     uint64_t hash;
     RNG      r;
     /* the window being refilled */
     int      m, best, ties, room;               /* room: breaks it may use */
+    int      bbest, bties;                      /* --hole_bias: the best leaf's bias, its equals */
     uint8_t  w[FL_WIN];
     int8_t   pos[NC];
     int16_t  cur[FL_WIN], bs[FL_WIN];
@@ -601,6 +621,7 @@ static int mismatches(const Walk *w, int i, int o) {
     return m;
 }
 
+static void walk_board(const Walk *w, const int16_t *g, const bool *open, int16_t *out);
 static void walk_init(Walk *w, const int16_t *g, const bool *open, const Clues *q, RNG r) {
     prob_build(&w->P, g, open, q);
     const Prob *P = &w->P;
@@ -622,12 +643,9 @@ static void walk_init(Walk *w, const int16_t *g, const bool *open, const Clues *
     int16_t f[NC];
     for (int x = 0; x < NC; x++) f[x] = open[x] ? -1 : g[x];
     w->fixed_brk = count_board(f).breaks;
-    w->loose = 0;
-    for (int i = 0; i < P->n && o_join; i++)
-        for (int d = 0; d < 4 && w->st[i] < 0; d++) {
-            const int j = P->nb[i][d];
-            w->loose += cell_at(P->cell[i], d) >= 0 && !(j >= 0 && j < i && w->st[j] < 0);
-        }
+    int16_t b[NC];
+    walk_board(w, g, open, b);
+    w->bias = board_bias(b);
 }
 
 static void walk_board(const Walk *w, const int16_t *g, const bool *open, int16_t *out) {
@@ -657,11 +675,18 @@ static inline bool domain(const Walk *w, int i, uint64_t *D) {
 
 /* A finished refill: better than all before, or one of the equals, each kept
    with the same chance. */
+static int window_bias(const Walk *w, const int16_t *cur);
 static void refill_leaf(Walk *w, int cost) {
-    if (cost < w->best) { w->best = cost; w->ties = 0; }
+    if (cost < w->best) { w->best = cost; w->ties = 0; w->bbest = INT_MAX; w->bties = 0; }
     w->ties++;
-    if (below(&w->r, (uint32_t)w->ties) == 0) memcpy(w->bs, w->cur, sizeof w->bs);
-    if (w->ties >= (o_join ? JN_TIES : FL_TIES)) w->stop = true;
+    if (!o_bias) {
+        if (below(&w->r, (uint32_t)w->ties) == 0) memcpy(w->bs, w->cur, sizeof w->bs);
+    } else {                    /* the lowest hole bias among the equals, at random among its ties */
+        const int b = window_bias(w, w->cur);
+        if (b < w->bbest) { w->bbest = b; w->bties = 0; }
+        if (b == w->bbest && below(&w->r, (uint32_t)++w->bties) == 0) memcpy(w->bs, w->cur, sizeof w->bs);
+    }
+    if (w->ties >= FL_TIES) w->stop = true;
 }
 
 /* The window's cells in order, pieces in random order, an empty cell last.
@@ -702,68 +727,31 @@ static void refill_dfs(Walk *w, int k, int empty, uint32_t dead) {
     }
 }
 
-/* --join_holes: the joints that window cell k makes loose, given the window's
-   cells before it. */
-static int loosened(const Walk *w, int k, bool hole) {
-    const int i = w->w[k];
-    int n = 0;
-    for (int d = 0; d < 4; d++) {
-        const int j = w->P.nb[i][d];
-        if (j < 0)              n += hole && w->P.out[i][d] >= 0;
-        else if (w->pos[j] < 0) n += hole && w->st[j] >= 0;
-        else if (w->pos[j] < k) n += hole || w->cur[w->pos[j]] < 0;
-    }
-    return n;
-}
-
-/* The same search for the smallest cost_of. A cell of `dead` has paid for being
-   empty, not yet for its joints. above: the most that the cells left can still
-   gain (an empty cell with 3 or 4 empty neighbours may cost less than nothing). */
-static void refill_dfs_join(Walk *w, int k, int cost, uint32_t dead) {
-    const int hole = 100 - 4 * o_join;
-    if (k == w->m) { if (cost <= w->best) refill_leaf(w, cost); return; }
-    const int above = hole < 0 ? -hole * (w->m - k - 1) : 0;
+/* The hole bias of the window's cells as cur[] fills them: their holes'
+   distance to the frame, and HB_SEP for every joint with a window cell on one
+   side and a hole on exactly one side (joints inside the window once). */
+static int window_bias(const Walk *w, const int16_t *cur) {
     const Prob *P = &w->P;
-    const int i = w->w[k], lo = P->lo[i], span = P->hi[i] - lo;
-    const int empty = cost + o_join * loosened(w, k, true) + (dead >> k & 1 ? 0 : hole);
-    if (!(dead >> k & 1)) {
-        if (++w->nodes > FL_CAP) { w->stop = true; return; }
-        const int full = cost + o_join * loosened(w, k, false);
-        uint64_t D[FL_W];
-        if (full <= w->best + above) domain(w, i, D); else memset(D, 0, sizeof D);
-        const int w0 = (int)below(&w->r, (uint32_t)span), b0 = (int)below(&w->r, 64);
-        for (int q = 0; q <= span && !w->stop; q++) {
-            const int word = lo + (w0 + q) % span;
-            uint64_t x = D[word];
-            if (q == 0) x &= ~0ULL << b0; else if (q == span) x &= ~(~0ULL << b0);
-            for (; x && !w->stop; x &= x - 1) {
-                const int o = word * 64 + __builtin_ctzll(x);
-                w->st[i] = w->cur[k] = (int16_t)o;
-                take(w, o);
-                uint32_t dd = dead;
-                int e = full;
-                for (int d = 0; d < 4; d++) {
-                    const int j = P->nb[i][d];
-                    if (j < 0 || w->pos[j] <= k || (dd >> w->pos[j] & 1)) continue;
-                    uint64_t T[FL_W];
-                    if (!domain(w, j, T)) { dd |= 1u << w->pos[j]; e += hole; }
-                }
-                if (e <= w->best + above) refill_dfs_join(w, k + 1, e, dd);
-                give(w, o);
-                w->st[i] = -1;
-            }
+    int b = 0;
+    for (int k = 0; k < w->m; k++) {
+        const int i = w->w[k], x = P->cell[i];
+        const bool hole = cur[k] < 0;
+        if (hole) b += g_frame_dist[x];
+        for (int d = 0; d < 4; d++) {
+            const int j = P->nb[i][d];
+            bool other;
+            if (j < 0) {
+                if (cell_at(x, d) < 0) continue;            /* the frame */
+                other = P->out[i][d] < 0;
+            } else if (w->pos[j] >= 0) {
+                if (w->pos[j] < k) continue;
+                other = cur[w->pos[j]] < 0;
+            } else
+                other = w->st[j] < 0;
+            b += (hole != other) * HB_SEP;
         }
     }
-    if (!w->stop && empty <= w->best + above) {
-        w->cur[k] = -1;
-        refill_dfs_join(w, k + 1, empty, dead);
-    }
-}
-
-static int window_loose(const Walk *w) {        /* joints of w->cur with an empty side */
-    int n = 0;
-    for (int k = 0; k < w->m; k++) n += loosened(w, k, w->cur[k] < 0);
-    return n;
+    return b;
 }
 
 /* The same with breaks: pieces in order of their mismatches, the cost
@@ -833,12 +821,10 @@ static bool refill(Walk *w, int r, int c, int hh, int ww, int slack) {
         }
     if (!m) return false;
     int16_t old[FL_WIN];
-    int empty0 = 0, brk0 = 0, loose0 = 0;
+    int empty0 = 0, brk0 = 0;
     w->m = m;
-    if (o_join) {
-        for (int k = 0; k < m; k++) w->cur[k] = w->st[w->w[k]];
-        loose0 = window_loose(w);
-    }
+    for (int k = 0; k < m; k++) old[k] = w->st[w->w[k]];
+    const int bias0 = window_bias(w, old);
     for (int k = 0; k < m; k++) {
         const int i = w->w[k];
         old[k] = w->st[i];
@@ -847,7 +833,7 @@ static bool refill(Walk *w, int r, int c, int hh, int ww, int slack) {
         give(w, old[k]);
         w->st[i] = -1;
     }
-    w->ties = 0; w->nodes = 0; w->stop = false;
+    w->ties = 0; w->nodes = 0; w->stop = false; w->bbest = INT_MAX; w->bties = 0;
     if (o_breaks) {
         w->best = empty0 * FL_BRK_COST + brk0 + slack;
         w->room = o_breaks - w->fixed_brk - (w->brk - brk0);
@@ -857,20 +843,12 @@ static bool refill(Walk *w, int r, int c, int hh, int ww, int slack) {
         int e = 0;
         uint64_t T[FL_W];
         for (int k = 0; k < m; k++) if (!domain(w, w->w[k], T)) { dead |= 1u << k; e++; }
-        if (o_join) {
-            w->best = cost_of(empty0, loose0) + slack;
-            refill_dfs_join(w, 0, cost_of(e, 0), dead);
-        } else {
-            w->best = empty0 + slack;
-            if (e <= w->best) refill_dfs(w, 0, e, dead);
-        }
+        w->best = empty0 + slack;
+        if (e <= w->best) refill_dfs(w, 0, e, dead);
     }
     w->total += w->nodes + 1;
     const int16_t *u = w->ties ? w->bs : old;
-    if (o_join) {
-        memcpy(w->cur, u, (size_t)m * sizeof *u);
-        w->loose += window_loose(w) - loose0;
-    }
+    w->bias += window_bias(w, u) - bias0;
     int empty1 = 0, brk1 = 0;
     bool moved = false;
     for (int k = 0; k < m; k++) {
@@ -892,7 +870,7 @@ static bool refill(Walk *w, int r, int c, int hh, int ww, int slack) {
 }
 
 static inline int walk_cost(const Walk *w) {
-    return o_breaks ? w->empty * FL_BRK_COST + w->brk : cost_of(w->empty, w->loose);
+    return o_breaks ? w->empty * FL_BRK_COST + w->brk : w->empty;
 }
 
 /* One window: on a random empty cell mostly, else anywhere in the region. With
@@ -914,9 +892,7 @@ static bool walk_step(Walk *w, int best_cost) {
     }
     if (i < 0) i = (int)below(&w->r, (uint32_t)P->n);
     const int cost = walk_cost(w);
-    int slack = cost < best_cost + (o_join ? FL_BACK * JN_SLACK : FL_BACK) &&
-                below(&w->r, 1000000) < (uint32_t)((o_join ? JN_WORSE : FL_WORSE) * 1e6);
-    if (o_join && slack) slack += (int)below(&w->r, JN_SLACK);
+    const int slack = cost < best_cost + FL_BACK && below(&w->r, 1000000) < (uint32_t)(FL_WORSE * 1e6);
     return refill(w, P->cell[i] / PUZZLE_SIDE - (int)below(&w->r, (uint32_t)s[0]),
                   P->cell[i] % PUZZLE_SIDE - (int)below(&w->r, (uint32_t)s[1]), s[0], s[1], slack);
 }
@@ -1233,7 +1209,7 @@ static void src_try(Src *s, Walk *w, const Clues *q, Clk *ck, double sec, RNG r,
         const int cost = walk_cost(w);
         if (cost < best) best = cost;
         const int brk = w->brk + w->fixed_brk;
-        const int64_t k = cand_key(cost_of(w->empty, w->loose), brk, 0);
+        const int64_t k = cand_key(w->empty, brk, w->bias, 0);
         const Cand *top = s->l.n ? &s->l.c[0] : NULL;
         if (top && k <= key_part(top, 0)) {
             uint64_t *z = &seen[w->hash >> 54];
@@ -1465,7 +1441,7 @@ static void slide_try(Src *s, Slide *S, const Clues *q, Clk *ck, double sec, RNG
         const int slack = S->empty < best + FL_BACK && below(&S->r, 1000000) < (uint32_t)(FL_WORSE * 1e6);
         if (!slide_window(S, k, c0, W, depth, slack)) continue;
         if (S->empty < best) best = S->empty;
-        const int64_t v = cand_key(S->empty, 0, 0);
+        const int64_t v = cand_key(S->empty, 0, 0, 0);
         if (v <= key_part(&s->l.c[0], 0)) {
             uint64_t *z = &seen[S->hash >> 54];
             if (*z != S->hash) { *z = S->hash; cand_make(&c, S->g); cand_add(&s->l, &c); }
@@ -2207,7 +2183,7 @@ static void finish_board(size_t i) {
     if (o_breaks) printf(" breaks=%d->%d", k0.breaks, b->breaks);
     int joined;
     const int groups = hole_groups(b->g, &joined);
-    printf(" groups=%d joined=%d", groups, joined);
+    printf(" groups=%d joined=%d bias=%d", groups, joined, b->bias);
     printf(" close=%d ties=%d tries=%" PRIu64 " swaps=%d", b->close, R->nbest, R->fs.tries, R->nswap);
     if (o_twins) {
         printf(" blocks=%d/%d starts=%" PRIu64 " combos=%.2g twins=%d", R->nfull, R->nblock, R->starts,
@@ -2221,7 +2197,7 @@ static void finish_board(size_t i) {
     g_st.cgain += R->gs.gains;
     g_st.searched++;
     if (tb) {
-        const int64_t x = cand_key(tb->empty, tb->breaks, 0), y = cand_key(b->empty, b->breaks, 0);
+        const int64_t x = cand_key(tb->empty, tb->breaks, 0, 0), y = cand_key(b->empty, b->breaks, 0, 0);
         g_st.twin_win += x < y;
         g_st.twin_tie += x == y;
         if (key_of(tb) < key_of(b)) b = tb;
@@ -2457,9 +2433,9 @@ static void usage(const char *a0) {
         "  --breaks N          allow up to N breaks a board where they place more pieces\n"
         "                      (default 0)\n"
         "  --no_swaps          do not start tries from small core swaps\n"
-        "  --join_holes X      an edge that two empty cells share (or one has on the\n"
-        "                      frame) counts as X empty cells less, 0..0.4: more empty\n"
-        "                      cells, joined (default 0 = off)\n"
+        "  --hole_bias         among boards and refills with the fewest empty cells,\n"
+        "  --no_hole_bias      prefer holes that touch each other, then holes near the\n"
+        "                      frame (default: " HB_DEFAULT_STR ")\n"
         "  --check_columns N   last, lift every group of 1..N whole columns or rows of\n"
         "                      the best board and search all ways to place one more\n"
         "                      piece (default 3, at most 4; 0 = off, the default with\n"
@@ -2518,7 +2494,7 @@ static void print_cmd(const char *a0, const char *seed, const char *in, const ch
     if (o_holes_only) printf(" --holes_only");
     printf(" --copies %d --breaks %d --halo %d", o_copies, o_breaks, o_halo);
     if (!o_swaps) printf(" --no_swaps");
-    if (o_join) printf(" --join_holes %g", o_join / 100.0);
+    if (o_bias != HB_DEFAULT) printf("%s", o_bias ? " --hole_bias" : " --no_hole_bias");
     if (o_slide) {
         printf(" --columns");
         for (int k = 0; k < o_nstarts; k++) printf("%c%d", k ? ',' : ' ', o_starts[k]);
@@ -2615,12 +2591,8 @@ int main(int argc, char **argv) {
         }
         else if (!strcmp(argv[i], "--strip_width") && v)
             o_nstrip = arg_list("--strip_width", argv[++i], 1, SL_MAX_W, o_strip, SL_MAX_W);
-        else if (!strcmp(argv[i], "--join_holes") && v) {
-            char *e;
-            const double x = strtod(argv[++i], &e);
-            if (e == argv[i] || *e || !(x >= 0 && x <= 0.4)) fatal("--join_holes expects 0..0.4, got '%s'", argv[i]);
-            o_join = (int)(100 * x + 0.5);
-        }
+        else if (!strcmp(argv[i], "--hole_bias"))    o_bias = true;
+        else if (!strcmp(argv[i], "--no_hole_bias")) o_bias = false;
         else if (!strcmp(argv[i], "--sides") && v) {
             const char *s = argv[++i];
             o_sides[0] = '\0';
@@ -2672,8 +2644,6 @@ int main(int argc, char **argv) {
     }
     if (o_check < 0) o_check = o_slide ? 0 : 3;
     if (o_slide && o_breaks) fatal("--columns places pieces without breaks: leave --breaks out");
-    if (o_slide && o_join) fatal("--join_holes is for the small windows; with --columns use --sides b,t");
-    if (o_join && o_breaks) fatal("--join_holes places pieces without breaks: leave --breaks out");
     if (o_twins_out && !o_twins) fatal("--twins_out needs the twins (--no_twins given)");
     if (g_nthreads <= 0) g_nthreads = omp_get_max_threads();
     omp_set_num_threads(g_nthreads);
@@ -2681,6 +2651,11 @@ int main(int argc, char **argv) {
     if (o_wall > 0) g_deadline = g_t0 + o_wall;
     load_seed_and_catalog(seed_path);
     build_sides();
+    for (int x = 0; x < NC; x++) {
+        const int r = x / PUZZLE_SIDE, c = x % PUZZLE_SIDE;
+        const int a = r < PUZZLE_SIDE - 1 - r ? r : PUZZLE_SIDE - 1 - r, b = c < PUZZLE_SIDE - 1 - c ? c : PUZZLE_SIDE - 1 - c;
+        g_frame_dist[x] = (uint8_t)(a < b ? a : b);
+    }
     if (o_slide) sl_build();
     read_boards(in_path);
     if (!o_copies) o_copies = o_nodes || !g_nin || (size_t)g_nthreads <= g_nin ? 1 : (int)((size_t)g_nthreads / g_nin);
@@ -2709,7 +2684,7 @@ int main(int argc, char **argv) {
         print_sides();
         printf("\n");
     }
-    if (o_join) printf("[cfg] join_holes=%g\n", o_join / 100.0);
+    printf("[cfg] hole_bias=%s\n", o_bias ? "on" : "off");
     if (o_twins) {
         printf("[cfg] twins: columns=");
         for (int k = 0; k < o_nwidths; k++) printf("%s%d", k ? "," : "", o_widths[k]);
