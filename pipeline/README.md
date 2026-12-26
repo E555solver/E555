@@ -19,6 +19,7 @@ settings here will make far more sense afterwards.
 | `run_halo.sh` | boards to row 12 with the top-right quadrant open (`--backtrack_unlock_right 3,8`), perfect and one-break (`--incomplete_top`), each completed by diver dives; the best few of each round polished a few seconds | hours |
 | `topper_sweep.sh` | one plan of topper passes over a slice of a board file | minutes |
 | `slurm_wrapper.sh` | runs any of the above as a batch job | -- |
+| `slurm_beamer_array.sh` | a Slurm array of 25 beamer loops (4 threads each), compiled on every node: random borders to row 10, `--sideburns 3 --solid` fills, then diver dives and walks (complete boards, `best_dived.csv`) and the reflow (no break, `best_solid.csv`), kept above a score each round | 48 h |
 
 ```bash
 bash pipeline/run_pipeline.sh                       # annealed borders
@@ -778,3 +779,21 @@ sbatch --array=0-9 pipeline/slurm_wrapper.sh \
 Anything passed to `sbatch` overrides the wrapper's own `#SBATCH` defaults. For
 the array case the sweep needs its slice, so give it one in the submit script
 rather than expecting it to read the scheduler's environment itself.
+
+`slurm_beamer_array.sh` is written for Slurm itself: an array whose tasks each
+compile the tools for their own node (`-march=native`, so nodes of different CPU
+generations all work) and loop until the job's time is up. Submit it from a
+folder right inside the checkout; run by hand, it submits itself:
+
+```bash
+mkdir -p runs && cd runs
+bash ../pipeline/slurm_beamer_array.sh                          # 25 tasks, 48 h
+bash ../pipeline/slurm_beamer_array.sh TOTAL_MIN=40 ROUND_MIN=10 POST_MIN=5   # a trial
+```
+
+Every round beams for `ROUND_MIN`, then dives and walks the fills, keeping
+complete boards with `SCORE_KEEP` (463) edges or more, and reflows them, keeping
+boards with no break and `SOLID_KEEP` (247) pieces or more. Each task appends
+them to `slurm_<job>/t<NN>/best_dived.csv` and `best_solid.csv`. The round's own
+files stay in node-local scratch, so only those two files and short logs reach
+the submit folder's quota.
