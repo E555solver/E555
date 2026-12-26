@@ -43,6 +43,21 @@
 #define DV_KICK_SAMPLES  16     /* ...each the least damaging of this many random ones */
 #define DV_T0            3.0    /* walk temperature at the first kick... */
 #define DV_T1            0.3    /* ...cooling geometrically to this at the last */
+/* Solid mode (dv_solid): a board's rank key is pieces * DV_SL_KEY - bias, where
+   bias = DV_SL_SEP per joint between a hole and a placed piece + each hole's
+   distance to the frame (0..7): fewer, joined holes near the frame first. */
+#define DV_SL_KEY        8192   /* > the largest bias, 8 * 480 + 7 * 256 */
+#define DV_SL_SEP        8
+#define DV_SL_MARGIN     2      /* stage 2 and polish for best >= min - this pieces */
+#define DV_SL_TOP        4      /* polish: walks per board, from its best distinct dives */
+#define DV_SL_WALK       1.0    /* window refills per walk, per solid dive of M */
+#define DV_SL_WIN        16     /* cells of a refill window, at most */
+#define DV_SL_CAP        4000   /* nodes of one refill */
+#define DV_SL_TIES       4      /* equal refills seen before choosing (lowest bias) */
+#define DV_SL_NEAR       80     /* % of windows laid on a hole */
+#define DV_SL_WORSE      0.01   /* chance a refill may drop one piece... */
+#define DV_SL_BACK       3      /* ... while within this many of the walk's best */
+#define DV_SL_HALO       2      /* the walks also move placed cells this many steps from a hole */
 
 #define DV_WORDS      ((NUM_PIECES * 4) / 64)
 #define DV_CLASSES    9
@@ -51,6 +66,9 @@
 #define DV_SEED_OPTS  256
 
 static DvParams g_p;
+static bool     g_sl = false;                  /* solid mode: holes instead of breaks */
+static int      g_sl_min = 0;                  /* ... a board is kept with >= this many pieces */
+static uint32_t g_sl_dives = 0;                /* ... M of a solid batch */
 
 /* Gumbel noise in single precision for the dive engine's tie-breaks and
    policies: the same distribution to float resolution (24-bit uniform, tail cut
@@ -77,6 +95,9 @@ static uint8_t  g_dv_spins[NUM_PIECES];        /* distinct orientations, one bit
 static DvMask   g_dv_fit[4][NUM_COLORS_TOTAL]; /* side d (t,r,b,l) has colour c */
 static DvMask   g_dv_base[DV_CLASSES];         /* frame-legal orientations per class */
 static uint16_t g_dv_pclass[NUM_PIECES];       /* classes a piece may occupy */
+static uint8_t  g_dv_fdist[NUM_PIECES];        /* each cell's distance to the frame, 0..7 */
+static const Oriented g_dv_hole = { .piece_id = DV_EMPTY, .rotation = 0xFF,
+                                    .top = 0xFF, .right = 0xFF, .bottom = 0xFF, .left = 0xFF };
 
 static inline int dv_piece_kind(int p) {       /* grey sides: 0 inner, 1 edge, 2 corner */
     return (g_seed_top[p] == 0) + (g_seed_right[p] == 0)
@@ -162,6 +183,9 @@ static inline bool dv_legal(int p, int s, int cls) {
 static void dv_build_static(void) {
     for (int x = 0; x < NUM_PIECES; x++) {
         const int r = x / PUZZLE_SIDE, c = x % PUZZLE_SIDE;
+        const int dr = r < PUZZLE_SIDE - 1 - r ? r : PUZZLE_SIDE - 1 - r;
+        const int dc = c < PUZZLE_SIDE - 1 - c ? c : PUZZLE_SIDE - 1 - c;
+        g_dv_fdist[x] = (uint8_t)(dr < dc ? dr : dc);
         g_dv_clsof[x] = (uint8_t)(((r == 0) ? 1 : (r == PUZZLE_SIDE - 1) ? 2 : 0) * 3
                                 + ((c == 0) ? 1 : (c == PUZZLE_SIDE - 1) ? 2 : 0));
     }
@@ -248,6 +272,29 @@ static int dv_score(const DvBoard *b) {
         if (r < PUZZLE_SIDE - 1 && b->c[x].top != b->c[x + PUZZLE_SIDE].bottom) broken++;
     }
     return DV_EDGES - broken;
+}
+
+/* Solid mode's rank key of a board with holes (it has no break: a solid dive
+   places exact fits only, on a board whose breaks dv_queue lifted). */
+static int dv_sl_key(const DvBoard *b) {
+    int pieces = 0, bias = 0;
+    for (int x = 0; x < NUM_PIECES; x++) {
+        const int r = x / PUZZLE_SIDE, c = x % PUZZLE_SIDE;
+        const bool h = b->c[x].piece_id == DV_EMPTY;
+        if (h) bias += g_dv_fdist[x]; else pieces++;
+        if (c < PUZZLE_SIDE - 1 && h != (b->c[x + 1].piece_id == DV_EMPTY)) bias += DV_SL_SEP;
+        if (r < PUZZLE_SIDE - 1 && h != (b->c[x + PUZZLE_SIDE].piece_id == DV_EMPTY)) bias += DV_SL_SEP;
+    }
+    return pieces * DV_SL_KEY - bias;
+}
+static inline int dv_eval(const DvBoard *b) { return g_sl ? dv_sl_key(b) : dv_score(b); }
+/* The pieces of a solid key; a stock score as it is. */
+static inline int dv_shown(int key) {
+    return g_sl && key >= 0 ? (key + DV_SL_KEY - 1) / DV_SL_KEY : key;
+}
+/* Does a board's best reach the bar, less a margin (S, or solid mode's min)? */
+static inline bool dv_reaches(int key, int margin) {
+    return g_sl ? dv_shown(key) >= g_sl_min - margin : key >= g_p.emit_score - margin;
 }
 
 static uint64_t dv_board_fp(const DvBoard *b) {
@@ -626,6 +673,7 @@ static void dv_dive(DvBoard *b, DvFc *f, const uint8_t *cells, int n, RNG *rng,
             }
         }
         if (sel < 0) {                 /* every cell is stuck: break where narrowest */
+            if (g_sl) return;          /* solid: they stay holes (a domain never grows) */
             int best_n = INT_MAX;
             ties = 0;
             for (int j = pos; j < n; j++) {
@@ -1061,6 +1109,9 @@ typedef struct {
     uint8_t  order;                  /* DvOrder of this copy */
     bool     kept_copy;              /* after dv_run: the copy its board keeps */
     int      inc_score;              /* score of the incumbent it was cut from; -1 = none */
+    int16_t  tag;                    /* DvQueue.solid: written into the id as _s<tag>; 0 = none */
+    struct DvSlPol *slp;             /* solid polish state, while polishing */
+    uint64_t keep[NUM_PIECES / 64];  /* solid mode: clues in place, one bit per cell */
     int      own;                    /* its own best dive or polish; -1 = none yet */
     bool     moved;                  /* best is no longer the incumbent (plateau) */
     uint8_t  inc_pid[NUM_PIECES], inc_rot[NUM_PIECES];
@@ -1080,6 +1131,7 @@ typedef struct {
     int      score;
     uint8_t  seeded;
     int8_t   top_row;
+    int16_t  tag;                    /* _s<tag> in the id; 0 = none */
 } DvKeep;
 
 static DvRoot  *g_dv_q = NULL;       /* this batch's roots */
@@ -1098,6 +1150,7 @@ static bool      g_dv_multi = false; /* the batch has a board queued in copies *
 static size_t    g_dv_last_n = 0;    /* roots of the last batch run */
 static char      g_dv_last_id[256];
 static bool      g_dv_keeping = true;
+static bool      g_dv_last_sl = false; /* the last dv_run batch was solid */
 static bool      g_dv_local = false; /* dv_local_search: walks from the incumbents, no dives */
 
 const char *const dv_order_names[DV_NORDERS] = {
@@ -1119,7 +1172,10 @@ static struct {
     int64_t  inc_gain;
     uint64_t undived;                 /* boards the deadline left without a dive */
     uint64_t hist[DV_EDGES + 1];
-} g_dv_run = { .best = -1, .last_best = -1, .seed_best = -1, .plain_best = -1, .top_min = PUZZLE_SIDE, .top_max = -1 };
+} g_dv_runs[2] = {                   /* [0] stock batches, [1] solid ones */
+    { .best = -1, .last_best = -1, .seed_best = -1, .plain_best = -1, .top_min = PUZZLE_SIDE, .top_max = -1 },
+    { .best = -1, .last_best = -1, .seed_best = -1, .plain_best = -1, .top_min = PUZZLE_SIDE, .top_max = -1 } };
+#define g_dv_run g_dv_runs[g_sl]     /* the current mode's */
 static uint64_t g_dv_last_undived = 0;   /* ... in the last dv_run batch */
 
 void dv_init(const DvParams *p) {
@@ -1132,16 +1188,40 @@ void dv_init(const DvParams *p) {
 void dv_seeding(bool on) { g_p.seed_corners = on; }
 void dv_keeping(bool on) { g_dv_keeping = on; }
 void dv_local_search(bool on) { g_dv_local = on; }
+void dv_set_polish(int rounds) { g_p.polish = rounds; }
 
-uint64_t dv_written(void) { return g_dv_run.written; }
+uint64_t dv_written(void) { return g_dv_runs[0].written + g_dv_runs[1].written; }
 void     dv_set_deadline(double t) { g_p.deadline = t; }
 uint64_t dv_last_undived(void) { return g_dv_last_undived; }
 int      dv_last_best(void) { return g_dv_run.last_best; }
-uint64_t dv_boards(void)  { return g_dv_run.roots; }
+size_t   dv_last_boards(void) { return g_dv_ran ? g_dv_grpn : 0; }
+uint64_t dv_boards(void)  { return g_dv_runs[0].roots; }
 uint64_t dv_score_count(int score) {
-    return score >= 0 && score <= DV_EDGES ? g_dv_run.hist[score] : 0;
+    return score >= 0 && score <= DV_EDGES ? g_dv_runs[0].hist[score] : 0;
 }
-double   dv_seconds(void) { return g_dv_run.t; }
+double   dv_seconds(void) { return g_dv_runs[0].t; }
+uint64_t dv_solid_boards(void) { return g_dv_runs[1].roots; }
+uint64_t dv_solid_count(int pieces) {
+    return pieces >= 0 && pieces <= NUM_PIECES ? g_dv_runs[1].hist[pieces] : 0;
+}
+double   dv_solid_seconds(void) { return g_dv_runs[1].t; }
+
+bool dv_on_clue(int x, uint16_t pid, uint8_t rot) {
+    for (int o = 0; o < 4; o++)
+        for (int k = 0; k < CLUE_N; k++) {
+            const ClueCell *cc = &g_clue[o][k];
+            if (cc->row * PUZZLE_SIDE + cc->col == x && cc->piece == pid && cc->spin == (rot & 3))
+                return true;
+        }
+    return false;
+}
+
+void dv_solid(bool on, int min, uint32_t dives) {
+    g_sl = on;
+    if (!on) return;              /* the summary still names the solid settings */
+    g_sl_min = min;
+    g_sl_dives = dives ? dives : g_p.dives;
+}
 
 static DvRoot *dv_push_root(void) {
     if (g_dv_qn == g_dv_qcap) {
@@ -1316,6 +1396,28 @@ void dv_queue(const uint16_t pid[NUM_PIECES], const uint8_t rot[NUM_PIECES],
               const DvQueue *o) {
     static const DvQueue stock = { 0 };
     if (!o) o = &stock;
+    uint16_t lp[NUM_PIECES];
+    uint8_t  lr[NUM_PIECES];
+    bool keep[NUM_PIECES] = { false };
+    if (g_sl) {                    /* both pieces of every broken joint are lifted, clues in place aside */
+        if (o->inc_pid) fatal("internal error: solid mode takes no incumbent");
+        memcpy(lp, pid, sizeof lp);
+        memcpy(lr, rot, sizeof lr);
+        for (int x = 0; x < NUM_PIECES; x++) keep[x] = pid[x] != DV_EMPTY && dv_on_clue(x, pid[x], rot[x]);
+        for (int x = 0; x < NUM_PIECES; x++) {
+            if (pid[x] == DV_EMPTY) continue;
+            const Oriented *a = &g_dv_or[pid[x]][rot[x] & 3];
+            for (int d = 0; d < 2; d++) {          /* right, up */
+                const int y = g_dv_nbr[x][d];
+                if (y < 0 || pid[y] == DV_EMPTY) continue;
+                const Oriented *b = &g_dv_or[pid[y]][rot[y] & 3];
+                if (dv_side(a, d) == dv_side(b, (d + 2) & 3)) continue;
+                if (!keep[x]) lp[x] = DV_EMPTY;
+                if (!keep[y]) lp[y] = DV_EMPTY;
+            }
+        }
+        pid = lp; rot = lr;
+    }
     if (g_dv_ran) { g_dv_grpn = 0; g_dv_ran = false; g_dv_multi = false; }
     if (o->copies > 1) g_dv_multi = true;
     if (g_dv_grpn == g_dv_grpcap) {
@@ -1361,12 +1463,15 @@ void dv_queue(const uint16_t pid[NUM_PIECES], const uint8_t rot[NUM_PIECES],
         r->order = (uint8_t)(o->norders > 0 ? o->orders[k % (uint32_t)o->norders] % DV_NORDERS
                                             : DV_ORDER_MRV);
         r->inc_score = inc_score;
+        r->tag = g_sl ? 0 : (int16_t)o->solid;
+        for (int x = 0; x < NUM_PIECES; x++)
+            if (keep[x]) r->keep[x >> 6] |= 1ULL << (x & 63);
         if (inc_score >= 0)
             for (int x = 0; x < NUM_PIECES; x++) {
                 r->inc_pid[x] = (uint8_t)o->inc_pid[x];
                 r->inc_rot[x] = (uint8_t)(o->inc_rot[x] & 3);
             }
-        if (k == 0) dv_seed_corners(g_dv_qn - 1);   /* its seeded copies follow it */
+        if (k == 0 && !g_sl) dv_seed_corners(g_dv_qn - 1);   /* its seeded copies follow it */
     }
 }
 
@@ -1386,6 +1491,7 @@ bool dv_fits(const uint16_t pid[NUM_PIECES]) {
         if (pid[x] >= NUM_PIECES || used[pid[x]]) return false;
         used[pid[x]] = true;
     }
+    if (g_sl) return true;         /* solid: an open cell may stay a hole */
     int open[DV_CLASSES] = { 0 }, have[DV_CLASSES] = { 0 };
     int open_edge = 0, have_edge = 0, open_corner = 0, have_corner = 0;
     bool pooled = false;
@@ -1466,7 +1572,7 @@ static void dv_order_key(int order, const uint8_t *cells, int n, float *tpos) {
 
 static void dv_work_root(DvWork *k, const DvRoot *r) {
     for (int x = 0; x < NUM_PIECES; x++) {
-        if (r->base_pid[x] == DV_EMPTY) { k->base.c[x].piece_id = DV_EMPTY; continue; }
+        if (r->base_pid[x] == DV_EMPTY) { k->base.c[x] = g_dv_hole; continue; }
         k->base.c[x] = g_dv_or[r->base_pid[x]][r->base_rot[x]];
     }
     dv_fc_init(&k->proto, &k->base);
@@ -1509,9 +1615,11 @@ static void dv_top_offer(DvTop *t, int s, uint64_t idx, uint64_t fp, const uint8
     memcpy(t->brd[at], brd, sizeof t->brd[at]);
 }
 
+/* A hole (solid mode) is rotation 0xFF: every pid byte names a piece. */
 static void dv_board_bytes(const DvBoard *b, uint8_t *brd) {
     for (int x = 0; x < NUM_PIECES; x++) {
-        brd[x] = (uint8_t)b->c[x].piece_id; brd[NUM_PIECES + x] = b->c[x].rotation;
+        const bool h = b->c[x].piece_id == DV_EMPTY;
+        brd[x] = h ? 0 : (uint8_t)b->c[x].piece_id; brd[NUM_PIECES + x] = h ? 0xFF : b->c[x].rotation;
     }
 }
 
@@ -1711,7 +1819,7 @@ static void dv_job_s1(DvWork *k, uint32_t ri, uint32_t a, uint32_t cnt) {
         RNG rng = rng_for(r->fp, 1u, i, 0u);
         k->b = k->base; dv_fc_reset(&k->f, &k->proto, k->cells, k->ncell);
         dv_dive(&k->b, &k->f, k->cells, k->ncell, &rng, pol, tpos);
-        dv_local_take(&l, k, &k->b, dv_score(&k->b), i, polish);
+        dv_local_take(&l, k, &k->b, dv_eval(&k->b), i, polish);
     }
     dv_merge(ri, &l, polish ? k->top : NULL, stopped);
 }
@@ -1726,11 +1834,12 @@ static void dv_cem(DvS2 *s, int nd) {
     if (ne < 1) ne = 1;
     /* Best score first, then dive order: (480 - score) << 32 | dive. */
     for (int i = 0; i < nd; i++)
-        s->rord[i] = ((uint64_t)(DV_EDGES - s->rsc[i]) << 32) | (uint64_t)i;
+        s->rord[i] = ((uint64_t)((g_sl ? NUM_PIECES * DV_SL_KEY : DV_EDGES) - s->rsc[i]) << 32) | (uint64_t)i;
     qsort(s->rord, (size_t)nd, sizeof *s->rord, dv_cmp_u64);
     for (int e = 0; e < ne; e++) {
         const uint8_t *pl = s->rec + (size_t)(uint32_t)s->rord[e] * s->ncell;
-        for (int j = 0; j < s->ncell; j++) s->E[(size_t)s->pslot[pl[j]] * s->ncell + j]++;
+        for (int j = 0; j < s->ncell; j++)
+            if (!g_sl || pl[j] != 0xFF) s->E[(size_t)pl[j] * s->ncell + j]++;
     }
     for (int i = 0; i < s->nup; i++) {
         const int p = s->up[i];
@@ -1755,6 +1864,7 @@ static void dv_cem(DvS2 *s, int nd) {
 
 static void dv_polish_begin(uint32_t ri);
 static void dv_s2_start(uint32_t ri);
+static void dv_sl_begin(uint32_t ri);
 
 static void dv_s2_free(DvS2 *s) {
     if (!s) return;
@@ -1825,10 +1935,13 @@ static void dv_job_s2(DvWork *k, uint32_t ri, uint32_t a, uint32_t cnt) {
         RNG rng = rng_for(r->fp, 3u + (uint32_t)s->rd, i, 0u);
         k->b = k->base; dv_fc_reset(&k->f, &k->proto, k->cells, k->ncell);
         dv_dive(&k->b, &k->f, k->cells, k->ncell, &rng, &pol, k->ordered ? k->tpos : NULL);
-        const int sc = dv_score(&k->b);
+        const int sc = dv_eval(&k->b);
         s->rsc[i] = sc;
-        uint8_t *pl = s->rec + (size_t)i * k->ncell;
-        for (int j = 0; j < k->ncell; j++) pl[j] = (uint8_t)k->b.c[k->cells[j]].piece_id;
+        uint8_t *pl = s->rec + (size_t)i * k->ncell;     /* each cell's piece slot; 0xFF a hole */
+        for (int j = 0; j < k->ncell; j++) {
+            const int p = k->b.c[k->cells[j]].piece_id;
+            pl[j] = p == DV_EMPTY ? 0xFF : (uint8_t)k->pslot[p];
+        }
         dv_local_take(&l, k, &k->b, sc, s->idx0 + i, polish);
     }
     dv_merge(ri, &l, polish ? k->top : NULL, stopped);
@@ -1846,7 +1959,7 @@ static void dv_job_s2(DvWork *k, uint32_t ri, uint32_t a, uint32_t cnt) {
 static void dv_polish_begin(uint32_t ri) {
     DvRoot *r = &g_dv_q[ri];
     if (!r->top || !r->top->n || r->best < 0 || dv_time_up() ||
-        (!g_dv_local && r->best < g_p.emit_score - DV_POLISH_MARGIN))
+        (!g_dv_local && !dv_reaches(r->best, g_sl ? DV_SL_MARGIN : DV_POLISH_MARGIN)))
         return;
     DvTop *t = r->top;
     for (int a = 1; a < t->n; a++)                 /* insertion sort by key */
@@ -1858,6 +1971,7 @@ static void dv_polish_begin(uint32_t ri) {
             memcpy(tmp, t->brd[b], sizeof tmp); memcpy(t->brd[b], t->brd[b-1], sizeof tmp);
             memcpy(t->brd[b-1], tmp, sizeof tmp);
         }
+    if (g_sl) { dv_sl_begin(ri); return; }
     DvPol *pl = dv_pol_new();
     for (int x = 0; x < NUM_PIECES; x++)
         if (r->base_pid[x] == DV_EMPTY) pl->cells[pl->nc++] = (uint8_t)x;
@@ -2031,6 +2145,228 @@ static void dv_polish_end(uint32_t ri) {
     r->pol = NULL;
 }
 
+/* -- Solid polish: walks of exact window refills ------------------------------- */
+
+/* A walk over a board with holes: a window of the board's open region (a small
+   rectangle, mostly laid on a hole) is lifted and refilled by an exact search
+   for the most pieces with every edge matched, the lowest hole bias among the
+   first DV_SL_TIES equal refills (equal bias at random); now and then one piece
+   fewer is allowed. The walk keeps its best board by the solid key. */
+typedef struct DvSlPol {
+    int     n;                          /* walks */
+    int     key[DV_SL_TOP];
+    uint8_t brd[DV_SL_TOP][2 * NUM_PIECES];
+} DvSlPol;
+
+typedef struct {
+    DvBoard  b;
+    DvMask   un;                        /* unused orientations */
+    bool     open[NUM_PIECES];
+    uint8_t  w[DV_SL_WIN];
+    int8_t   wpos[NUM_PIECES];
+    int16_t  cur[DV_SL_WIN], bs[DV_SL_WIN];   /* orientation bit per window cell; -1 = hole */
+    int      m, bestf, ties, bbias, bties;
+    uint32_t nodes;
+    bool     stop, found;
+    RNG      r;
+} DvSlWalk;
+
+static void dv_sl_leaf(DvSlWalk *w, int filled) {
+    if (filled > w->bestf) { w->bestf = filled; w->ties = 0; w->bbias = INT_MAX; w->bties = 0; }
+    w->ties++;
+    int bias = 0;
+    for (int k = 0; k < w->m; k++) {
+        const int x = w->w[k];
+        const bool h = w->cur[k] < 0;
+        if (h) bias += g_dv_fdist[x];
+        for (int d = 0; d < 4; d++) {
+            const int y = g_dv_nbr[x][d];
+            if (y < 0 || (w->wpos[y] >= 0 && w->wpos[y] < k)) continue;
+            bias += (h != (w->b.c[y].piece_id == DV_EMPTY)) * DV_SL_SEP;
+        }
+    }
+    if (bias < w->bbias) { w->bbias = bias; w->bties = 0; }
+    if (bias == w->bbias && rng_uniform(&w->r, (uint32_t)++w->bties) == 0) {
+        memcpy(w->bs, w->cur, (size_t)w->m * sizeof *w->bs);
+        w->found = true;
+    }
+    if (w->ties >= DV_SL_TIES) w->stop = true;
+}
+
+static void dv_sl_dfs(DvSlWalk *w, int k, int filled) {
+    if (w->stop) return;
+    if (++w->nodes > DV_SL_CAP) { w->stop = true; return; }
+    if (filled + (w->m - k) < w->bestf) return;
+    if (k == w->m) { dv_sl_leaf(w, filled); return; }
+    const int x = w->w[k];
+    DvMask D = g_dv_base[dv_cls(x)];
+    dv_and(&D, &w->un);
+    for (int d = 0; d < 4; d++) {
+        const int y = g_dv_nbr[x][d];
+        if (y >= 0 && w->b.c[y].piece_id != DV_EMPTY)
+            dv_and(&D, &g_dv_fit[d][dv_side(&w->b.c[y], (d + 2) & 3)]);
+    }
+    const int w0 = (int)rng_uniform(&w->r, DV_WORDS);
+    for (int t = 0; t < DV_WORDS && !w->stop; t++) {
+        const int wi = (w0 + t) % DV_WORDS;
+        uint64_t v = D.w[wi];
+        while (v && !w->stop) {
+            const int bit = wi * 64 + __builtin_ctzll(v);
+            v &= v - 1;
+            const int p = bit >> 2;
+            w->b.c[x] = g_dv_or[p][bit & 3];
+            w->un.w[(p * 4) >> 6] &= ~(0xFULL << ((p * 4) & 63));
+            w->cur[k] = (int16_t)bit;
+            dv_sl_dfs(w, k + 1, filled + 1);
+            w->un.w[(p * 4) >> 6] |= (uint64_t)g_dv_spins[p] << ((p * 4) & 63);
+            w->b.c[x] = g_dv_hole;
+        }
+    }
+    w->cur[k] = -1;
+    dv_sl_dfs(w, k + 1, filled);
+}
+
+/* One refill of a window around region cell at; slack allows one piece fewer. */
+static void dv_sl_refill(DvSlWalk *w, int at, bool slack) {
+    static const int8_t shape[5][2] = { {2,3}, {3,2}, {3,3}, {2,4}, {4,2} };
+    const int8_t *sh = shape[rng_uniform(&w->r, 5)];
+    const int hh = sh[0], ww = sh[1];
+    const int r0 = at / PUZZLE_SIDE - (int)rng_uniform(&w->r, (uint32_t)hh);
+    const int c0 = at % PUZZLE_SIDE - (int)rng_uniform(&w->r, (uint32_t)ww);
+    const uint32_t ord = rng_uniform(&w->r, 4);
+    const int na = ord & 1 ? ww : hh, nb = ord & 1 ? hh : ww;
+    int m = 0, filled0 = 0;
+    int16_t old[DV_SL_WIN];
+    for (int a = 0; a < na; a++)
+        for (int b = 0; b < nb; b++) {
+            int y = r0 + (ord & 1 ? b : a), c = c0 + (ord & 1 ? a : b);
+            if (ord & 2) { y = 2 * r0 + hh - 1 - y; c = 2 * c0 + ww - 1 - c; }
+            if (y < 0 || c < 0 || y >= PUZZLE_SIDE || c >= PUZZLE_SIDE) continue;
+            const int x = y * PUZZLE_SIDE + c;
+            if (!w->open[x]) continue;
+            w->wpos[x] = (int8_t)m;
+            w->w[m] = (uint8_t)x;
+            const Oriented *o = &w->b.c[x];
+            old[m] = o->piece_id == DV_EMPTY ? -1 : (int16_t)(o->piece_id * 4 + o->rotation);
+            m++;
+        }
+    if (!m) return;
+    for (int k = 0; k < m; k++) {               /* lift the window */
+        if (old[k] < 0) continue;
+        const int p = old[k] >> 2;
+        filled0++;
+        w->un.w[(p * 4) >> 6] |= (uint64_t)g_dv_spins[p] << ((p * 4) & 63);
+        w->b.c[w->w[k]] = g_dv_hole;
+    }
+    w->m = m; w->bestf = filled0 - (slack ? 1 : 0);
+    w->ties = 0; w->bbias = INT_MAX; w->bties = 0; w->nodes = 0; w->stop = false; w->found = false;
+    dv_sl_dfs(w, 0, 0);
+    const int16_t *u = w->found ? w->bs : old;
+    for (int k = 0; k < m; k++) {
+        const int x = w->w[k];
+        w->wpos[x] = -1;
+        if (u[k] < 0) continue;
+        const int p = u[k] >> 2;
+        w->b.c[x] = g_dv_or[p][u[k] & 3];
+        w->un.w[(p * 4) >> 6] &= ~(0xFULL << ((p * 4) & 63));
+    }
+}
+
+static void dv_sl_job(uint32_t ri, uint32_t c) {
+    DvRoot *r = &g_dv_q[ri];
+    DvSlPol *sp = r->slp;
+    DvSlWalk *w = xmalloc(sizeof *w);
+    const uint8_t *d = r->top->brd[c];
+    bool used[NUM_PIECES] = { false };
+    /* The region: the open cells and, DV_SL_HALO steps around them, placed cells
+       that are not kept. */
+    int8_t dist[NUM_PIECES];
+    uint8_t q[NUM_PIECES];
+    int qh = 0, qt = 0;
+    for (int x = 0; x < NUM_PIECES; x++) {
+        dist[x] = r->base_pid[x] == DV_EMPTY ? 0 : -1;
+        if (!dist[x]) q[qt++] = (uint8_t)x;
+    }
+    while (qh < qt) {
+        const int x = q[qh++];
+        if (dist[x] >= DV_SL_HALO) continue;
+        for (int e = 0; e < 4; e++) {
+            const int y = g_dv_nbr[x][e];
+            if (y >= 0 && dist[y] < 0) { dist[y] = (int8_t)(dist[x] + 1); q[qt++] = (uint8_t)y; }
+        }
+    }
+    for (int x = 0; x < NUM_PIECES; x++) {
+        w->open[x] = dist[x] >= 0 && !(r->keep[x >> 6] >> (x & 63) & 1u);
+        w->wpos[x] = -1;
+        if (d[NUM_PIECES + x] == 0xFF) { w->b.c[x] = g_dv_hole; continue; }
+        w->b.c[x] = g_dv_or[d[x]][d[NUM_PIECES + x]];
+        used[d[x]] = true;
+    }
+    memset(&w->un, 0, sizeof w->un);
+    for (int p = 0; p < NUM_PIECES; p++)
+        if (!used[p]) w->un.w[(p * 4) >> 6] |= (uint64_t)g_dv_spins[p] << ((p * 4) & 63);
+    uint8_t reg[NUM_PIECES];
+    int nreg = 0;
+    for (int x = 0; x < NUM_PIECES; x++) if (w->open[x]) reg[nreg++] = (uint8_t)x;
+    w->r = rng_for(r->fp, 0x5011Du, c, 0u);
+    int key = dv_sl_key(&w->b), best = key;
+    memcpy(sp->brd[c], d, sizeof sp->brd[c]);
+    const uint32_t M = g_sl_dives;
+    const uint32_t steps = (uint32_t)(M * DV_SL_WALK + 0.5);
+    for (uint32_t t = 0; t < steps && nreg; t++) {
+        if ((t & 31u) == 0 && dv_time_up()) break;
+        int at = -1;
+        if ((int)rng_uniform(&w->r, 100) < DV_SL_NEAR) {
+            int nh = 0;
+            for (int j = 0; j < nreg; j++) nh += w->b.c[reg[j]].piece_id == DV_EMPTY;
+            if (nh) {
+                int k = (int)rng_uniform(&w->r, (uint32_t)nh);
+                for (int j = 0; j < nreg; j++)
+                    if (w->b.c[reg[j]].piece_id == DV_EMPTY && k-- == 0) { at = reg[j]; break; }
+            }
+        }
+        if (at < 0) at = reg[rng_uniform(&w->r, (uint32_t)nreg)];
+        const bool slack = dv_shown(key) > dv_shown(best) - DV_SL_BACK &&
+                           rng_uniform(&w->r, 1000000) < (uint32_t)(DV_SL_WORSE * 1e6);
+        dv_sl_refill(w, at, slack);
+        key = dv_sl_key(&w->b);
+        if (key > best) { best = key; dv_board_bytes(&w->b, sp->brd[c]); }
+    }
+    sp->key[c] = best;
+    free(w);
+    if (!dv_step_done(r)) return;
+    /* The last walk: the best of them (the first on a tie) against the board's best. */
+    int bc = 0;
+    for (int j = 1; j < sp->n; j++) if (sp->key[j] > sp->key[bc]) bc = j;
+    omp_set_lock(&g_dv_lock[ri]);
+    if (sp->key[bc] > r->best) {
+        const int gain = dv_shown(sp->key[bc]) - dv_shown(r->best);
+        if (gain > 0) {
+            #pragma omp atomic
+            g_dv_pgain += (uint64_t)gain;
+            #pragma omp atomic
+            g_dv_proots++;
+        }
+        r->best = sp->key[bc];
+        memcpy(r->best_pid, sp->brd[bc], NUM_PIECES);
+        memcpy(r->best_rot, sp->brd[bc] + NUM_PIECES, NUM_PIECES);
+        if (sp->key[bc] > r->own) r->own = sp->key[bc];
+    }
+    omp_unset_lock(&g_dv_lock[ri]);
+    free(sp);
+    r->slp = NULL;
+}
+
+/* Walk from the board's DV_SL_TOP best distinct dives (r->top, in key order). */
+static void dv_sl_begin(uint32_t ri) {
+    DvRoot *r = &g_dv_q[ri];
+    DvSlPol *sp = xmalloc(sizeof *sp);
+    sp->n = r->top->n < DV_SL_TOP ? r->top->n : DV_SL_TOP;
+    r->slp = sp;
+    r->pending = sp->n;
+    for (int c = 0; c < sp->n; c++) dv_push(DV_JOB_P0, ri, (uint32_t)c, 0);
+}
+
 /* -- Incumbents ------------------------------------------------------------------ */
 
 /* The prior of a root cut from an incumbent: w(p, x) = +prior where the
@@ -2062,8 +2398,11 @@ int dv_result(size_t i, uint16_t pid[NUM_PIECES], uint8_t rot[NUM_PIECES]) {
     if (i >= g_dv_grpn) return -1;
     const DvRoot *r = &g_dv_q[g_dv_grp_keep[i]];
     if (r->best < 0) return -1;
-    for (int x = 0; x < NUM_PIECES; x++) { pid[x] = r->best_pid[x]; rot[x] = r->best_rot[x]; }
-    return r->best;
+    for (int x = 0; x < NUM_PIECES; x++) {
+        const bool h = r->best_rot[x] == 0xFF;
+        pid[x] = h ? DV_EMPTY : r->best_pid[x]; rot[x] = h ? 0 : r->best_rot[x];
+    }
+    return g_dv_last_sl ? (r->best + DV_SL_KEY - 1) / DV_SL_KEY : r->best;
 }
 
 /* -- The scheduler ------------------------------------------------------------- */
@@ -2072,7 +2411,7 @@ static void dv_exec(DvWork *k, const DvJob *j) {
     switch (j->kind) {
         case DV_JOB_S1: dv_job_s1(k, j->root, j->a, j->b); break;
         case DV_JOB_S2: dv_job_s2(k, j->root, j->a, j->b); break;
-        case DV_JOB_P0: dv_job_p0(j->root, j->a); break;
+        case DV_JOB_P0: if (g_sl) dv_sl_job(j->root, j->a); else dv_job_p0(j->root, j->a); break;
         default:        dv_job_p1(j->root, j->a); break;
     }
     const double dt = omp_get_wtime() - t0;
@@ -2123,7 +2462,7 @@ uint64_t dv_keep_last(void) {
     uint32_t cfg = 0;
     for (size_t i = 0; i < g_dv_last_n; i++) {
         const DvRoot *r = &q[i];
-        if (!r->kept_copy || r->best < 0 || r->best < g_p.emit_score) continue;
+        if (!r->kept_copy || r->best < 0 || !dv_reaches(r->best, 0)) continue;
         if (!cfg_named) {
             if (g_dv_ncfg == g_dv_cfgcap) {
                 g_dv_cfgcap = g_dv_cfgcap ? g_dv_cfgcap * 2 : 64;
@@ -2149,6 +2488,7 @@ uint64_t dv_keep_last(void) {
         kp->fp = h ? h : 1;
         kp->seq = r->seq; kp->cfg = cfg; kp->score = r->best; kp->seeded = r->seeded;
         kp->top_row = r->top_row;
+        kp->tag = g_sl ? (int16_t)dv_shown(r->best) : r->tag;
         kept++;
     }
     g_dv_run.kept += kept;
@@ -2162,7 +2502,7 @@ void dv_run(const char *id) {
     if (!n) return;
     const double t0 = omp_get_wtime();
     const int nt = g_p.threads > 0 ? g_p.threads : omp_get_max_threads();
-    const bool polish = g_p.polish >= 0;
+    const bool polish = g_sl || g_p.polish >= 0;      /* solid mode always polishes */
     DvRoot *q = g_dv_q;
 
     if (!g_js.cap) omp_init_lock(&g_js.lock);
@@ -2183,7 +2523,7 @@ void dv_run(const char *id) {
     }
     const bool priors = g_p.prior > 0.0f || g_p.nogo > 0.0f;
     for (size_t i = 0; i < n; i++) {
-        q[i].top = NULL; q[i].s2 = NULL; q[i].pol = NULL; q[i].w0 = NULL;
+        q[i].top = NULL; q[i].s2 = NULL; q[i].pol = NULL; q[i].w0 = NULL; q[i].slp = NULL;
         q[i].pending = 0; q[i].stopped = false; q[i].best = -1; q[i].best_idx = 0;
         q[i].dives = 0; q[i].own = -1; q[i].moved = false;
         if (polish) q[i].top = dv_top_new();
@@ -2205,12 +2545,13 @@ void dv_run(const char *id) {
             }
         }
     }
-    uint32_t n1 = (uint32_t)(g_p.dives * DV_S1_SHARE + 0.5);
+    const uint32_t M = g_sl ? g_sl_dives : g_p.dives;
+    uint32_t n1 = (uint32_t)(M * DV_S1_SHARE + 0.5);
     if (n1 < 1) n1 = 1;
-    if (n1 > g_p.dives) n1 = g_p.dives;
+    if (n1 > M) n1 = M;
     if (g_dv_local) n1 = 0;                          /* no dives: polish the incumbents */
     g_dv_n1 = n1;
-    g_dv_n2 = g_dv_local ? 0 : g_p.dives - n1;
+    g_dv_n2 = g_dv_local ? 0 : M - n1;
     memset(g_dv_jt, 0, sizeof g_dv_jt);
     g_dv_pgain = g_dv_proots = 0;
 
@@ -2239,7 +2580,7 @@ void dv_run(const char *id) {
     size_t n_s2 = 0, n_scored = 0;
     size_t *sel = xmalloc(n * sizeof *sel);
     for (size_t i = 0; i < n; i++) {
-        q[i].stage2 = q[i].best >= 0 && n2 > 0 && q[i].best >= g_p.emit_score - DV_S2_MARGIN;
+        q[i].stage2 = q[i].best >= 0 && n2 > 0 && dv_reaches(q[i].best, g_sl ? DV_SL_MARGIN : DV_S2_MARGIN);
         n_scored += q[i].best >= 0;
         if (q[i].stage2) n_s2++;
     }
@@ -2318,6 +2659,7 @@ void dv_run(const char *id) {
     g_dv_last_undived = undived;
     g_dv_run.undived += undived;
     g_dv_last_n = n;
+    g_dv_last_sl = g_sl;
     snprintf(g_dv_last_id, sizeof g_dv_last_id, "%s", id);
     g_dv_ran = true;
     const uint64_t kept = g_dv_keeping ? dv_keep_last() : 0;
@@ -2345,13 +2687,14 @@ void dv_run(const char *id) {
     const double dt = omp_get_wtime() - t0;
     g_dv_run.roots += n; g_dv_run.stage2 += n_s2; g_dv_run.dives += dives;
     g_dv_run.t += dt;
-    if (best > g_dv_run.best) g_dv_run.best = best;
-    g_dv_run.last_best = best;
+    if (dv_shown(best) > g_dv_run.best) g_dv_run.best = dv_shown(best);
+    g_dv_run.last_best = dv_shown(best);
     if (g_verbose) {
         printf("[dive] %s boards=%zu stage1_best=%d median=%d stage2=%zu best=%d "
                "kept>=%d:%" PRIu64 " dives=%" PRIu64 " t=%.2fs (stage 1 %.2fs, "
                "stage 2 + polish %.2fs; cpu %.0f%%)",
-               id, n, s1_best, median, n_s2, best, g_p.emit_score, kept, dives, dt,
+               id, n, dv_shown(s1_best), dv_shown(median), n_s2, dv_shown(best),
+               g_sl ? g_sl_min : g_p.emit_score, kept, dives, dt,
                d_s1, d_s2, 100.0 * (u_s1 + u_s2) / ((d_s1 + d_s2) * nt + 1e-9));
         if (c_seeded)
             printf(" seeded=%" PRIu64 " (seeded beats plain on %" PRIu64 " of %" PRIu64 " boards)",
@@ -2437,7 +2780,7 @@ void dv_flush_max(FILE *fp, int64_t max) {
     char *line = xmalloc(4096);
     for (size_t i = 0; i < g_dv_kn; i++) {
         const DvKeep *kp = &g_dv_keep[i];
-        if (g_p.max_written && g_dv_run.written >= g_p.max_written) break;
+        if (g_p.max_written && dv_written() >= g_p.max_written) break;
         if (max >= 0 && n >= (uint64_t)max) break;
         size_t h = (size_t)kp->fp & (hsz - 1);
         bool dup = false;
@@ -2446,19 +2789,22 @@ void dv_flush_max(FILE *fp, int64_t max) {
         hs[h] = kp->fp;
         uint32_t pos[NUM_PIECES], rot[NUM_PIECES];
         for (int p = 0; p < NUM_PIECES; p++) { pos[p] = 999; rot[p] = 0; }
-        for (int x = 0; x < NUM_PIECES; x++) { pos[kp->pid[x]] = (uint32_t)x; rot[kp->pid[x]] = kp->rot[x]; }
+        for (int x = 0; x < NUM_PIECES; x++)
+            if (kp->rot[x] != 0xFF) { pos[kp->pid[x]] = (uint32_t)x; rot[kp->pid[x]] = kp->rot[x]; }
         char *p = line;
         for (int j = 0; j < NUM_PIECES; j++) { *p++ = ','; *p++ = ' '; p = dv_u32a(p, pos[j]); }
         for (int j = 0; j < NUM_PIECES; j++) { *p++ = ','; *p++ = ' '; p = dv_u32a(p, rot[j]); }
         *p++ = '\n';
-        fprintf(fp, "%s, %d", g_dv_cfg[kp->cfg], kp->score);
+        const int shown = dv_shown(kp->score);
+        if (kp->tag > 0) fprintf(fp, "%s_s%d, %d", g_dv_cfg[kp->cfg], kp->tag, shown);
+        else             fprintf(fp, "%s, %d", g_dv_cfg[kp->cfg], shown);
         fwrite(line, 1, (size_t)(p - line), fp);
         g_dv_run.written++; n++;
-        g_dv_run.hist[kp->score]++;
-        if (g_dv_row_hook) g_dv_row_hook(kp->score);
+        g_dv_run.hist[shown]++;
+        if (g_dv_row_hook) g_dv_row_hook(shown);
         if (kp->top_row < g_dv_run.top_min) g_dv_run.top_min = kp->top_row;
         if (kp->top_row > g_dv_run.top_max) g_dv_run.top_max = kp->top_row;
-        dv_break_places(kp);
+        if (!g_sl) dv_break_places(kp);
     }
     free(line); free(hs);
     for (size_t c = 0; c < g_dv_ncfg; c++) free(g_dv_cfg[c]);
@@ -2468,7 +2814,31 @@ void dv_flush_max(FILE *fp, int64_t max) {
 }
 
 void dv_print_summary(double wall_total) {
-    if (!g_dv_run.roots) return;
+    const bool sl = g_sl;
+    g_sl = true;
+    if (g_dv_run.roots) {
+        printf("[sum] solid dives: M=%u boards=%" PRIu64 " stage2=%" PRIu64 " dives=%" PRIu64
+               " (%.0f dives/s) best=%d pieces kept>=%d:%" PRIu64 " written=%" PRIu64
+               " duplicates=%" PRIu64 " time=%.1fs\n",
+               g_sl_dives, g_dv_run.roots, g_dv_run.stage2, g_dv_run.dives,
+               g_dv_run.t > 0 ? (double)g_dv_run.dives / g_dv_run.t : 0.0,
+               g_dv_run.best, g_sl_min, g_dv_run.kept, g_dv_run.written, g_dv_run.dup, g_dv_run.t);
+        if (g_dv_run.undived)
+            printf("[sum] solid dives: %" PRIu64 " board(s) left without a dive when time ran out\n",
+                   g_dv_run.undived);
+        printf("[sum] solid polish: %" PRIu64 " board(s) improved, +%" PRIu64 " pieces in all "
+               "(%d walks of %.0f window refills per board)\n", g_dv_run.pol_roots,
+               g_dv_run.pol_gain, DV_SL_TOP, g_sl_dives * DV_SL_WALK);
+        if (g_dv_run.written) {
+            printf("[sum] solid pieces written:");
+            int shown = 0;
+            for (int k = NUM_PIECES; k >= 0 && shown < 16; k--)
+                if (g_dv_run.hist[k]) { printf("  %d:%" PRIu64, k, g_dv_run.hist[k]); shown++; }
+            printf("\n");
+        }
+    }
+    g_sl = false;
+    if (!g_dv_run.roots) { g_sl = sl; fflush(stdout); return; }
     printf("[sum] end dives: M=%u boards=%" PRIu64 " stage2=%" PRIu64 " dives=%" PRIu64
            " (%.0f dives/s) best=%d kept>=%d:%" PRIu64 " written=%" PRIu64
            " duplicates=%" PRIu64 " time=%.1fs\n",
@@ -2542,4 +2912,5 @@ void dv_print_summary(double wall_total) {
     if (!shown) printf("  none");
     printf("\n");
     fflush(stdout);
+    g_sl = sl;
 }

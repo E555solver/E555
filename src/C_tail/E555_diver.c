@@ -62,7 +62,7 @@
  * Every dive's random stream is keyed by its board and --rng_seed, so output
  * does not depend on --threads or on where a batch starts.
  *
- * REOPEN. A complete board is skipped, unless --reopen names cells to lift
+ * REOPEN. A complete board is skipped (not under --solid), unless --reopen names cells to lift
  * from it: the band of rows (or columns) holding its damage (auto), a fixed
  * band, or a mask. The lifted board is dived with the complete one as its
  * incumbent, so the board written is the incumbent itself unless a dive beats
@@ -83,6 +83,16 @@
  * every kick-and-polish walk from it. So the walks reach the pieces a re-dive
  * leaves alone -- the whole board under all -- and the board written is never
  * worse. Clue pieces on their clue cells stay, as under --reopen.
+ *
+ * SOLID. --solid [M] ranks by pieces with no break instead of edges: both
+ * pieces of every broken joint are lifted (a clue in place stays), each board
+ * gets M dives that leave a cell empty where nothing fits exactly, and its 4
+ * best are walked by exact window refills (E555_dive.h, dv_solid). The fills
+ * with >= --solid_min pieces are written, score = pieces. With --end_dive given
+ * too, those fills are dived instead (their pieces stay, the holes take breaks),
+ * then, with --end_polish R, walked over the whole board from the dived board,
+ * R kicks, never worse; one row each, by edges, its id tagged _s<pieces>. The
+ * beamer's --solid is this chain, run on each configuration's boards.
  *
  * SCOPE. The diver finishes boards for score; its search is the beamer's
  * zero-break trajectory and nothing else. Break-tolerant, reordered or
@@ -113,6 +123,7 @@
 #define DR_AUTO_CAP       5        /* ... and at most this deep before the extra rows */
 #define DR_MAX_SPECS      16       /* --reopen A --reopen B ...: round r reopens spec r mod n */
 #define DR_LS_KICKS       10000    /* --local_search: --end_polish when not given */
+#define DR_SOLID_DEFAULT  2000     /* bare --solid: solid dives per board */
 
 /* One --reopen spec: the auto band, a side's band, or a set of cells. */
 typedef struct {
@@ -132,6 +143,9 @@ static int         g_polish       = -1;      /* --end_polish R; -1 = off */
 static int         g_polish_top   = 64;      /* --polish_top K */
 static int         g_emit         = DR_S_DEFAULT;
 static int         g_seeds        = 0;       /* --corner_seeds N; 0 = off */
+static uint32_t    g_solid        = 0;       /* --solid [M]: solid dives per board; 0 = off */
+static int         g_solid_min    = 0;       /* --solid_min K */
+static bool        g_chain        = false;   /* --solid with --end_dive: then dive the fills */
 static uint64_t    g_rng          = DR_SEED_DEFAULT;
 static double      g_wall         = 0.0;     /* --wall_time S; 0 = none */
 static uint64_t    g_max_written  = 0;       /* --max_emitted N; 0 = none */
@@ -903,6 +917,79 @@ static void dr_queue(const size_t *idx, size_t n, bool seed, uint64_t salt) {
     }
 }
 
+/* --solid: the most pieces with no break on boards idx[0..n) (solid dives, the
+   breaks lifted), written as they are -- or, with --end_dive, the fills with
+   >= --solid_min pieces dived and written instead (one board each); with
+   --end_polish R the dived boards are then walked over the whole board (as
+   --local_search all, R kicks), never ending worse. */
+static void dr_solid(const size_t *idx, size_t n) {
+    dv_solid(true, g_solid_min, g_solid);
+    dv_keeping(!g_chain);
+    for (size_t i = 0; i < n; i++) {
+        const DrBoard *b = &g_batch.b[idx[i]];
+        DvQueue o = { .copies = g_copies, .orders = g_orders, .norders = g_norders };
+        dv_queue(b->pid, b->rot, &o);
+    }
+    dv_run(g_batch.id);
+    if (!g_chain) dv_flush(g_out);
+    dv_solid(false, 0, 0);
+    dv_keeping(true);
+    if (g_chain && !g_stop) {
+        uint16_t (*pid)[NUM_PIECES] = xmalloc(n * sizeof *pid);
+        uint8_t  (*rot)[NUM_PIECES] = xmalloc(n * sizeof *rot);
+        int *k = xmalloc(n * sizeof *k);
+        for (size_t i = 0; i < n; i++) k[i] = dv_result(i, pid[i], rot[i]);
+        size_t m = 0;
+        for (size_t i = 0; i < n; i++) {
+            if (k[i] < 0 || k[i] < g_solid_min) continue;
+            DvQueue o = { .copies = g_copies, .orders = g_orders, .norders = g_norders, .solid = k[i] };
+            dv_queue(pid[i], rot[i], &o);
+            m++;
+        }
+        if (g_verbose) {
+            printf("[solid] %s: %zu of %zu board(s) with >= %d solid pieces, dived\n",
+                   g_batch.id, m, n, g_solid_min);
+            fflush(stdout);
+        }
+        if (m && g_polish < 0) {
+            dv_seeding(false);
+            dv_run(g_batch.id);
+            dv_flush(g_out);
+        } else if (m && !g_stop) {
+            dv_seeding(false);
+            dv_set_polish(-1);
+            dv_keeping(false);
+            dv_run(g_batch.id);
+            uint16_t (*ip)[NUM_PIECES] = xmalloc(m * sizeof *ip);
+            uint8_t  (*ir)[NUM_PIECES] = xmalloc(m * sizeof *ir);
+            int *ik = xmalloc(m * sizeof *ik);
+            for (size_t i = 0; i < m; i++)
+                if (dv_result(i, ip[i], ir[i]) < 0) fatal("internal error: a solid fill was not dived");
+            for (size_t i = 0, j = 0; i < n; i++)
+                if (k[i] >= 0 && k[i] >= g_solid_min) ik[j++] = k[i];
+            dv_set_polish(g_polish);
+            dv_local_search(true);
+            dv_keeping(true);
+            for (size_t i = 0; i < m; i++) {
+                uint16_t lp[NUM_PIECES];
+                uint8_t  lr[NUM_PIECES];
+                for (int x = 0; x < NUM_PIECES; x++) {
+                    const bool clue = dv_on_clue(x, ip[i][x], ir[i][x]);
+                    lp[x] = clue ? ip[i][x] : DV_EMPTY;
+                    lr[x] = clue ? ir[i][x] : 0;
+                }
+                DvQueue o = { .inc_pid = ip[i], .inc_rot = ir[i], .solid = ik[i] };
+                dv_queue(lp, lr, &o);
+            }
+            dv_run(g_batch.id);
+            dv_flush(g_out);
+            dv_local_search(false);
+            free(ip); free(ir); free(ik);
+        }
+        free(pid); free(rot); free(k);
+    }
+}
+
 /* Dive boards idx[0..n) of the batch under one frame, and write the result:
    first the boards dived as they came, then the reopened ones, round after
    round, each round re-cutting every board from its best so far. */
@@ -923,7 +1010,8 @@ static void dr_run(const size_t *idx, size_t n, bool by_side, bool seed) {
         printf("\n");
         fflush(stdout);
     }
-    if (np) {
+    if (np && g_solid) dr_solid(plain, np);
+    else if (np) {
         dr_queue(plain, np, seed, 0);
         dv_run(g_batch.id);
         dv_flush(g_out);
@@ -1145,15 +1233,26 @@ static void usage(const char *prog) {
         "                      top-left border closes exactly over the most whole columns,\n"
         "                      and place that closure on row 15 (0 = off; default on)\n"
         "  --end_dive 0        write the prepared boards (score = matched edges) without diving\n"
+        "\nThe most pieces with no break:\n"
+        "  --solid [M]         M solid dives per board (default %d): exact fits only, a cell\n"
+        "                      left without one stays empty (999); both pieces of every broken\n"
+        "                      joint are lifted first (a clue in place stays). Ranked by pieces,\n"
+        "                      then holes joined and near the frame. Writes the boards with\n"
+        "                      >= --solid_min pieces (score = pieces, id _s<pieces>); with\n"
+        "                      --end_dive their fills are dived instead and written at\n"
+        "                      --emit_score (score = edges, id _s<pieces>). Not with --reopen\n"
+        "  --solid_min K       write (or dive) a board with >= K solid pieces (default 0)\n"
         "\n"
         "  --print_cmd         echo the full command line\n"
         "  --verbose           one line per batch\n\n",
-        DR_M_DEFAULT, DR_S_DEFAULT, DR_SEED_DEFAULT, DR_LS_KICKS, (unsigned long long)DR_BT_NODES);
+        DR_M_DEFAULT, DR_S_DEFAULT, DR_SEED_DEFAULT, DR_LS_KICKS, (unsigned long long)DR_BT_NODES,
+        DR_SOLID_DEFAULT);
 }
 
 static void print_cmd(const char *a0, const char *seed, const char *in, const char *out) {
     printf("[cmd] %s %s %s %s", a0, seed, in, out);
-    if (!g_local)                     printf(" --end_dive %u", g_dives);
+    if (!g_local && (!g_solid || g_chain)) printf(" --end_dive %u", g_dives);
+    if (g_solid)                      printf(" --solid %u --solid_min %d", g_solid, g_solid_min);
     printf(" --emit_score %d", g_emit);
     if (g_polish >= 0)                printf(" --end_polish %d", g_polish);
     if (g_polish_top != 64)           printf(" --polish_top %d", g_polish_top);
@@ -1309,6 +1408,18 @@ int main(int argc, char **argv) {
                 if (e != argv[i + 1] && *e == '\0') { g_cap_top = v != 0; i++; }
             }
         }
+        else if (!strcmp(argv[i], "--solid")) {
+            g_solid = DR_SOLID_DEFAULT;
+            if (i + 1 < argc && argv[i + 1][0] >= '0' && argv[i + 1][0] <= '9') {
+                const long v = atol(argv[++i]);
+                if (v < 10 || v > 1000000000L) fatal("--solid M must be in 10..1e9");
+                g_solid = (uint32_t)v;
+            }
+        }
+        else if (!strcmp(argv[i], "--solid_min") && i + 1 < argc) {
+            g_solid_min = atoi(argv[++i]);
+            if (g_solid_min < 0 || g_solid_min > NUM_PIECES) fatal("--solid_min must be in 0..%d", NUM_PIECES);
+        }
         else if (!strcmp(argv[i], "--print_cmd"))  g_print_cmd = true;
         else if (!strcmp(argv[i], "--verbose"))    g_verbose = true;
         else { fprintf(stderr, "Unknown argument: %s\n", argv[i]); usage(argv[0]); return 1; }
@@ -1345,6 +1456,18 @@ int main(int argc, char **argv) {
         fatal("--backtrack/--stop_row rebuild partial boards; %s keeps a complete board's "
               "cells as its incumbent -- use one or the other", g_spec_flag);
     if (g_ext_set && g_stop_row < 0) fatal("--extend_nodes needs --stop_row");
+    if (g_solid_min && !g_solid) fatal("--solid_min needs --solid");
+    if (g_solid) {
+        if (g_reopen) fatal("--solid fills partial boards; %s improves complete boards against "
+                            "themselves -- use one or the other", g_spec_flag);
+        if (g_seeds) fatal("--corner_seeds does not apply under --solid");
+        if (dives_set && !g_dives) fatal("--solid with --end_dive 0: leave --end_dive out to "
+                                         "write the solid boards");
+        g_chain = dives_set;
+        if (!g_chain && (g_polish >= 0 || g_emit != DR_S_DEFAULT))
+            printf("[warn] --end_polish and --emit_score act on dives; --solid without "
+                   "--end_dive writes the solid boards\n");
+    }
     if (g_pin) {
         g_orient = clue_orient_for_pin(g_pin);
         g_clue_mask |= CLUE_CENTER;
@@ -1355,6 +1478,9 @@ int main(int argc, char **argv) {
            "rng_seed=%" PRIu64 "\n", g_local ? 0u : g_dives, g_polish, g_polish_top, g_emit,
            g_rot_path ? g_rot_path : "(free edges)", g_seeds,
            (g_clue_mask & CLUE_CORNERS) ? " (clue 2x3)" : "", g_nthreads, g_rng);
+    if (g_solid)
+        printf("[cfg] solid: %u dives per board, boards with >= %d pieces %s\n", g_solid,
+               g_solid_min, g_chain ? "dived (one board each)" : "written as they are");
     if (g_holes_arg || g_pin || g_backtrack || g_rec_start || g_rec_count) {
         printf("[cfg] records=%" PRIu64 "..", g_rec_start);
         if (g_rec_count) printf("%" PRIu64, g_rec_start + g_rec_count - 1);
@@ -1430,7 +1556,7 @@ int main(int argc, char **argv) {
         bool open = false;
         for (int x = 0; x < NUM_PIECES && !open; x++) open = b.pid[x] == DV_EMPTY;
         const char *id = n > 2 * NUM_PIECES ? f[0] : "board";
-        if (!open) {
+        if (!open && !g_solid) {               /* --solid lifts a complete board's breaks */
             if (!g_reopen) { g_st.complete++; continue; }
             bool lift[NUM_PIECES], brk[NUM_PIECES];
             const int nl = dr_keep_clues(b.pid, b.rot, lift, dr_lift(b.pid, b.rot, &g_spec[0], lift));
@@ -1509,7 +1635,8 @@ int main(int argc, char **argv) {
         printf("[sum] frame: %" PRIu64 " board(s) under an id naming no rotations row, %" PRIu64
                " that do not fit their row: both dived with free edges\n", g_st.unframed, g_st.misfit);
     if (g_dives) dv_print_summary(wall);
-    if (g_dives) printf("[sum] %" PRIu64 " board(s) >= %d", dv_written(), g_emit);
+    if (g_solid && !g_chain) printf("[sum] %" PRIu64 " board(s) with >= %d solid pieces", dv_written(), g_solid_min);
+    else if (g_dives) printf("[sum] %" PRIu64 " board(s) >= %d", dv_written(), g_emit);
     else         printf("[sum] %" PRIu64 " prepared board(s), not dived,", g_st.raw);
     printf(" written to %s in %.1fs%s\n", out_path, wall, g_stop ? " (interrupted)" :
            (deadline > 0.0 && omp_get_wtime() >= deadline) ? " (wall time reached)" : "");

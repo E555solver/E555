@@ -120,7 +120,7 @@ ALL_STEPS=(
     "backtracker_resume|extra|backtracker,finalizer|--resume: sessions add up to one run node for node; each run releases the next board; dedup, --resume_score, readers"
     "backtracker_breakcount|extra|backtracker|break classes agree with the per-candidate scan they replaced; --edge_supply and --closing_cut keep the minimum"
     "backtracker_clues|extra|backtracker|--clue_center/--clue_corners force the hints on, or drop the board"
-    "diver|core|diver|E555_diver finishes held boards: identical at 1 and 4 threads, scores recount, placed cells untouched"
+    "diver|core|diver|E555_diver finishes held boards: identical at 1 and 4 threads, scores recount, placed cells untouched; --solid too"
     "diver_reopen|extra|diver|E555_diver --reopen: never worse, one row per board, only the band changes; scrambled top rows come back 480/480; copies differ"
     "diver_prepare|extra|diver|E555_diver --holes/--pin_clue/--stop_row: lifted rows rebuilt with zero breaks, kept rows untouched, thread-independent; clue conflicts dropped; --prefix ids frame"
     "reflow|extra|reflow|E555_reflow fills lifted regions back to 480/480 and finds a known second core; --columns keeps one run of holes a column, --holes_only moves nothing else; no breaks, repeats searched once, identical at 1 and 4 threads"
@@ -3216,6 +3216,19 @@ if n < 8:
     sys.exit("!!! only %d boards written" % n)
 print("ok: %d finished boards, complete, scores recount, placed cells untouched" % n)
 EOF
+    # --solid on a real board (its broken joints lifted): identical at 1 and 4
+    # threads, alone and chained into dives and walks.
+    for t in 1 4; do
+        bin/E555_diver data/seed_Edge5.txt data/board_example_462.csv "$OUT/dv_sol$t.csv" \
+            --solid 300 --threads $t > "$OUT/dv_sol$t.log" || fail "E555_diver --solid failed"
+        bin/E555_diver data/seed_Edge5.txt data/board_example_462.csv "$OUT/dv_solc$t.csv" \
+            --solid 300 --end_dive 100 --end_polish 30 --emit_score 0 --threads $t \
+            > "$OUT/dv_solc$t.log" || fail "E555_diver --solid --end_dive failed"
+    done
+    cmp -s "$OUT/dv_sol1.csv" "$OUT/dv_sol4.csv" && cmp -s "$OUT/dv_solc1.csv" "$OUT/dv_solc4.csv" \
+        || fail "--solid wrote different boards at 1 and 4 threads"
+    grep -q "_s2[0-9][0-9], " "$OUT/dv_solc1.csv" || fail "the chained --solid row has no _s<pieces> tag"
+    echo "ok: --solid, alone and chained, identical at 1 and 4 threads"
     echo "ok: identical at 1 and 4 threads; misfit, complete and malformed rows handled"
 }
 
