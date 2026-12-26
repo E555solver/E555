@@ -176,8 +176,8 @@ finishes and the 120 it probes (one value per cycle):
 `examples/01_beamer_quickstart.sh`); `pipeline/` holds long unattended runs
 (`run_pipeline.sh`, the board farm `run_farm.py`, the whirlpool, the halo loop
 `run_halo.sh`, the topper sweeps and `slurm_wrapper.sh`). Scripts take their
-settings as `NAME=value` arguments and pass `--print_cmd`, so logs record the
-exact commands.
+settings as `NAME=value` arguments and pass `--print_cmd` (the beamer always
+prints its command), so logs record the exact commands.
 
 ---
 
@@ -641,7 +641,8 @@ inner colour `c`) is fixed by the seed. The `S_c >= 0` half rarely fires either
 
 Under `--free_edges` the demands stay exact without knowing which edge ends up
 on which side: an edge piece exposes its one inner colour inward in either role.
-`--no_free_demand` turns this accounting off.
+The finalizer's `--no_free_demand` turns this accounting off; the beamer always
+keeps it.
 
 ### 5.7 Clues in the beam
 
@@ -1015,8 +1016,7 @@ toward them, and every board is held to the rule.
   (5.6) with exact demands `R_c >= D_c`, and every marked edge still above S
   owes a demand, so this one check also leaves at most k marked edges above S:
   the edge rules are exact for any k. With k = 0, `R_c = 0` forces `D_c = 0`:
-  no edge, no left interface above S and no top of row S shows the colour. Needs exact demands (not with
-  `--no_free_demand`).
+  no edge, no left interface above S and no top of row S shows the colour.
 - **The stop-row tolerance** (`--exhaust_check S:k`, at most 32, default
   `S:4N`; `S:0` is the exact rule): up to k marked faces may stay above S,
   edges included. Measured with N = 2, S = 11, width 1000, 12
@@ -1051,7 +1051,7 @@ toward them, and every board is held to the rule.
   required there, and the edge-fit and carrier rules, which follow from the
   stop-row tolerance, never fire); `--exhaust_check none` turns every check
   off and keeps the marks, the bias and the colour-first candidates.
-  `--print_cmd` always writes the checks the run used.
+  The beamer's `[cmd]` line always writes the checks the run used.
 - **Calibrating.** `[sum] exhaust cuts by row` gives the boards each row tests,
   those each rule cuts and the share cut. Under `--verbose`, `[sum] exhaust
   marked faces left by row` and `[sum] exhaust residual ... by row` give
@@ -1167,7 +1167,7 @@ the `--exhaust_inner_color` machinery only:
   very differently), `--end_dive 5000 --end_polish 6000`, `--parent_cap 16`.
   Any of these given explicitly wins.
 - **Default checks: a ramp of faces left** (`ROW:fK` on rows 2..S-1, the
-  stop row its own count; printed by `--print_cmd` and the `[cfg] blackwood`
+  stop row its own count; printed in the `[cmd]` line and the `[cfg] blackwood`
   line). His floors do not transfer as they are: the beam and the row-wise
   search fill whole rows, and 0.95 of his values cut every configuration by
   row 6 (at row 6 the boards carry about 93 of the 122 sides, his floor asks
@@ -1892,7 +1892,8 @@ Each border row opens with a line carrying the run time so far,
 ========== border row 3   run 1234 s = 20.6 min ==========
 ```
 
-then its rotations row as the file has it. `[cfg]` lines echo the settings (and
+then its rotations row as the file has it. The `[cmd]` line, printed once at the
+start, is the full command (5.16). `[cfg]` lines echo the settings (and
 the run code under `--prefix`), `[init]` the database, `[rank]` (`--verbose`)
 the ranking per bottom.
 
@@ -2064,7 +2065,6 @@ same stop-row boards or roots they write the same file at any thread count.
 | `--pool_factor N` | 64 | candidate pool, x beam width; at least min(8, N) children per parent |
 | `--bc_window nB,nC` | 7,7 | B/C completions scored per A record while the beam is full; each 1..128 |
 | `--bc_window_accept F` | 1 | probability of keeping the window's best child, else its second best |
-| `--no_free_demand` | -- | disable the free-edge demand accounting |
 | `--top_bottoms N`, `--top_columns N` | 10, 12 | bottoms per border row, columns per bottom; < 1 = all |
 | `--tau_bottoms T`, `--tau_columns T` | 0 | ranking temperatures |
 | `--bail_columns N` | 0 | abandon a bottom after N barren columns |
@@ -2075,7 +2075,12 @@ same stop-row boards or roots they write the same file at any thread count.
 | `--emit_hinges N` | 0 | with `--backtrack_row`: count the rows the search accepts above each of its rows, and write the best per row of every N configurations, and of the run (5.9) |
 | `--resume` | off | continue from `sweep_checkpoint.txt`; give the original `--start_row/--num_rows` (and `--rng_seed` at tau > 0) |
 | `--threads N`, `--rng_seed S` | all, random | |
-| `--verbose`, `--print_cmd` | off | verbose log; echo the normalized command |
+| `--verbose` | off | verbose log |
+
+The log's `[cmd]` line, printed at the start of every run, is the full command
+with every value in force (defaults included, flags that have no effect in the
+run left out): copied, it replays the run. `--print_cmd` is accepted and
+ignored.
 
 **`--bc_window` measured** (two seeds, `--random_edges`, width 200000,
 `--stop_row 11`, ~16 min per arm; distinct rows-0..10 foundations per minute):
@@ -2315,7 +2320,7 @@ enumeration grows explosively as rows are freed; 7 is a practical value.
 | `--frac_rand F`, `--parent_cap N`, `--pool_factor N` | 0.30, 4, 8 | selection |
 | `--accept_best F` | 1 | probability of taking each score-band candidate, else the next |
 | `--end_dive [M]`, `--end_polish R`, `--emit_score S`, `--corner_seeds N` | off, off, 450, 4 | end dives (5.11) |
-| `--no_free_demand` | -- | as the beamer |
+| `--no_free_demand` | -- | disable the free-edge demand accounting (5.6) |
 | `--top_columns N` | 12 | sampled columns per repeat; <= 0 enumerates all |
 | `--tau_columns T`, `--bail_columns N` | 0, 0 | column sampling temperature; abandon a line after N barren columns |
 | `--time_limit S`, `--wall_time S`, `--max_emitted N` | 600, 0, 0 | budgets; SIGINT/SIGTERM stop cleanly, a second signal kills |
