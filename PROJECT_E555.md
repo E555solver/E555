@@ -86,6 +86,19 @@ survivors. Stage C spends real time on few boards.
 
 ### 3.1 Recommended workflow
 
+**The beamer's defaults** (2026-12-26) are the setting measured in §5.13:
+the centre clue, width 3000, the beam to row 6, exhaustive to row 10, the
+column extension. With `--solid --end_dive` a run writes only boards whose
+fill reaches 245 solid pieces, dived and walked:
+
+```bash
+bin/E555_beamer data/seed_Edge5.txt --random_edges --samples 0 --solid --end_dive \
+    --emit_score 460 --db_file chain_center.db --threads 4 --wall_time 3600 --out_dir solid_run
+```
+
+On 4 threads that wrote 2400-2800 boards at 460 or more an hour, best 463
+(§5.13). The workflow below predates it.
+
 The current production method is a narrow beam to row 6 followed by the
 exhaustive backtracker to row 11 (§5.9), with the boards finished by end dives
 (§5.11). The backtracker writes hundreds of times more row-11 boards per
@@ -1653,7 +1666,7 @@ in its configuration's batch:
 1. **Lift.** Both pieces of every broken joint (a one-break stop row, a break the
    extension's second pass made) are lifted. A clue piece on its clue cell at its
    clue spin stays.
-2. **Solid dives.** M dives (bare: 2000), M/10 then cross-entropy rounds as in
+2. **Solid dives.** M dives (bare: 500, 5.13), M/10 then cross-entropy rounds as in
    5.11, where a cell with no exact fit stays empty instead of taking a break.
    Rank: pieces, then the hole bias `8 * (hole/piece joints) + each hole's
    distance to the frame` (the topper's and reflow's), smaller first.
@@ -1663,7 +1676,8 @@ in its configuration's batch:
    lowest bias of its first 4 equals. Stage 2 and the walks go to boards whose
    stage-1 best is at least `--solid_min` - 2 (stage 2 also to the top 10%, as
    in 5.11).
-4. **Filter.** Fills with at least `--solid_min K` pieces (default 246) pass.
+4. **Filter.** Fills with at least `--solid_min K` pieces (default 246; 245
+   with `--end_dive`, 5.13) pass.
    Without `--end_dive` they are written, score = pieces, id tagged `_s<pieces>`.
 5. **With `--end_dive`:** the passing fills are dived (their pieces stay; a bare
    `--end_dive` is 1000 dives here), then each dived board is walked over the
@@ -1747,9 +1761,81 @@ row 10 left 12.0 reserve pieces free against 7.6 at F = 0, with the same reach
 (16/16), but the reserve still could not lay out row 14 on any sampled board. It
 is a mild bias; the summary line `[sum] reserve at stop row` shows its effect.
 
-### 5.13 Measured settings for reaching row 11
+### 5.13 Measured settings
 
-`data/borders_annealed_fix12.csv`, `--clue_center`, 4 threads, database in the
+**The defaults: solid search, then dives** (2026-12-26). The beamer's defaults
+are the setting below: `--clue_center`, width 3000, the beam to row 6
+(`--backtrack_row 6`, factor 16), exhaustive to `--stop_row 10`, then the
+column extension (`--backtrack_min_col 3`, `--cap_top 1`), `--lambda_J 3
+--lambda_Mahalanobis 2`, and `--solid 500` (bare). Each arm changed one setting
+of the base and ran 15 min on 4 threads: `--random_edges --samples 0
+--rng_seed 11 --solid M --solid_min 245 --end_dive --emit_score 0`, the base
+with M = 2000, the database in the page cache. Rates per hour: rows written,
+rows with at least 246 / 247 solid pieces, rows with at least 460 / 462 edges
+after the dives and walks, and the best.
+
+| arm | configs | rows/h | >=246 | >=247 | >=460 | >=462 | best |
+|---|---|---|---|---|---|---|---|
+| **base** (M = 2000) | 8 | 24288 | 1704 | 4 | 772 | 8 | 462 |
+| width 1500 | 14 | 24875 | 1753 | 16 | 830 | 8 | 462 |
+| width 6000 | 4 | 23704 | 1572 | 4 | 812 | 8 | 462 |
+| width 12000 | 3 | 24668 | 1604 | 4 | 788 | 12 | 462 |
+| backtrack row 5 | 1 | 19741 | 1151 | 10 | 694 | 7 | 462 |
+| backtrack row 7 | 86 | 25859 | 1974 | 12 | 1215 | 24 | 462 |
+| factor 8 | 13 | 28996 | 2088 | 12 | 1036 | 12 | 462 |
+| factor 32 | 7 | 27224 | 1828 | 8 | 876 | 8 | 462 |
+| stop row 11 | 290 | 320 | 92 | 0 | 64 | 0 | 460 |
+| lambda_J 2 | 8 | 27104 | 1950 | 4 | 969 | 0 | 461 |
+| lambda_J 4 | 10 | 29952 | 1996 | 8 | 1052 | 12 | 462 |
+| lambda_M 1 | 8 | 21196 | 1388 | 8 | 656 | 12 | 462 |
+| lambda_M 3 | 8 | 23320 | 1636 | 4 | 720 | 8 | 462 |
+| solid 200 | 59 | 41020 | 1984 | 4 | 2532 | 36 | 463 |
+| **solid 500** | 27 | 47164 | 2872 | 8 | 2362 | 40 | 463 |
+| solid 8000 | 3 | 10072 | 756 | 4 | 360 | 0 | 461 |
+| solid 500, backtrack row 7 | 263 | 26356 | 1612 | 16 | 1412 | 12 | 462 |
+| solid 500, dives 300, walks 1000 | 34 | 65403 | 3932 | 16 | 1606 | 12 | 463 |
+| `--sideburns 3` | 4 | 23288 | 1888 | 16 | 1028 | 24 | 462 |
+| `--sideburns 3`, solid 500 | 10 | 35060 | 2192 | 16 | 1824 | 28 | 462 |
+| `--center_block 8 --incomplete_top` | 51 | 9832 | 440 | 8 | 588 | 28 | 462 |
+| `--incomplete_top` | 2 | 6848 | 224 | 0 | 184 | 0 | 461 |
+| plain `--end_dive` (no `--solid`) | 3 | 51508 | -- | -- | 4 | 0 | 460 |
+| seed 12: base | 4 | 22936 | 1804 | 20 | 1108 | 16 | 463 |
+| seed 12: solid 200 | 46 | 46056 | 2232 | 24 | 2992 | 36 | 462 |
+| seed 12: **solid 500** | 7 | 45496 | 3072 | 20 | 2756 | 16 | 462 |
+
+- **The solid budget matters most.** The solid stage took 10-11 of the 15
+  minutes at M = 2000. At 500 a configuration's boards finish four times
+  sooner, so twice as many rows pass and the dives see them: three times the
+  460s and twice the 246s, on both border samples (seed 12: 2756 against 1108
+  460s an hour). M = 200 writes about 8% more 460s but 30% fewer 246s; 8000
+  starves the dives. Hence `--solid` bare = 500. The dives after it keep
+  their 1000 dives and 3000 walk kicks: 300 and 1000 wrote more rows but a
+  third fewer 460s.
+- **Width, factor and the lambdas** moved the rates within the run-to-run
+  noise (about +-20%, from the two base runs); `--lambda_Mahalanobis 1` was
+  the weakest. Stop row 11 leaves almost nothing for the extension (80 rows in
+  15 min). Backtrack row 7 helped at M = 2000, where more configurations
+  meant more variety, but at M = 500 its 263 beams took half the time.
+- **Top modes.** `--sideburns 3` matches the extension's tail (247s, 462s) at
+  fewer rows; `--sideburns 4` found no ticket in 15 min; `--center_block 8
+  --incomplete_top` and the extension's `--incomplete_top` write far fewer
+  rows.
+- **`--solid_min`.** Of the base's solid-searched boards 21% reach 245 and
+  1.2% reach 246; dived, the 245s give 460 at 2.5% and the 246s at 12%. The 245s
+  give almost three times the 460s an hour that a 246 cut would, after
+  counting the dive time saved, so the default is 245 under `--end_dive` and
+  246 without it (those rows are the output).
+- **Against plain dives.** `--end_dive` alone (10000 dives, no `--solid`) wrote
+  12877 rows in 15 min, mean 452.4, one at 460: the solid chain writes ~600
+  460s in that time.
+
+Without `--solid`, a bare run beams, searches and extends as above and writes
+every row-10 board whose extension fills columns 1..3. The old defaults were
+`--beam_width 250000 --stop_row 11 --backtrack_row 0 --lambda_J 1
+--lambda_Mahalanobis 1 --no_clue_center` (factor 2, min_col 0 with a backtrack
+row given).
+
+**Reaching row 11.** `data/borders_annealed_fix12.csv`, `--clue_center`, 4 threads, database in the
 page cache. "Reach" counts configurations with a row-11 board.
 
 **Width and backtrack row** (32 configurations; the last two rows are rates
@@ -1945,31 +2031,32 @@ same stop-row boards or roots they write the same file at any thread count.
 | `--exhaust_check ROW:TOL,ROW:fK,...` or `none` | S-1:6,S:4N (auto1: 8:10,S:4; auto2: 8:14,S:13; `--blackwood`: a ramp, 5.9) | up to 16 entries; below the stop row `ROW:TOL` bounds the worse marked colour's residual, `ROW:fK` the marked faces left; `S:k` lets k marked faces stay at the stop row (`S:0` exact). Given, it replaces every default: rows not listed, the stop row too, get no check. `--verbose` prints the share cut and both measures' percentiles by row |
 | `--blackwood` | off | Blackwood preset (5.9): marks c14 c22, a ramp of faces-left checks (S = 10: `2:f66,3:f49,4:f36,5:f26,6:f18,7:f14,8:f13,9:f11,10:7`); sets `--exhaust_border_color --stop_row 10 --backtrack_min_col 3 --no_top_dedup --end_dive 5000 --end_polish 6000 --parent_cap 16` unless given |
 | `--incomplete_top` | off | also write stop-row boards with two of the three segments (`_partial.csv`) or segment B alone (`_partial_B.csv`); with `--backtrack_row`, stop rows with exactly one break in columns K+1..15 instead (`_partial.csv`, dived as their own batch under `--end_dive`; 5.9), and their extension past column K searched again with one break, every board's under `--end_dive` (5.10); under `--backtrack_unlock_right`, the break anywhere on columns 1..W and the layered extension's second pass (5.9, 5.10); under `--sideburns` or `--center_block`, break-free stop-row boards whose top is filled only in part instead (5.10); not unlocked without `--backtrack_row` |
-| `--beam_width K` | 250000 | boards per row |
-| `--stop_row R` | 11 | last row filled, 1..13 |
-| `--backtrack_row N` | off | exhaustive search from row N (5.9) |
-| `--backtrack_row_factor M` | 2 | roots = best M x width boards of row N; 0 = every candidate, raw (5.9) |
+| `--beam_width K` | 3000 | boards per row |
+| `--stop_row R` | 10 | last row filled, 1..13 |
+| `--backtrack_row N` | 6 if the stop row is above it; 0 = off | exhaustive search from row N (5.9) |
+| `--backtrack_row_factor M` | 16 with the backtracker | roots = best M x width boards of row N; 0 = every candidate, raw (5.9) |
 | `--root_with_Maha` | off | rank those roots with the Mahalanobis correction too; by default lookahead and closure only (5.9) |
 | `--extend_nodes N` | 100000 | extension budget per board, column-major or layered; 0 = off; < 0 = no limit (5.10) |
 | `--cap_top [N]` | 1 | the extension places the top-left border: every row-14 cell it fills is closed above; 0 = off (5.10) |
-| `--backtrack_min_col K` | 0 | write only boards whose extension fills K columns; cuts partial rows whose column 1 cannot reach row 14 (5.10). Under `--backtrack_unlock_right H,R`: band columns left open, 0..H, default H (5.9) |
+| `--backtrack_min_col K` | 3 with the backtracker and the column extension, else 0 | write only boards whose extension fills K columns; cuts partial rows whose column 1 cannot reach row 14 (5.10). Under `--backtrack_unlock_right H,R`: band columns left open, 0..H, default H (5.9) |
 | `--no_top_dedup` | -- | keep top-row near duplicates (5.9) |
 | `--sideburns K[,F]` | off | instead of the extension: complete columns 0..K-1 and 16-K..15 (K = 2..7) of every stop-row board up to row 15, re-tiling their rows 0..F (default the backtrack row; -1 = none) for pieces; one board per distinct open centre; `--extend_nodes` is its budget per board (default 10000000), shared by its four window searches; turns the near-duplicate filter off (5.10) |
 | `--sideburns_top T` | 15 | with `--sideburns`: fill the bands only up to row T (above the stop row); their cells above T are left open, their pieces free, for the dives (14: row 15 and its corners open); with `--incomplete_top` the tickets go to row 15 and T (default 14) is the partials' row (5.10) |
 | `--center_block C[,R]` | off | instead of the extension: fill the C centre columns (8-ceil(C/2)..7+floor(C/2), C = 2..14) of every stop-row board up to row 15, row by row; every distinct complete block is written; with `--incomplete_top` a board without one goes to `_partial.csv` at its longest run if that completes row R (default 13); `--extend_nodes` is its budget per board (default 10000000); turns the near-duplicate filter off (5.10) |
 | `--backtrack_unlock_right H[,R]` | 0 | the board is the block rows 0..R-1 whole and rows R..S x columns 0..15-H (H = 2..13; R default N+1, so no beam piece is given back; 0 also gives back the beam rows and the bottom row's band part; above S: off); rows N+1..S are searched over the block's columns and the layered extension grows the band (5.9, 5.10). With `--exhaust_inner_color`: 3x the left columns are drawn, and the marked edges the band keeps count against `S:k`; `--blackwood`'s ramp holds on the beam rows only (stop row 3), and it leaves min_col and the dives alone |
 | `--beam_expand E`, `--beam_expand_row R` | 1, 7 | late width multiplier (1 = none) and its row |
-| `--lambda_J F` | 1.0 | closure weight |
-| `--lambda_Mahalanobis F` | 1.0 | Mahalanobis correction, in its own SD units |
+| `--lambda_J F` | 3.0 | closure weight |
+| `--lambda_Mahalanobis F` | 2.0 | Mahalanobis correction, in its own SD units |
 | `--lambda_corners [F]` | off; bare 0.5 | top-corner supply (5.12) |
 | `--lambda_reserve F` | 0 | double-decker TOP reserve penalty (5.12) |
-| `--clue_center`, `--clue_corners` | off | clues (5.7) |
+| `--clue_center`, `--clue_corners` | on, off | clues (5.7); a `--db_file` cache holds one clue setting |
+| `--no_clue_center` | -- | leave the centre clue free (not with `--clue_center` or `--pin_clue`) |
 | `--free_top_clue` | off | the extension may place the top-left row-13 clue anywhere; the top-right one is left for the dives (5.7) |
 | `--pin_clue N` | 0 | one centre-clue frame, 1..4; implies `--clue_center` |
 | `--end_dive [M]` | off; bare 10000 (1000 under `--solid`) | finish every stop-row board (5.11) |
 | `--end_polish R` | off (3000 under `--solid --end_dive`) | polish plus R kick rounds; under `--solid`, R kicks over the whole dived board (0 = climb only) |
-| `--solid [M]` | off; bare 2000 | the most pieces with no break, then the filter (5.11a) |
-| `--solid_min K` | 246 | pieces a `--solid` fill needs to pass |
+| `--solid [M]` | off; bare 500 | the most pieces with no break, then the filter (5.11a) |
+| `--solid_min K` | 246; 245 with `--end_dive` | pieces a `--solid` fill needs to pass |
 | `--emit_score S` | 450 | matched edges a finished board needs to be written; without `--end_dive`, under `--backtrack_unlock_right` only and when given, the extended board's |
 | `--corner_seeds N` | 4 | corner-seeded copies per board (with `--lambda_corners`) |
 | `--frac_rand F` | 0.10 | random selection band |

@@ -34,6 +34,7 @@ date
 echo; echo "1/6 beamer: random bottoms, best column each, to row 12, 25 boards or 600 s"
 "$REPO/bin/E555_beamer" "$REPO/data/seed_Edge5.txt" \
     --random_edges --clue_center --stop_row 12 --incomplete_top \
+    --beam_width 250000 --backtrack_row 0 --lambda_J 1 --lambda_Mahalanobis 1 \
     --max_emitted 25 --samples 50 --top_columns 1 --wall_time 600 \
     --threads "$THREADS" --out_dir "${PREFIX}_beam" --print_cmd
 

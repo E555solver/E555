@@ -242,11 +242,15 @@ OPT_ARG=()
 [ "$EXHAUST_BORDER" = 1 ] && OPT_ARG+=(--exhaust_border_color)
 [ "$INCOMPLETE_TOP" = 1 ] && OPT_ARG+=(--incomplete_top --max_partials "$PARTIAL_BOARDS")
 UNLOCK=$HALO${HALO_ROW:+,$HALO_ROW}
+# The beamer's defaults are its measured setting (PROJECT_E555.md 5.13); the
+# halo keeps the factor and the score weights it was tuned with.
 BEAM=(--random_edges --samples "$SAMPLES" --top_columns "$COLUMNS" --beam_width "$BEAM_WIDTH"
       --backtrack_row "$BACKTRACK_ROW" --stop_row "$STOP_ROW" --backtrack_unlock_right "$UNLOCK"
       --extend_nodes 0 --bc_window "$BC_WINDOW" --pool_factor "$POOL" --tau_bottoms "$TAU"
       --tau_columns "$TAU" --exhaust_inner_color "$EXHAUST_INNER" --max_emitted "$BOARDS"
-      "${OPT_ARG[@]}" "${CLUE_ARG[@]}" "${DB_ARG[@]}" --threads "$THREADS" --print_cmd "${BEAM_MORE[@]}")
+      "${OPT_ARG[@]}" "${CLUE_ARG[@]}" "${DB_ARG[@]}" --threads "$THREADS" --print_cmd
+      --backtrack_row_factor 2 --lambda_J 1 --lambda_Mahalanobis 1 "${BEAM_MORE[@]}")
+[ "${#CLUE_ARG[@]}" -gt 0 ] || BEAM=(--no_clue_center "${BEAM[@]}")
 DIVE=(--end_dive "$DIVES" --end_polish "$DIVE_POLISH" --emit_score 0 --threads "$THREADS"
       --print_cmd "${DIVE_MORE[@]}")
 POLISH=(--reopen auto --copies 4 --end_dive 2000 --end_polish 2000 --rounds 1000000

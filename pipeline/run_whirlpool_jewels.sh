@@ -468,7 +468,9 @@ probe_corners() {
     local file=$1 row=$2 d=$3 db=()
     [ -z "$DB_FILE" ] || db=(--db_file "$DB_FILE")
     rm -rf "$d/probe"
-    "$BIN/E555_beamer" "$SEED" "$file" --start_row "$row" --num_rows 1 "${CLUE_ARG[@]}" \
+    local nc=(); [ "${#CLUE_ARG[@]}" -gt 0 ] || nc=(--no_clue_center)
+    "$BIN/E555_beamer" "$SEED" "$file" --start_row "$row" --num_rows 1 "${CLUE_ARG[@]}" "${nc[@]}" \
+        --backtrack_row 0 --lambda_J 1 --lambda_Mahalanobis 1 \
         --lambda_corners "$BEAM_CORNERS" --top_bottoms 1 --top_columns 1 --beam_width 100 \
         --stop_row "$BEAM_STOP_ROW" --wall_time 1 --max_emitted 1 "${db[@]}" \
         --threads "$THREADS" --out_dir "$d/probe" > "$d/probe.log" 2>&1 || :
@@ -547,6 +549,11 @@ produce() {    # produce N -> queue.csv; NOBORDER=1 when no border was usable
     t=$(( BEAM_TIME / n > 30 ? BEAM_TIME / n : 30 )); b=$(( BEAM_BOARDS / n > 1 ? BEAM_BOARDS / n : 1 ))
     for pin in $pins; do
         local pin_arg=(); [ "$pin" = 0 ] || pin_arg=(--pin_clue "$pin")
+        # the beamer's defaults are its measured setting (PROJECT_E555.md 5.13);
+        # the laps keep the settings they were tuned with
+        [ "$pin" != 0 ] || [ "${#CLUE_ARG[@]}" -gt 0 ] || pin_arg=(--no_clue_center)
+        pin_arg+=(--lambda_J 1 --lambda_Mahalanobis 1)
+        [ "$BEAM_BACKTRACK" -gt 0 ] && pin_arg+=(--backtrack_row_factor 2)
         timeout -k 10 $((t + 60)) "$BIN/E555_beamer" "$SEED" "${BORDER_ARGS[@]}" "${pin_arg[@]}" \
             --top_columns "$BEAM_COLUMNS" --tau_columns "$BEAM_TAU" "${CLUE_ARG[@]}" \
             --beam_width "$BEAM_WIDTH" --backtrack_row "$BEAM_BACKTRACK" --stop_row "$BEAM_STOP_ROW" \

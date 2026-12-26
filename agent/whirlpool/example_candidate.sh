@@ -46,7 +46,11 @@ left() { echo $(( TIME_LIMIT - (SECONDS - START) )); }
 
 if [ "$MODE" = produce ]; then
     DB_ARG=(); [ -n "$DB_FILE" ] && DB_ARG=(--db_file "$DB_FILE")
-    "$BIN/E555_beamer" "$SEED" --random_edges --samples 0 --top_columns 4 \
+    # the settings this candidate was written with, from before the beamer's
+    # measured defaults (PROJECT_E555.md 5.13)
+    OLD=(--no_clue_center --lambda_J 1 --lambda_Mahalanobis 1)
+    [ "$BEAM_BACKTRACK" -gt 0 ] && OLD+=(--backtrack_row_factor 2 --backtrack_min_col 0)
+    "$BIN/E555_beamer" "$SEED" --random_edges --samples 0 --top_columns 4 "${OLD[@]}" \
         --out_dir beam --threads "$THREADS" --rng_seed "$RNG_SEED" \
         --beam_width "$BEAM_WIDTH" --backtrack_row "$BEAM_BACKTRACK" --stop_row 10 \
         --max_emitted "$BEAM_BOARDS" --wall_time $(( $(left) - 30 )) "${DB_ARG[@]}" > beam.log 2>&1 ||

@@ -182,3 +182,13 @@ python3 experiments/christmas_2026/ceiling.py lastfour.csv lastfour_466.csv --fr
 python3 experiments/christmas_2026/ceiling.py top.csv top_g1.csv --grow 1 --k0 3 --time 120 --workers 8
 python3 experiments/christmas_2026/ceiling.py top.csv top_g1_466.csv --grow 1 --from_ceiling top_g1.csv \
     --target 466 --joint_time 3600 --workers 16 --boards found466.csv
+
+# 2026-12-26: the beamer's new defaults with the solid chain: only boards whose fill reaches 245 solid pieces, dived and walked, written at 460+ (about 2400-2800 an hour on 4 threads).
+bin/E555_beamer data/seed_Edge5.txt --random_edges --samples 0 --solid --end_dive --emit_score 460 \
+  --db_file chain_center.db --threads 4 --wall_time 3600 --prefix --out_dir solid_run --print_cmd > solid_run.log 2>&1
+
+# 2026-12-26: the same with the sideburns top (more 247s and 462s per row, fewer rows); solid-only output (no dives) keeps the 246+ fills.
+bin/E555_beamer data/seed_Edge5.txt --random_edges --samples 0 --sideburns 3 --solid --end_dive --emit_score 460 \
+  --db_file chain_center.db --threads 4 --wall_time 3600 --out_dir solid_sb3 --print_cmd > solid_sb3.log 2>&1
+bin/E555_beamer data/seed_Edge5.txt --random_edges --samples 0 --solid \
+  --db_file chain_center.db --threads 4 --wall_time 3600 --out_dir solid_only --print_cmd > solid_only.log 2>&1

@@ -296,6 +296,10 @@ def build(d, n):
        *([borders, "--num_rows", ANNEAL_BORDERS] if borders
          else ["--random_edges", "--samples", 0]),
        "--stop_row", 11, "--top_columns", 5, "--max_emitted", 0,
+       # the settings the farm was tuned with, from before the beamer's
+       # measured defaults (PROJECT_E555.md 5.13)
+       "--beam_width", 250000, "--backtrack_row", 0, "--lambda_J", 1,
+       "--lambda_Mahalanobis", 1, *([] if clue else ["--no_clue_center"]),
        "--wall_time", BEAM, "--threads", THREADS,
        "--out_dir", d + "/beam", "--print_cmd",
        *clue, *(["--db_file", DB] if DB else []))

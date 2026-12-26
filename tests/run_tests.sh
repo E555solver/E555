@@ -204,12 +204,19 @@ first_match() { local f; for f in "$@"; do [ -e "$f" ] && { printf '%s\n' "$f"; 
 # The database checks share one cache (GATE_DB). The first of them builds it
 # here, once and on every core: left to the check's own command it would be
 # built at that command's --threads, often 1 -- minutes instead of seconds.
+# The beamer checks pin the settings they were written for, from before the
+# measured defaults (PROJECT_E555.md 5.13): no centre clue (a clue run builds a
+# database of its own), the old lambdas, and per run the backtracker's old
+# off / factor 2 / min_col 0 where it relies on them.
+OLDB=(--no_clue_center --lambda_J 1 --lambda_Mahalanobis 1)
+OLDBT=(--backtrack_row_factor 2 --backtrack_min_col 0)
+
 gate_db() {
     [ -n "$GATE_DB" ] && [ ! -s "$GATE_DB" ] || return 0
     local t0=$SECONDS
     echo "[gate] building the 6.4 GB chain database on $(nproc) threads, once for this run" \
          "(DB_FILE=path keeps it for later runs)"
-    bin/E555_beamer data/seed_Edge5.txt data/borders_annealed_fix12.csv --num_rows 1 \
+    bin/E555_beamer data/seed_Edge5.txt data/borders_annealed_fix12.csv "${OLDB[@]}" --num_rows 1 \
         --top_bottoms 1 --top_columns 1 --beam_width 1 --stop_row 1 --threads "$(nproc)" \
         --db_file "$GATE_DB" --out_dir "$OUT/db_build" > "$OUT/db_build.log" \
         || { tail -5 "$OUT/db_build.log"; fail "building the chain database failed"; }
@@ -3901,7 +3908,7 @@ step_beamer_micro() {
     # score-SD, 8 is enormous and drowns the colour objective. The same stale
     # value came out of the pipelines; leaving the flag off exercises the
     # shipped default, which is what a smoke test should be testing.
-    CMD=(bin/E555_beamer data/seed_Edge5.txt --random_edges
+    CMD=(bin/E555_beamer data/seed_Edge5.txt --random_edges "${OLDB[@]}" --backtrack_row 0
          --samples 1 --top_columns 1 --beam_width 20000 --stop_row 10
          --rng_seed 1 --out_dir "$OUT/beam")
     if [ -n "$GATE_DB" ]; then CMD+=(--db_file "$GATE_DB"); fi
@@ -3923,8 +3930,8 @@ step_beamer_micro() {
     # No (bottom, column) pair runs twice in a run: E555_BORDER_KEYS writes the
     # key of every border run to stderr, and 80 tiny configs over 2 bottoms
     # must give 80 distinct keys.
-    DD=(bin/E555_beamer data/seed_Edge5.txt --random_edges --exhaust_border_color
-        --samples 2 --top_columns 40 --stop_row 8 --beam_width 1 --pool_factor 1
+    DD=(bin/E555_beamer data/seed_Edge5.txt --random_edges --exhaust_border_color "${OLDB[@]}"
+        --backtrack_row 0 --samples 2 --top_columns 40 --stop_row 8 --beam_width 1 --pool_factor 1
         --rng_seed 3 --threads 4 --out_dir "$OUT/beam_dd")
     if [ -n "$GATE_DB" ]; then DD+=(--db_file "$GATE_DB"); fi
     E555_BORDER_KEYS=1 "${DD[@]}" > "$OUT/beam_dd.log" 2> "$OUT/beam_dd.err" \
@@ -3951,7 +3958,7 @@ step_beamer_resume() {
     # The beam settings are pinned: the --max_emitted below is sized for them.
     # Border row 1 writes about 84,000 boards and rows 1-2 about 165,000, so the
     # stop at 120,000 falls inside border row 2.
-    CMD=(bin/E555_beamer data/seed_Edge5.txt data/borders_annealed_fix12.csv
+    CMD=(bin/E555_beamer data/seed_Edge5.txt data/borders_annealed_fix12.csv "${OLDB[@]}"
          --start_row 1 --num_rows 2 --top_bottoms 2 --top_columns 3 --beam_width 2000
          --stop_row 6 --rng_seed 5 --threads 4 --verbose
          --bc_window 3,3 --pool_factor 8 --beam_expand 4)
@@ -3987,7 +3994,7 @@ step_beamer_backtrack_dive() {
     # --no_top_dedup: the near-duplicate filter compares top rows under the
     # run's --backtrack_min_col, so a K=1 run would drop other twins than the
     # K=0 run its boards are checked against; beamer_min_col covers it.
-    CMD=(bin/E555_beamer data/seed_Edge5.txt data/borders_annealed_fix12.csv
+    CMD=(bin/E555_beamer data/seed_Edge5.txt data/borders_annealed_fix12.csv "${OLDB[@]}" "${OLDBT[@]}"
          --num_rows 1 --top_bottoms 1 --top_columns 1 --beam_width 2000
          --backtrack_row 8 --stop_row 10 --lambda_corners --rng_seed 7 --threads 4
          --no_top_dedup)
@@ -4021,7 +4028,7 @@ with open(sys.argv[2], "w") as o:
         o.write(f[0] + ", " + ", ".join(spins) + "\n")
 EOF
     for lam in 0 2; do
-        RSV=(bin/E555_beamer data/seed_Edge5.txt "$OUT/btd_rsv.csv"
+        RSV=(bin/E555_beamer data/seed_Edge5.txt "$OUT/btd_rsv.csv" "${OLDB[@]}" --backtrack_row 0
              --num_rows 2 --top_bottoms 1 --top_columns 1 --beam_width 2000
              --stop_row 9 --lambda_corners --lambda_reserve "$lam" --rng_seed 7 --threads 4)
         if [ -n "$GATE_DB" ]; then RSV+=(--db_file "$GATE_DB"); fi
@@ -4267,6 +4274,7 @@ step_beamer_exhaust_exact() {
     # (1..6) a cut would only change the beam's fill, so the check also
     # requires that no edge cut happened there.
     CMD=(bin/E555_beamer data/seed_Edge5.txt --random_edges --samples 2 --top_columns 1
+         "${OLDB[@]}" "${OLDBT[@]}"
          --beam_width 1000 --backtrack_row 6 --stop_row 10 --exhaust_inner_color 2
          --exhaust_check 10:8 --rng_seed 1 --threads 4)
     if [ -n "$GATE_DB" ]; then CMD+=(--db_file "$GATE_DB"); fi
@@ -4288,6 +4296,7 @@ EOF
     # --blackwood's default checks by stop row, and an explicit --exhaust_check
     # replacing every default, the stop row included (--print_cmd shows them).
     local bw=(bin/E555_beamer data/seed_Edge5.txt --random_edges --samples 1 --top_columns 1
+              "${OLDB[@]}" --backtrack_row_factor 2
               --blackwood --beam_width 300 --backtrack_row 5 --stop_row 12 --max_emitted 1
               --end_dive 10 --emit_score 480 --time_limit 20 --rng_seed 1 --threads 4 --print_cmd)
     if [ -n "$GATE_DB" ]; then bw+=(--db_file "$GATE_DB"); fi
@@ -4305,7 +4314,7 @@ EOF
 step_beamer_min_col() {
     if [ "${SKIP_BEAMER:-0}" = "1" ]; then echo "SKIPPED (SKIP_BEAMER=1)"; return 0; fi
     gate_db
-    CMD=(bin/E555_beamer data/seed_Edge5.txt data/borders_annealed_fix12.csv
+    CMD=(bin/E555_beamer data/seed_Edge5.txt data/borders_annealed_fix12.csv "${OLDB[@]}" "${OLDBT[@]}"
          --num_rows 1 --top_bottoms 1 --top_columns 2 --beam_width 2000
          --backtrack_row 7 --stop_row 10 --rng_seed 7 --threads 4)
     if [ -n "$GATE_DB" ]; then CMD+=(--db_file "$GATE_DB"); fi
@@ -4324,6 +4333,7 @@ step_beamer_min_col() {
     "${CMD[@]}" --backtrack_min_col 2 --out_dir "$OUT/mc_dd" > "$OUT/mc_dd.log" \
         || { tail -5 "$OUT/mc_dd.log"; fail "the near-duplicate run exited non-zero"; }
     RND=(bin/E555_beamer data/seed_Edge5.txt --random_edges --exhaust_border_color --samples 1 --top_columns 1
+         "${OLDB[@]}" --backtrack_row_factor 2
          --beam_width 2000 --backtrack_row 8 --stop_row 10 --backtrack_min_col 2 --rng_seed 3
          --threads 4 --out_dir "$OUT/mc_rnd2")
     if [ -n "$GATE_DB" ]; then RND+=(--db_file "$GATE_DB"); fi
