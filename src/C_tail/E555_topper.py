@@ -127,7 +127,8 @@ SOLID MODE (--solid)
     frame: this is the topper), hinted from phase 1. --det_time D bounds each
     board by CP-SAT's deterministic time as well, which repeats exactly at
     --threads 1 with a fixed --rng_seed. Score field = pieces placed. A wide
-    region is warm-started from a quick solve of the empty cells alone.
+    region is warm-started from a quick solve of the empty cells alone,
+    which is written if the wide solve finds nothing in time.
     Not with --locked_rows or --relax_breaks.
 
 CLUE PIECES
@@ -838,6 +839,8 @@ def solve_solid(pos, rot, tiles, free_cells, args, verbose, pins=(), hint=None, 
     hint_at = {hpos[p]: (p, hrot[p]) for p in range(NUM_PIECES) if hpos[p] != CSV_UNPLACED}
     for (c, p, s), v in x.items():
         m.AddHint(v, 1 if hint_at.get(c) == (p, s) else 0)
+    for c in region:                        # occupancy too, so the hint is a whole start
+        m.AddHint(occ[c], 1 if c in hint_at and (c, *hint_at[c]) in x else 0)
 
     ranks = max(1, args.top)
     if ranks == 1:
@@ -882,8 +885,8 @@ def solve_solid(pos, rot, tiles, free_cells, args, verbose, pins=(), hint=None, 
                     tpos[p], trot[p] = c, s
             sep, dist = hole_bias(tpos)
             boards.append((tpos, trot))
-            infos.append({"pieces": count + n_fixed, "bound": bound + n_fixed, "status": name1,
-                          "sep": sep, "dist": dist})
+            infos.append({"pieces": count + n_fixed, "bound": max(bound, count) + n_fixed,
+                          "status": name1, "sep": sep, "dist": dist})
             break
         # Phase 2: at this count, the fewest hole/piece joints, then holes nearest the frame.
         m2 = m.clone()
@@ -916,8 +919,10 @@ def solve_solid(pos, rot, tiles, free_cells, args, verbose, pins=(), hint=None, 
                 tpos[p], trot[p] = c, s
                 state[c] = (p, s)
         sep, dist = hole_bias(tpos)
+        # Phase 2 keeps >= count pieces; when phase 1 was not proved it may find more.
+        placed = sum(1 for q in tpos if q != CSV_UNPLACED)
         boards.append((tpos, trot))
-        infos.append({"pieces": count + n_fixed, "bound": bound + n_fixed, "status": name1,
+        infos.append({"pieces": placed, "bound": max(bound + n_fixed, placed), "status": name1,
                       "sep": sep, "dist": dist})
         if rank == 0:
             best_first = count
@@ -1048,19 +1053,24 @@ def solid_board(i, partial, tiles, args, holes, band_given, CL, clue_mask, write
         if reason == "infeasible" and args.solid_min:
             tally["refuted"] += 1
             print(f"none >= {args.solid_min} (proved) {sec:.1f}s", flush=True)
-        elif reason == "clue-unplaceable":
-            print("the clue cannot sit on its cell against its fixed neighbours; skipped", flush=True)
-        else:
-            tally["open"] += 1
-            if args.solid_min:
-                print(f"none >= {args.solid_min} found, not proved ({reason}) {sec:.1f}s", flush=True)
-            else:            # nothing found in time: the board as it starts
-                sep, dist = hole_bias(pos)
-                boards, infos = [(pos, rot)], [{"pieces": start, "bound": NUM_PIECES,
-                                                "status": reason, "sep": sep, "dist": dist}]
-                print(f"no solution in time ({reason}); writing the board as it starts", flush=True)
-        if not boards:
             return
+        if reason == "clue-unplaceable":
+            print("the clue cannot sit on its cell against its fixed neighbours; skipped", flush=True)
+            return
+        # Nothing found in time: the fill of the empty cells alone when there is
+        # one, else the board as it starts (under --solid_min, only if it reaches K).
+        if hint is not None:
+            fb, fi, what = hint, dict(qi[0], status=reason, bound=NUM_PIECES), "the fill of its empty cells"
+        else:
+            sep, dist = hole_bias(pos)
+            fb, fi, what = (pos, rot), {"pieces": start, "bound": NUM_PIECES, "status": reason,
+                                        "sep": sep, "dist": dist}, "the board as it starts"
+        if args.solid_min and fi["pieces"] < args.solid_min:
+            tally["open"] += 1
+            print(f"none >= {args.solid_min} found, not proved ({reason}) {sec:.1f}s", flush=True)
+            return
+        boards, infos = [fb], [fi]
+        print(f"no solution in time ({reason}); writing {what}", flush=True)
     f = infos[0]
     proved = f["status"] == "optimal"
     tally["proved" if proved else "open"] += 1
