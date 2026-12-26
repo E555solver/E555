@@ -285,7 +285,7 @@ static uint64_t g_solid_cfg_pass = 0;     /* ... boards with >= --solid_min */
 static uint64_t g_solid_pass_total = 0;
 /* Boards go to the dive engine (its cell form), not to the file as text. */
 static inline bool dive_form(void) { return g_end_dive || g_solid; }
-static int      g_emit_score     = 450;
+static int      g_emit_score     = 0;     /* --emit_score S: 0 = every dived board */
 static int      g_end_polish     = -1;    /* --end_polish R; -1 = off */
 static int      g_corner_seeds   = 4;     /* --corner_seeds N; 0 = off */
 static bool     g_emit_score_set = false;
@@ -310,12 +310,12 @@ static double   g_frac_rand       = 0.10;  /* flat across rows; see below */
 #define CLUE_FLOOR_FRAC 0.5
 static uint16_t g_clue_ci[4][CLUE_N];      /* catalog index of each oriented clue */
 static double   g_lambda_J        = DEF_LAMBDA_J;   /* --lambda_J, the closure weight */
-static uint32_t g_bc_nB           = 7;      /* --bc_window nB,nC; 1,1 = legacy */
+static uint32_t g_bc_nB           = 8;      /* --bc_window nB,nC; 1,1 = legacy */
 static uint32_t g_bc_nC           = 7;
-static double   g_bc_accept       = 1.0;    /* --bc_window_accept F: P(keep the best) */
+static double   g_bc_accept       = 0.9;    /* --bc_window_accept F: P(keep the best) */
 static uint32_t g_parent_cap      = 4;
 static bool     g_parent_cap_set  = false;
-static uint32_t g_pool_factor     = 64;
+static uint32_t g_pool_factor     = 100;
 /* Segment-A decode budget per requested child. Was --scan_factor; a sweep found
    8192 BYTE-identical to 1024 over 219 beam rows, because the per-parent quota
    is what actually binds (and at a starved row neither does), so it is a fixed
@@ -396,7 +396,7 @@ static int      g_partials_full    = 0;
 /* The partials --max_emitted counts: all of them, or none under --max_partials. */
 static inline uint64_t partials_in_budget(void);
 static long     g_top_bottoms      = 10;    /* leading bottoms per border row (<1 = all) */
-static long     g_top_columns      = 12;    /* leading left columns per bottom (<1 = all) */
+static long     g_top_columns      = 8;     /* leading left columns per bottom (<1 = all) */
 /* Selection temperature for the border ranks themselves, the same Gumbel knob
    the beam rows use. 0 = off, i.e. the greedy head of the ranking as before. */
 static double   g_tau_bottoms      = 0.0;
@@ -3237,7 +3237,7 @@ static void try_A(Expand *e, BeamCtx *ctx, uint32_t j, Scratch *sc) {
     /* Beam row, two regimes.
 
        BEAM AT CAPACITY -- up to B_TRY conflict-free B chains, and with
-       --bc_window nB,nC (default 7,7) up to nB workable B chains x nC C
+       --bc_window nB,nC (default 8,7) up to nB workable B chains x nC C
        completions are scored, of which the best is kept. The row's B and C
        segments -- 10 of its 14 pieces -- then stop being whatever the database's
        global, board-blind fan-out sort offered first, and the objective steers
@@ -8628,8 +8628,8 @@ static void usage(const char *a0) {
 "                         ones) and write the best (bare = 10000; default off)\n"
 "  --end_polish R         with --end_dive: hill-climb the best dives, then R\n"
 "                         kick-and-polish rounds (0 = polish only; default off)\n"
-"  --emit_score S         edges (of 480) a dived board needs to be written (default\n"
-"                         450)\n"
+"  --emit_score S         edges (of 480) a dived board needs to be written; stage-2\n"
+"                         dives go to boards within 4 of S (default 0 = every board)\n"
 "  --solid [M]            the most pieces with no break: every stop-row board (and\n"
 "                         --incomplete_top partial), its breaks lifted, gets M dives\n"
 "                         that leave holes instead of breaks, its 4 best then walked\n"
@@ -8648,17 +8648,17 @@ static void usage(const char *a0) {
 "  --parent_cap N         children per parent in the score-chosen part; doubled from\n"
 "                         beam_expand_row-1 (default 4, 16 with --blackwood;\n"
 "                         0 = uncapped)\n"
-"  --pool_factor N        candidate pool, in multiples of beam_width (default 64)\n"
+"  --pool_factor N        candidate pool, in multiples of beam_width (default 100)\n"
 "  --bc_window nB,nC      while the beam is full: score up to nB B chains x nC C\n"
-"                         chains per segment-A record and keep the best (default 7,7)\n"
+"                         chains per segment-A record and keep the best (default 8,7)\n"
 "  --bc_window_accept F   keep the window's best child with probability F, else the\n"
-"                         second best (default 1)\n"
+"                         second best (default 0.9)\n"
 
 "\n"
 "Sweep control:\n"
 "  --top_bottoms N        bottoms per border row, best first (<1 = all; default 10)\n"
 "  --top_columns N        left columns per bottom, ranked for that bottom (<1 = all;\n"
-"                         default 12)\n"
+"                         default 8)\n"
 "  --tau_bottoms T        sample the bottoms with probability ~ exp(rank/T) instead\n"
 "                         of the greedy head (0.1 mild, 2 near uniform; default 0)\n"
 "  --tau_columns T        the same for the left columns (default 0)\n"

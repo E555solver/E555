@@ -520,11 +520,11 @@ per-parent cap doubles there.
    order; a second visits the records the first did not reach in a random
    full-cycle order (random start, coprime stride), so no record is tried twice
    for one parent. Work per parent is bounded by `--pool_factor` (child quota,
-   x K per row) and a decode budget. **`--bc_window nB,nC`** (default 7,7): while
+   x K per row) and a decode budget. **`--bc_window nB,nC`** (default 8,7): while
    the beam is full, up to nB workable B chains x nC C completions are scored per
    A record and the best child kept; while it is below capacity every completion
    is kept, since selection would discard nothing anyway.
-   **`--bc_window_accept F`** (default 1) keeps that best child with probability
+   **`--bc_window_accept F`** (default 0.9) keeps that best child with probability
    F and the window's second best otherwise, for variety between runs.
 2. **Score** (5.5), after the feasibility test (5.6).
 3. **Select.** Children are deduplicated by a 64-bit frontier signature (a hash
@@ -1594,7 +1594,8 @@ side under `--free_edges`/`--random_edges`/`--backtrack_unlock_right`.
 
 1. **Stage 1**: M/10 dives per board.
 2. **Stage 2**: boards whose stage-1 best is `>= S-4` (`S` = `--emit_score`,
-   default 450), or the configuration's top 10% when that is fewer than 20%, get
+   default 0 in the beamer, so every board; 450 in the finalizer and the
+   diver), or the configuration's top 10% when that is fewer than 20%, get
    the remaining dives in 18 **cross-entropy rounds**. A weight `w(piece, cell)`
    steers only choices that would otherwise be random or ranked by room; after
    each round the top 5% of dives vote and
@@ -2058,14 +2059,14 @@ same stop-row boards or roots they write the same file at any thread count.
 | `--end_polish R` | off (3000 under `--solid --end_dive`) | polish plus R kick rounds; under `--solid`, R kicks over the whole dived board (0 = climb only) |
 | `--solid [M]` | off; bare 500 | the most pieces with no break, then the filter (5.11a) |
 | `--solid_min K` | 246; 245 with `--end_dive` | pieces a `--solid` fill needs to pass |
-| `--emit_score S` | 450 | matched edges a finished board needs to be written; without `--end_dive`, under `--backtrack_unlock_right` only and when given, the extended board's |
+| `--emit_score S` | 0 | matched edges a finished board needs to be written (and the stage-2 bar, 5.11); without `--end_dive`, under `--backtrack_unlock_right` only and when given, the extended board's |
 | `--corner_seeds N` | 4 | corner-seeded copies per board (with `--lambda_corners`) |
 | `--frac_rand F` | 0.10 | random selection band |
 | `--parent_cap N` | 4 (16 with `--blackwood`) | children per parent in the score band; 0 = uncapped |
-| `--pool_factor N` | 64 | candidate pool, x beam width; at least min(8, N) children per parent |
-| `--bc_window nB,nC` | 7,7 | B/C completions scored per A record while the beam is full; each 1..128 |
-| `--bc_window_accept F` | 1 | probability of keeping the window's best child, else its second best |
-| `--top_bottoms N`, `--top_columns N` | 10, 12 | bottoms per border row, columns per bottom; < 1 = all |
+| `--pool_factor N` | 100 | candidate pool, x beam width; at least min(8, N) children per parent |
+| `--bc_window nB,nC` | 8,7 | B/C completions scored per A record while the beam is full; each 1..128 |
+| `--bc_window_accept F` | 0.9 | probability of keeping the window's best child, else its second best |
+| `--top_bottoms N`, `--top_columns N` | 10, 8 | bottoms per border row, columns per bottom; < 1 = all |
 | `--tau_bottoms T`, `--tau_columns T` | 0 | ranking temperatures |
 | `--bail_columns N` | 0 | abandon a bottom after N barren columns |
 | `--time_limit T` | 600 | per configuration: the beam and the search, then each `--end_dive` batch again (5.11); T in seconds, or a number with `s`, `m`, `h` or `d` (`90`, `1.5m`, `2h`) |
@@ -2094,8 +2095,7 @@ ignored.
 
 A wider window examines fewer borders per hour but more of them reach the stop
 row, for more foundations per minute; 3,2 and 3,3 are close. The default is now
-7,7, with `--pool_factor 64` and `--beam_expand 1`: the settings in everyday use,
-whose extra scoring costs little time.
+8,7, with `--bc_window_accept 0.9`, `--pool_factor 100` and `--beam_expand 1`.
 
 ### 5.17 Performance and memory
 
