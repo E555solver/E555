@@ -963,14 +963,18 @@ static void dr_solid(const size_t *idx, size_t n) {
             uint16_t (*ip)[NUM_PIECES] = xmalloc(m * sizeof *ip);
             uint8_t  (*ir)[NUM_PIECES] = xmalloc(m * sizeof *ir);
             int *ik = xmalloc(m * sizeof *ik);
-            for (size_t i = 0; i < m; i++)
-                if (dv_result(i, ip[i], ir[i]) < 0) fatal("internal error: a solid fill was not dived");
-            for (size_t i = 0, j = 0; i < n; i++)
-                if (k[i] >= 0 && k[i] >= g_solid_min) ik[j++] = k[i];
+            /* The dived fills, in queue order; one the deadline left undived is
+               dropped, as the beamer does. Out of time, the walks keep each
+               dived board as it is (the incumbent). */
+            size_t nl = 0;
+            for (size_t i = 0, j = 0; i < n; i++) {
+                if (k[i] < 0 || k[i] < g_solid_min) continue;
+                if (dv_result(j++, ip[nl], ir[nl]) >= 0) ik[nl++] = k[i];
+            }
             dv_set_polish(g_polish);
             dv_local_search(true);
             dv_keeping(true);
-            for (size_t i = 0; i < m; i++) {
+            for (size_t i = 0; i < nl; i++) {
                 uint16_t lp[NUM_PIECES];
                 uint8_t  lr[NUM_PIECES];
                 for (int x = 0; x < NUM_PIECES; x++) {
@@ -1409,12 +1413,15 @@ int main(int argc, char **argv) {
             }
         }
         else if (!strcmp(argv[i], "--solid")) {
-            g_solid = DR_SOLID_DEFAULT;
-            if (i + 1 < argc && argv[i + 1][0] >= '0' && argv[i + 1][0] <= '9') {
-                const long v = atol(argv[++i]);
-                if (v < 10 || v > 1000000000L) fatal("--solid M must be in 10..1e9");
-                g_solid = (uint32_t)v;
+            /* Optional value, as in the beamer: a bare --solid means DR_SOLID_DEFAULT. */
+            long v = DR_SOLID_DEFAULT;
+            if (i + 1 < argc) {
+                char *end = NULL;
+                const long w = strtol(argv[i + 1], &end, 10);
+                if (end != argv[i + 1] && *end == '\0') { v = w; i++; }
             }
+            if (v < 10 || v > 1000000000L) fatal("--solid M must be in 10..1e9");
+            g_solid = (uint32_t)v;
         }
         else if (!strcmp(argv[i], "--solid_min") && i + 1 < argc) {
             g_solid_min = atoi(argv[++i]);
