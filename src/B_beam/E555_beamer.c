@@ -8130,7 +8130,7 @@ static void print_summary(double wall_total, double init_s, double sweep_s) {
         }
     }
     if (g_prefix[0]) printf("[sum] run prefix: %s -> %s\n", g_prefix, g_out_dir);
-    printf("[sum] scores:");
+    printf("[sum] %s:", g_solid && !g_end_dive ? "solid pieces" : "scores");
     int shown = 0;
     bool more = false;
     uint64_t sn = 0; double ssum = 0.0;
@@ -8256,8 +8256,9 @@ static void solid_config(void) {
         dv_run(g_board_id_str);
         g_dive_cfg_undived += dv_last_undived();
         g_undived_total += dv_last_undived();
-        if (polish >= 0 && !g_stop) {
-            /* Walk each dived board over the whole board, clues in place aside. */
+        if (polish >= 0) {
+            /* Walk each dived board over the whole board, clues in place aside.
+               Stopped or out of time, a walk keeps its dived board as it is. */
             size_t nl = 0;
             for (size_t i = 0; i < m; i++) {
                 uint16_t ip[NUM_PIECES];
