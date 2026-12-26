@@ -248,7 +248,20 @@ static inline bool row_is_stop(uint32_t row) {
 /* --end_dive M (0 = off): stop-row boards are completed by M random dives
    each and emitted by score (>= --emit_score S) instead of written as found. */
 #define DV_M_DEFAULT 10000         /* --end_dive without a value */
+#define SL_M_DEFAULT 2000          /* --solid without a value */
+#define SL_MIN_DEFAULT 246         /* --solid_min */
+#define SL_DIVE_DEFAULT 1000       /* --end_dive without a value, under --solid */
+#define SL_POLISH_DEFAULT 3000     /* --end_polish, under --solid --end_dive */
 static uint32_t g_end_dive       = 0;
+static uint32_t g_solid          = 0;     /* --solid [M]: solid dives per board; 0 = off */
+static int      g_solid_min      = SL_MIN_DEFAULT;   /* --solid_min K */
+static bool     g_solid_min_set  = false;
+static uint64_t g_solid_queued   = 0;     /* boards queued into this configuration's solid batch */
+static int      g_solid_cfg_best = -1;    /* this configuration's solid batch: best pieces, */
+static uint64_t g_solid_cfg_pass = 0;     /* ... boards with >= --solid_min */
+static uint64_t g_solid_pass_total = 0;
+/* Boards go to the dive engine (its cell form), not to the file as text. */
+static inline bool dive_form(void) { return g_end_dive || g_solid; }
 static int      g_emit_score     = 450;
 static int      g_end_polish     = -1;    /* --end_polish R; -1 = off */
 static int      g_corner_seeds   = 4;     /* --corner_seeds N; 0 = off */
@@ -261,7 +274,7 @@ static inline bool mincol_cuts(void) {
 }
 /* --emit_score as a floor on written boards without --end_dive (unlock only). */
 static inline bool score_cuts(void) {
-    return g_unlock_right && g_emit_score_set && !g_end_dive;
+    return g_unlock_right && g_emit_score_set && !dive_form();
 }
 static uint32_t g_beam_expand     = 1;
 static uint32_t g_beam_expand_row = 7;
@@ -332,6 +345,7 @@ static uint32_t g_exin_dem_skip    = 0;      /* marked colours the closure's dem
    schedule does (bw_default_checks); see PROJECT_E555.md 5.9. */
 static bool     g_blackwood        = false;
 static bool     g_stop_row_set = false, g_end_dive_set = false, g_end_polish_set = false;
+static bool     g_end_dive_bare = false;   /* --end_dive without a value */
 #define BW_C1 14      /* E555 colours of his inner heuristic sides 10 and 16 */
 #define BW_C2 22
 static uint64_t g_exhaust_cfgs[MAX_EDGE_SIDE_COLOR + 1];  /* configs run, by colour used up (0 = plain) */
@@ -539,7 +553,7 @@ static size_t     g_left_filter_cap = 0;
 static bool g_budget_hit = false;
 static uint64_t dv_written_budget(void);
 static uint64_t budget_count(void) {
-    return g_end_dive ? dv_written_budget() : g_stats.emitted_total + partials_in_budget();
+    return dive_form() ? dv_written_budget() : g_stats.emitted_total + partials_in_budget();
 }
 static bool partials_budget_spent(void) {
     /* With --end_dive the budget caps the dived output: once it is spent the
@@ -554,7 +568,7 @@ static void partials_budget_announce(void) {
     if (!g_budget_hit) return;
     g_budget_hit = false;
     printf("[sweep] max_emitted reached (%" PRIu64 " boards %s).\n",
-           budget_count(), g_end_dive ? "written" : "reported");
+           budget_count(), dive_form() ? "written" : "reported");
     fflush(stdout);
 }
 
@@ -1517,6 +1531,11 @@ static void partial_outputs_close(void) {
 static void partial_outputs_open_base(const char *base) {
     static const char *const suffix[PFILE_N] = { "_partial", "_partial_B" };
     char path[1152];
+    if (g_solid) {                  /* --solid: the partials join the solid batch */
+        printf("[out] incomplete-top partials -> the solid search, written with the "
+               "completions when they pass\n");
+        return;
+    }
     for (int k = 0; k < PFILE_N; k++) {
         if (k == PFILE_B && g_backtrack_row) continue;   /* one-break boards only */
         snprintf(path, sizeof path, "%s%s.csv", base, suffix[k]);
@@ -1746,6 +1765,9 @@ static int format_board_tail(const RowChoice rows[EDGE_LEN], int row,
     return (int)(p - out);
 }
 
+static int prepare_slot(const uint32_t pos[NUM_PIECES], const uint32_t rot[NUM_PIECES],
+                        char *slot, uint16_t *score);
+
 /* Emit one --incomplete_top partial: the parent's ancestry plus the stop-row
    segments named by colmask. Reconstruction, keys and formatting are parallel;
    only the dedup and the write are serialised. */
@@ -1753,7 +1775,7 @@ static void emit_incomplete(const BeamCtx *ctx, const BeamEntry *parent,
                             const RowChoice *mv, int row, uint16_t colmask) {
     PartialKind kind = partial_kind_from_mask(colmask);
     FILE **fp = &g_partial_fp[partial_file_of(kind)];
-    if (!*fp) return;
+    if (!*fp && !g_solid) return;
 
     RowChoice rows[EDGE_LEN];
     rows[row] = *mv;
@@ -1771,17 +1793,31 @@ static void emit_incomplete(const BeamCtx *ctx, const BeamEntry *parent,
     partial_keys(parent->used, kind, orient, seq, n, keys);
 
     char line[EMIT_LINE_MAX];
-    int len = format_board_tail(rows, row, colmask, orient, NULL, line);
+    int len;
+    if (g_solid) {                  /* --solid: into the configuration's solid batch */
+        uint32_t pos[NUM_PIECES], rot[NUM_PIECES];
+        uint16_t sc;
+        board_arrays(rows, row, colmask, orient, NULL, pos, rot);
+        len = prepare_slot(pos, rot, line, &sc);
+    } else
+        len = format_board_tail(rows, row, colmask, orient, NULL, line);
 
     #pragma omp critical(e555_incomplete)
     {
-        if (*fp && partial_dedup_accept(keys, n) && !partial_cap_drop()) {
+        if ((*fp || g_solid) && partial_dedup_accept(keys, n) && !partial_cap_drop()) {
             g_part_total[kind]++;
             g_part_count[kind]++;
             g_partial_count++;
             uint64_t sol_idx = g_partial_total++;
-            fprintf(*fp, "%s, %" PRIu64, g_board_id_str, sol_idx);
-            fwrite(line, 1, (size_t)len, *fp);
+            if (g_solid) {
+                uint16_t pid[NUM_PIECES];
+                memcpy(pid, line, sizeof pid);
+                dv_add(pid, (const uint8_t *)line + sizeof pid);
+                g_solid_queued++;
+            } else {
+                fprintf(*fp, "%s, %" PRIu64, g_board_id_str, sol_idx);
+                fwrite(line, 1, (size_t)len, *fp);
+            }
         }
     }
 }
@@ -3975,11 +4011,11 @@ static void top_add(TopList *t, int v, uint64_t row) {
 static void dive_row_written(int score) { top_add(&g_top_score, score, g_file_rows++); }
 
 /* A whole board as per-piece position/rotation vectors, into an emission
-   slot: the text tail, or under --end_dive the dive engine's cell form. */
+   slot: the text tail, or under --end_dive / --solid the dive engine's cell form. */
 static int prepare_slot(const uint32_t pos[NUM_PIECES], const uint32_t rot[NUM_PIECES],
                         char *slot, uint16_t *score) {
     *score = 0;
-    if (!g_end_dive) {
+    if (!dive_form()) {
         *score = (uint16_t)board_score(pos, rot);
         char *p = slot;
         for (int i = 0; i < NUM_PIECES; i++) { *p++ = ','; *p++ = ' '; p = u32a(p, pos[i]); }
@@ -4006,10 +4042,11 @@ static int prepare_board(const RowChoice rows[EDGE_LEN], int row, int orient,
 /* Write one board, or queue it for the dives; returns the data row it was
    written to (UINT64_MAX when queued). */
 static uint64_t emit_board_line(const char *slot, size_t len) {
-    if (g_end_dive) {
+    if (dive_form()) {
         uint16_t pid[NUM_PIECES];
         memcpy(pid, slot, sizeof pid);
         dv_add(pid, (const uint8_t *)slot + sizeof pid);
+        g_solid_queued += g_solid > 0;
         return UINT64_MAX;
     }
     fprintf(g_completions_fp, "%s, %" PRIu64, g_board_id_str, g_solution_idx++);
@@ -4076,7 +4113,7 @@ static void emit_stop_row(BeamCtx *ctx, const BeamEntry *beam, uint32_t kept, in
             const uint64_t at = emit_board_line(g_emit_lines + (size_t)k * EMIT_LINE_MAX,
                                                 (size_t)g_emit_lens[k]);
             g_stats.emitted_total++;
-            if (!g_end_dive) { g_score_hist[g_emit_sc[k]]++; top_add(&g_top_score, g_emit_sc[k], at); }
+            if (!dive_form()) { g_score_hist[g_emit_sc[k]]++; top_add(&g_top_score, g_emit_sc[k], at); }
             if (g_corners_on) tc_tally(g_emit_corner[k]);
             if (g_top_n) rsv_tally(g_emit_rsv[k]);
         }
@@ -6547,7 +6584,7 @@ static void bt_out_push(BtNode *o, BtCtx *x, int stop, bool brk) {
     int layers = 0;
     /* --incomplete_top: the extension's second pass, with one break, for
        one-break stop rows and, when the dives add breaks anyway, every board. */
-    const bool ext_brk = bt_breaks() && (brk || g_end_dive);
+    const bool ext_brk = bt_breaks() && (brk || dive_form());
     if (g_unlock_right) {
         /* K = --backtrack_min_col band columns may stay open: layers 1..H-K must be whole. */
         const int need = (int)(g_unlock_right - g_bt_min_col);
@@ -6584,7 +6621,7 @@ static void bt_out_push(BtNode *o, BtCtx *x, int stop, bool brk) {
         partial_keys(x->lvl[stop - 1].used, PART_BRK, orient, seq, brk_keys_n(),
                      &o->pkey[(size_t)o->n * (EDGE_LEN + 1)]);
         o->sc[o->n] = 0;
-        const int len = g_end_dive
+        const int len = dive_form()
             ? prepare_board(x->rows, stop, orient, &ext, o->buf + o->len, &o->sc[o->n])
             : format_board_tail(x->rows, stop, ROWMASK_FULL, orient, &ext, o->buf + o->len);
         o->len += (size_t)len;
@@ -7012,6 +7049,13 @@ static void bt_emit_top(const BtNode *o, uint32_t i, size_t end) {
 /* A partial's line in _partial.csv, or under --end_dive its slot in the dive
    batch of the partials. */
 static void bt_partial_out(const BtNode *o, uint32_t i, size_t end, uint64_t sol_idx) {
+    if (g_solid) {                  /* the same solid batch as the perfect boards */
+        uint16_t pid[NUM_PIECES];
+        memcpy(pid, o->buf + o->off[i], sizeof pid);
+        dv_add(pid, (const uint8_t *)o->buf + o->off[i] + sizeof pid);
+        g_solid_queued++;
+        return;
+    }
     if (g_end_dive) {
         if (g_brk_qn == g_brk_qcap) {
             g_brk_qcap = g_brk_qcap ? g_brk_qcap * 2 : 256;
@@ -7043,14 +7087,14 @@ static void bt_emit_node(const BtNode *o, uint64_t *boards) {
         const uint64_t at = emit_board_line(o->buf + o->off[i], end - o->off[i]);
         g_stats.emitted_total++; g_bt.emitted++;
         if (o->eb[i]) g_bt_run.ext_brk_full++;
-        if (!g_end_dive) { g_score_hist[o->sc[i]]++; top_add(&g_top_score, o->sc[i], at); }
+        if (!dive_form()) { g_score_hist[o->sc[i]]++; top_add(&g_top_score, o->sc[i], at); }
         if (alt_ext()) g_sb_written++;
         else if (g_extend_nodes) {
             /* --backtrack_unlock_right: whole layers rather than whole columns */
             const int n = o->ex[i], cols = g_unlock_right ? o->ly[i]
                                          : g_cap_top ? cap_cols(o->cp[i]) : ext_cols_n(n, (int)g_stop_row);
             g_ext_hist[n]++;
-            if (!g_end_dive) top_add(&g_top_ext, n, at);
+            if (!dive_form()) top_add(&g_top_ext, n, at);
             g_bt_run.ext_cells += (uint64_t)n; g_bt_run.ext_cols += (uint64_t)cols;
             if (n > g_bt_run.ext_max) g_bt_run.ext_max = n;
             if (cols > g_bt_run.ext_cols_max) g_bt_run.ext_cols_max = cols;
@@ -7065,7 +7109,7 @@ static void bt_emit_node(const BtNode *o, uint64_t *boards) {
 /* --max_emitted counts written boards; under --end_dive it caps the dived
    output instead and never stops the search. */
 static inline bool bt_budget_spent(void) {
-    return g_max_partials && !g_end_dive
+    return g_max_partials && !dive_form()
         && g_stats.emitted_total + partials_in_budget() >= g_max_partials;
 }
 
@@ -7712,7 +7756,7 @@ static void print_summary_detail(double wall_total, double init_s, double sweep_
                    g_bt_run.ext_cap);
         }
     }
-    if (g_end_dive) dv_print_summary(wall_total);
+    if (dive_form()) dv_print_summary(wall_total);
     if (g_rsv_boards)
         printf("[sum] reserve at stop row: TOP pieces still free, mean %.2f of %.2f over %" PRIu64
                " board(s) (--lambda_reserve %.3g)\n",
@@ -7821,11 +7865,13 @@ static void print_summary(double wall_total, double init_s, double sweep_s) {
     if (g_verbose) print_summary_detail(wall_total, init_s, sweep_s);
 
     const double bt_t = g_backtrack_row ? g_bt_run.t : 0.0;
-    const double dv_t = g_end_dive ? dv_seconds() : 0.0;
+    const double sl_t = g_solid ? dv_solid_seconds() : 0.0;
+    const double dv_t = (g_end_dive ? dv_seconds() : 0.0) + sl_t;
     const double beam_t = sweep_s - bt_t - dv_t > 0.0 ? sweep_s - bt_t - dv_t : 0.0;
     printf("[sum] time: init %s, beam %s", fmt_dur(b1, sizeof b1, init_s), fmt_dur(b2, sizeof b2, beam_t));
     if (g_backtrack_row) printf(", backtrack %s", fmt_dur(b1, sizeof b1, bt_t));
-    if (g_end_dive)      printf(", dives %s", fmt_dur(b1, sizeof b1, dv_t));
+    if (g_solid)         printf(", solid %s", fmt_dur(b1, sizeof b1, sl_t));
+    if (g_end_dive)      printf(", dives %s", fmt_dur(b1, sizeof b1, dv_t - sl_t));
     printf("\n");
     if (g_stats.configs) {
         printf("[sum] configs: %" PRIu64 ", %.1f s each; %" PRIu64 " reached row %u",
@@ -7937,7 +7983,10 @@ static void print_summary(double wall_total, double init_s, double sweep_s) {
                                    g_unlock_right - g_bt_min_col);
     }
     if (score_cuts())                         printf(", below emit_score %" PRIu64, g_bt_run.cut_score);
-    if (g_end_dive)                           printf(", dived %" PRIu64, dv_boards());
+    if (g_solid)                              printf(", solid-searched %" PRIu64 ", %" PRIu64
+                                                     " with >= %d pieces", dv_solid_boards(),
+                                                     g_solid_pass_total, g_solid_min);
+    if (g_end_dive && !g_solid)               printf(", dived %" PRIu64, dv_boards());
     if (g_undived_total) printf(" (%" PRIu64 " left without a dive: --time_limit)", g_undived_total);
     printf(", written %" PRIu64 "\n", g_written_total);
     if (g_incomplete_top) {
@@ -8061,7 +8110,8 @@ static void print_summary(double wall_total, double init_s, double sweep_s) {
     bool more = false;
     uint64_t sn = 0; double ssum = 0.0;
     for (int sc = DV_EDGES; sc >= 0; sc--) {
-        const uint64_t n = g_end_dive ? dv_score_count(sc) - g_brk_hist[sc] : g_score_hist[sc];
+        const uint64_t n = g_end_dive ? dv_score_count(sc) - g_brk_hist[sc]
+                         : g_solid ? dv_solid_count(sc) : g_score_hist[sc];
         if (!n) continue;
         sn += n; ssum += (double)sc * (double)n;
         if (shown == SCORE_LINE_MAX) { more = true; continue; }
@@ -8126,7 +8176,100 @@ static void dive_deadline(void) {
     dv_set_deadline(t);
 }
 
+/* --solid: the configuration's boards (stop-row boards and --incomplete_top
+   partials, their breaks lifted) get solid dives, the most pieces with no break,
+   within --time_limit. Without --end_dive the fills with >= --solid_min pieces
+   are written (score = pieces). With it those fills are dived instead, within a
+   --time_limit of their own, and then walked over the whole board from the dived
+   board (--end_polish kicks, never worse); one row each, at --emit_score, the id
+   naming the solid count (_s<K>). */
+/* Solid mode is on from dv_init on, so the boards are queued as solid roots
+   (breaks lifted, no corner seeds); the chain turns it off for its dives and
+   back on at the end. */
+static void solid_config(void) {
+    const bool by_side = !g_free_edges && !g_random_edges && !g_unlock_right && !g_sb_K;
+    dv_frame(by_side);
+    dv_keeping(!g_end_dive);
+    dive_deadline();
+    dv_run(g_board_id_str);
+    g_dive_cfg_undived = dv_last_undived();
+    g_undived_total += g_dive_cfg_undived;
+    g_solid_cfg_best = dv_last_best();
+    const size_t n = dv_last_boards();
+    g_solid_queued = 0;
+    g_solid_cfg_pass = 0;
+    if (!g_end_dive) {
+        const uint64_t w0 = dv_written();
+        dv_flush_max(g_completions_fp, batch_room(g_max_partials, dv_written()));
+        g_solid_cfg_pass = dv_written() - w0;
+        g_solid_pass_total += g_solid_cfg_pass;
+        return;
+    }
+    uint16_t (*pid)[NUM_PIECES] = xmalloc((n ? n : 1) * sizeof *pid);
+    uint8_t  (*rot)[NUM_PIECES] = xmalloc((n ? n : 1) * sizeof *rot);
+    int *k = xmalloc((n ? n : 1) * sizeof *k);
+    size_t m = 0;
+    for (size_t i = 0; i < n; i++) {
+        const int pieces = dv_result(i, pid[m], rot[m]);
+        if (pieces < 0 || pieces < g_solid_min) continue;
+        k[m++] = pieces;
+    }
+    dv_solid(false, 0, 0);
+    g_solid_cfg_pass = m;
+    g_solid_pass_total += m;
+    const int polish = g_end_polish;
+    if (m && !g_stop) {
+        dv_seeding(false);
+        dv_set_polish(-1);
+        dv_keeping(polish < 0);
+        for (size_t i = 0; i < m; i++) {
+            DvQueue o = { .solid = k[i] };
+            dv_queue(pid[i], rot[i], &o);
+        }
+        dive_deadline();
+        dv_run(g_board_id_str);
+        g_dive_cfg_undived += dv_last_undived();
+        g_undived_total += dv_last_undived();
+        if (polish >= 0 && !g_stop) {
+            /* Walk each dived board over the whole board, clues in place aside. */
+            size_t nl = 0;
+            for (size_t i = 0; i < m; i++) {
+                uint16_t ip[NUM_PIECES];
+                uint8_t  ir[NUM_PIECES];
+                if (dv_result(i, ip, ir) < 0) continue;
+                memcpy(pid[nl], ip, sizeof ip);
+                memcpy(rot[nl], ir, sizeof ir);
+                k[nl++] = k[i];
+            }
+            dv_set_polish(polish);
+            dv_local_search(true);
+            dv_keeping(true);
+            for (size_t i = 0; i < nl; i++) {
+                uint16_t lp[NUM_PIECES];
+                uint8_t  lr[NUM_PIECES];
+                for (int x = 0; x < NUM_PIECES; x++) {
+                    const bool clue = dv_on_clue(x, pid[i][x], rot[i][x]);
+                    lp[x] = clue ? pid[i][x] : DV_EMPTY;
+                    lr[x] = clue ? rot[i][x] : 0;
+                }
+                DvQueue o = { .inc_pid = pid[i], .inc_rot = rot[i], .solid = k[i] };
+                dv_queue(lp, lr, &o);
+            }
+            dive_deadline();
+            dv_run(g_board_id_str);
+            dv_local_search(false);
+        }
+        dv_flush_max(g_completions_fp, batch_room(g_max_partials, dv_written()));
+        g_dive_cfg_best = dv_last_best();
+    }
+    dv_keeping(true);
+    dv_set_polish(polish);
+    dv_solid(true, g_solid_min, g_solid);      /* the next configuration's boards */
+    free(pid); free(rot); free(k);
+}
+
 static void dive_config(void) {
+    if (g_solid) { solid_config(); return; }
     dv_frame(!g_free_edges && !g_random_edges && !g_unlock_right && !g_sb_K);
     dive_deadline();
     dv_run(g_board_id_str);
@@ -8459,6 +8602,16 @@ static void usage(const char *a0) {
 "                         kick-and-polish rounds (0 = polish only; default off)\n"
 "  --emit_score S         edges (of 480) a dived board needs to be written (default\n"
 "                         450)\n"
+"  --solid [M]            the most pieces with no break: every stop-row board (and\n"
+"                         --incomplete_top partial), its breaks lifted, gets M dives\n"
+"                         that leave holes instead of breaks, its 4 best then walked\n"
+"                         by window refills; only fills with >= --solid_min pieces\n"
+"                         are written (score = pieces), or with --end_dive dived and\n"
+"                         written by edges, ids tagged _s<pieces> (bare = 2000)\n"
+"  --solid_min K          pieces a --solid fill needs (default 246)\n"
+"                         Under --solid: a bare --end_dive is 1000 dives, and\n"
+"                         --end_polish R (default 3000; 0 = climb only) walks each\n"
+"                         dived board over the whole board, R kicks, never worse\n"
 "  --corner_seeds N       with --end_dive and --lambda_corners: also dive N copies\n"
 "                         with a top corner block fixed (default 4)\n"
 "\n"
@@ -8573,6 +8726,7 @@ static void print_cmd(const char *a0, const char *seed_path, const char *csv_pat
     if (g_cb_C)          printf(" --center_block %d,%d", g_cb_C, g_cb_R);
     if (g_backtrack_row && !g_top_dedup && !alt_ext()) printf(" --no_top_dedup");
     if (g_hinges) printf(" --emit_hinges %u", g_hinges);
+    if (g_solid) printf(" --solid %u --solid_min %d", g_solid, g_solid_min);
     if (g_end_dive) printf(" --end_dive %u", g_end_dive);
     if (g_end_dive && g_end_polish >= 0) printf(" --end_polish %d", g_end_polish);
     if (g_end_dive || score_cuts()) printf(" --emit_score %d", g_emit_score);
@@ -8652,8 +8806,8 @@ static const char *sweep_reason(const BeamResult *br) {
    totals of both. Set after the configuration's dives by cfg_count_written. */
 static void cfg_count_written(uint64_t dv_written_before) {
     g_cfg_found   = g_backtrack_row ? g_bt_run.cfg_found : (uint64_t)g_emit_count;
-    g_cfg_written = g_end_dive ? dv_written() - dv_written_before - g_brk_cfg_written
-                               : (uint64_t)g_emit_count;
+    g_cfg_written = dive_form() ? dv_written() - dv_written_before - g_brk_cfg_written
+                                : (uint64_t)g_emit_count;
     g_found_total += g_cfg_found; g_written_total += g_cfg_written;
 }
 
@@ -8740,6 +8894,7 @@ static void sweep_report(const char *group, long li, const BeamResult *br, doubl
             if (score_cuts()) printf(" below_score=%" PRIu64, g_bt_run.cfg_cut_score);
             if (g_unlock_right && g_bt_run.cfg_root_rep)
                 printf(" root_repeats=%" PRIu64, g_bt_run.cfg_root_rep);
+            if (g_solid) printf(" solid=%d/%" PRIu64, g_solid_cfg_best, g_solid_cfg_pass);
             printf(" written=%" PRIu64, g_cfg_written);
             if (g_end_dive && g_dive_cfg_best >= 0) printf(" best=%d", g_dive_cfg_best);
             if (g_incomplete_top && g_partial_count) printf(" partials=%zu", g_partial_count);
@@ -8779,7 +8934,8 @@ static void sweep_report(const char *group, long li, const BeamResult *br, doubl
     printf("[sweep] %sl%ld %s emitted=%zu", group, li, key, g_emit_count);
     if (g_incomplete_top) printf(" partials=%zu part_total=%zu", g_partial_count, g_partial_total);
     if (g_dive_cfg_undived) printf(" undived=%" PRIu64 " (time)", g_dive_cfg_undived);
-    if (g_end_dive) printf(" written=%" PRIu64 " wall=%.1fs\n", dv_written() - g_brk_written, wall);
+    if (g_solid) printf(" solid=%d/%" PRIu64, g_solid_cfg_best, g_solid_cfg_pass);
+    if (dive_form()) printf(" written=%" PRIu64 " wall=%.1fs\n", dv_written() - g_brk_written, wall);
     else            printf(" sol_total=%" PRIu64 " wall=%.1fs\n", g_solution_idx, wall);
     fflush(stdout);
 }
@@ -9010,13 +9166,29 @@ int main(int argc, char *argv[]) {
             /* The value is optional, as for --lambda_corners: a bare --end_dive
                means DV_M_DEFAULT dives per board. */
             long v = DV_M_DEFAULT;
+            g_end_dive_bare = true;
+            if (i + 1 < argc) {
+                char *end = NULL;
+                long w = strtol(argv[i + 1], &end, 10);
+                if (end != argv[i + 1] && *end == '\0') { v = w; i++; g_end_dive_bare = false; }
+            }
+            if (v < 10 || v > 1000000000L) fatal("--end_dive must be in 10..1000000000");
+            g_end_dive = (uint32_t)v; g_end_dive_set = true;
+        }
+        else if (!strcmp(argv[i], "--solid")) {
+            /* Optional value, as for --end_dive: a bare --solid means SL_M_DEFAULT. */
+            long v = SL_M_DEFAULT;
             if (i + 1 < argc) {
                 char *end = NULL;
                 long w = strtol(argv[i + 1], &end, 10);
                 if (end != argv[i + 1] && *end == '\0') { v = w; i++; }
             }
-            if (v < 10 || v > 1000000000L) fatal("--end_dive must be in 10..1000000000");
-            g_end_dive = (uint32_t)v; g_end_dive_set = true;
+            if (v < 10 || v > 1000000000L) fatal("--solid must be in 10..1000000000");
+            g_solid = (uint32_t)v;
+        }
+        else if (!strcmp(argv[i], "--solid_min") && i+1 < argc) {
+            g_solid_min = atoi(argv[++i]); g_solid_min_set = true;
+            if (g_solid_min < 0 || g_solid_min > NUM_PIECES) fatal("--solid_min must be in 0..256");
         }
         else if (!strcmp(argv[i], "--corner_seeds") && i+1 < argc) {
             g_corner_seeds = atoi(argv[++i]);
@@ -9320,6 +9492,12 @@ int main(int argc, char *argv[]) {
         g_aux_on = g_aux_on || g_exin_bias;
     }
     if (g_emit_score < 0 || g_emit_score > 480) fatal("--emit_score must be in 0..480");
+    if (g_solid_min_set && !g_solid) fatal("--solid_min is the floor of --solid: add --solid");
+    if (g_solid) {
+        if (g_end_dive_bare) g_end_dive = SL_DIVE_DEFAULT;
+        if (g_end_dive && !g_end_polish_set) g_end_polish = SL_POLISH_DEFAULT;
+        if (g_hinges) fatal("--emit_hinges writes raw rows: not with --solid");
+    }
     if (g_end_polish >= 0 && !g_end_dive)
         fprintf(stderr, "[warn] --end_polish has no effect without --end_dive\n");
     if (g_emit_score_set && !g_end_dive && !g_unlock_right)
@@ -9541,7 +9719,18 @@ int main(int argc, char *argv[]) {
     if (g_prefix[0])
         printf("[cfg] run prefix: %s (boards are named %s_<config>) -> %s\n",
                g_prefix, g_prefix, g_out_dir);
-    if (g_end_dive) {
+    if (g_solid) {
+        printf("[cfg] solid=%u solid_min=%d (each stop-row board%s, its breaks lifted, gets %u "
+               "dives that leave holes rather than breaks, then its 4 best walked by window "
+               "refills; fills with >= %d pieces %s)\n", g_solid, g_solid_min,
+               g_incomplete_top ? " and partial" : "", g_solid, g_solid_min,
+               g_end_dive ? "are dived and written by edges, ids tagged _s<pieces>"
+                          : "are written, score = pieces");
+        if (g_end_dive && g_end_polish >= 0)
+            printf("[cfg] end_polish=%d under --solid: each dived board is then walked over the "
+                   "whole board, %d kicks, never worse\n", g_end_polish, g_end_polish);
+    }
+    if (g_end_dive && !g_solid) {
         printf("[cfg] end_dive=%u (stage 1 %u dives per stop-row board, stage 2 %u more for "
                "boards >= S-4, or the top 10%% if that is under 20%%) emit_score=%d\n",
                g_end_dive, g_end_dive / 10, g_end_dive - g_end_dive / 10, g_emit_score);
@@ -9723,7 +9912,7 @@ int main(int argc, char *argv[]) {
     for (int t = 0; t < g_nthreads; t++) { scratch[t] = xmalloc(sizeof(Scratch)); memset(scratch[t], 0, sizeof(Scratch)); }
 
     signal(SIGINT, handle_stop); signal(SIGTERM, handle_stop);
-    if (g_end_dive) {
+    if (dive_form()) {
         DvParams dp = {
             .dives = g_end_dive, .emit_score = g_emit_score, .polish = g_end_polish,
             .corner_seeds = g_corner_seeds, .seed_corners = g_corners_on,
@@ -9734,6 +9923,7 @@ int main(int argc, char *argv[]) {
         };
         dv_init(&dp);
         dv_set_row_hook(dive_row_written);
+        if (g_solid) dv_solid(true, g_solid_min, g_solid);
     }
     hg_start();
     double t_sweep0 = omp_get_wtime();
@@ -9876,7 +10066,7 @@ int main(int argc, char *argv[]) {
                 BeamResult br = beam_search_config(&ctx, scratch, cfg_hash, slice_end);
                 const uint64_t w0 = dv_written();
                 g_dive_cfg_undived = 0;
-                if (g_end_dive) dive_config();
+                if (dive_form()) dive_config();
                 cfg_count_written(w0);
                 hg_config_done();
                 { char grp[64]; snprintf(grp, sizeof grp, "rndb%zu", bi);
@@ -10029,7 +10219,7 @@ int main(int argc, char *argv[]) {
                 BeamResult br = beam_search_config(&ctx, scratch, cfg_hash, slice_end);
                 const uint64_t w0 = dv_written();
                 g_dive_cfg_undived = 0;
-                if (g_end_dive) dive_config();
+                if (dive_form()) dive_config();
                 cfg_count_written(w0);
                 hg_config_done();
                 sweep_report(blab, (long)li, &br, omp_get_wtime()-tc0);

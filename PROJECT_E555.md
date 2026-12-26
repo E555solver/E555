@@ -1641,6 +1641,67 @@ Polish is the largest gain: `10000/20000` beat `50000` dives on all 35 boards
 by 3.7 edges on average, in less time. Past ~10000 dives, spend time on polish
 rounds.
 
+### 5.11a Solid search, then dives (`--solid`, `--solid_min`)
+
+`--solid [M]` ranks a configuration's boards by **solid pieces**, placed pieces
+with no broken edge, and writes only the good ones. It works on every board the
+run would write or dive: stop-row boards from the beam, the backtracker, the
+column extension, `--center_block` or `--sideburns`, and with
+`--incomplete_top` the partials too (their own file is not written). Each board,
+in its configuration's batch:
+
+1. **Lift.** Both pieces of every broken joint (a one-break stop row, a break the
+   extension's second pass made) are lifted. A clue piece on its clue cell at its
+   clue spin stays.
+2. **Solid dives.** M dives (bare: 2000), M/10 then cross-entropy rounds as in
+   5.11, where a cell with no exact fit stays empty instead of taking a break.
+   Rank: pieces, then the hole bias `8 * (hole/piece joints) + each hole's
+   distance to the frame` (the topper's and reflow's), smaller first.
+3. **Walks.** The board's 4 best distinct dives each start a walk of M exact
+   window refills (2x3 to 4x2 windows, mostly on a hole) over the open cells and
+   the placed cells within 2 steps of them; a refill keeps the most pieces, the
+   lowest bias of its first 4 equals. Stage 2 and the walks go to boards whose
+   stage-1 best is at least `--solid_min` - 2 (stage 2 also to the top 10%, as
+   in 5.11).
+4. **Filter.** Fills with at least `--solid_min K` pieces (default 246) pass.
+   Without `--end_dive` they are written, score = pieces, id tagged `_s<pieces>`.
+5. **With `--end_dive`:** the passing fills are dived (their pieces stay; a bare
+   `--end_dive` is 1000 dives here), then each dived board is walked over the
+   whole board, clues in place aside, `--end_polish R` kicks (default 3000,
+   0 = climb only), never worse (the walks of `E555_diver --local_search all`). The
+   board is written at `--emit_score`, by edges, its id tagged `_s<pieces>`
+   (the solid count before the dive).
+
+One row per board, in the completions file. The solid batch gets `--time_limit`,
+the dive batch and the walk batch theirs. `[sweep]` adds `solid=best/passed`;
+the summary adds solid lines (5.14). Raw or plainly dived boards come from
+a run without `--solid`; `E555_diver --solid` runs the same chain on any file.
+
+Measured on 43 centre-block partials (`--center_block 8`, 4 threads):
+
+| setting | mean solid | time |
+|---|---|---|
+| solid dives 2000, no walks | 245.16 | 0.8 s |
+| solid dives 100000, no walks | 245.30 | 21 s |
+| `--solid 2000` | 245.86 | 1.3 s |
+| `--solid 10000` | 246.07 | 5.3 s |
+| `E555_reflow --time_limit 1` | 246.26 | 11 s |
+| `E555_reflow --time_limit 5` | 246.56 | 55 s |
+
+The same 43, by edges (best of each board):
+
+| setting | mean | best | time |
+|---|---|---|---|
+| `--end_dive 10000` | 458.14 | 462 | |
+| solid fills dived, no walk | 456.19 | 460 | |
+| `--solid --end_dive` (3000 kicks) | 459.49 | 462 | 2.6 s |
+| `--end_dive 10000`, then 3000 kicks over the whole board | 459.72 | | |
+
+A solid fill dived without walks scores about 2 edges below plain dives: its
+holes take the breaks the dives would have spread. The walk recovers all but
+0.2, and the solid count ranks boards (r = 0.56 with the walked score; boards at
+247 averaged 461).
+
 ### 5.12 Protecting the top corners and the reserve
 
 **`--lambda_corners [F]`** (bare = 0.5; needs a rotations file and
@@ -1766,7 +1827,8 @@ A configuration cut short also shows `stopped=<reason> at row R` (`time`,
 score. Under `--backtrack_unlock_right`, `below_min_col` appears only for K < H,
 `below_score` with `--emit_score` and no dives, and `root_repeats` counts the
 roots dropped as repeats. `undived=N (time)` counts the boards the dives' time limit
-left without a dive (5.11). A random-edges configuration that dies in the beam ends its line with
+left without a dive (5.11). Under `--solid`, `solid=B/P` gives the best solid
+count and the boards that passed `--solid_min` (5.11a). A random-edges configuration that dies in the beam ends its line with
 `died rN`. In rotations mode the configurations that found nothing
 collapse into one line per run of them under a bottom, with the rows they died
 at:
@@ -1832,8 +1894,12 @@ the configs by the frame colour their border used up (`--exhaust_border_color`,
 5.3); `exhaust_*` the marks and the D_N histogram, the cuts by row and rule,
 and the residual by row (5.9). `scores` counts the written boards by score, highest first
 (at most six, `...` if there are more): the dives' matched edges under
-`--end_dive`, otherwise the matched edges of each written partial board, as
-`E555_rank` scores it, with their mean. `best boards` says where the five best are: the 0-based
+`--end_dive`, the pieces under `--solid` alone, otherwise the matched edges of
+each written partial board, as `E555_rank` scores it, with their mean. Under
+`--solid`, `time` adds `solid`, `boards` the boards solid-searched and those
+with `>= --solid_min` pieces, and the engine adds `solid dives` (M, boards,
+best, written), `solid polish` (boards the walks improved) and `solid pieces
+written`, before its stock lines. `best boards` says where the five best are: the 0-based
 data row of the CSV, as `tools/E555_viewer.py FILE --row N` takes it (the file
 is appended to, so rows of earlier runs count). With the extension,
 `extension` gives the mean and longest extension, the top cap and the extended
@@ -1895,8 +1961,10 @@ same stop-row boards or roots they write the same file at any thread count.
 | `--clue_center`, `--clue_corners` | off | clues (5.7) |
 | `--free_top_clue` | off | the extension may place the top-left row-13 clue anywhere; the top-right one is left for the dives (5.7) |
 | `--pin_clue N` | 0 | one centre-clue frame, 1..4; implies `--clue_center` |
-| `--end_dive [M]` | off; bare 10000 | finish every stop-row board (5.11) |
-| `--end_polish R` | off | polish plus R kick rounds |
+| `--end_dive [M]` | off; bare 10000 (1000 under `--solid`) | finish every stop-row board (5.11) |
+| `--end_polish R` | off (3000 under `--solid --end_dive`) | polish plus R kick rounds; under `--solid`, R kicks over the whole dived board (0 = climb only) |
+| `--solid [M]` | off; bare 2000 | the most pieces with no break, then the filter (5.11a) |
+| `--solid_min K` | 246 | pieces a `--solid` fill needs to pass |
 | `--emit_score S` | 450 | matched edges a finished board needs to be written; without `--end_dive`, under `--backtrack_unlock_right` only and when given, the extended board's |
 | `--corner_seeds N` | 4 | corner-seeded copies per board (with `--lambda_corners`) |
 | `--frac_rand F` | 0.10 | random selection band |
