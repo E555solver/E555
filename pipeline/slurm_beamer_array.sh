@@ -15,7 +15,7 @@
 #
 #   mkdir -p ~/E555/runs && cd ~/E555/runs
 #   sbatch ../pipeline/slurm_beamer_array.sh
-#   sbatch --array=0-1 --time=40 ../pipeline/slurm_beamer_array.sh ROUND_MIN=10 POST_MIN=5
+#   sbatch --array=0-1 --time=40 ../pipeline/slurm_beamer_array.sh ROUND_MIN=10
 #                                                     # a trial: two short rounds
 #
 # Options given to sbatch override the #SBATCH lines above; NAME=value after the
@@ -29,17 +29,18 @@
 #   1. beam: random borders that use up one frame colour (--exhaust_border_color)
 #      up to row 10 with the current defaults; columns 0-2 and 13-15 completed
 #      (--sideburns 3); the open centre filled with the most pieces and no break
-#      (--solid); fills with 246+ pieces are written;
+#      (--solid 1000, twice the default effort); fills with 246+ pieces are written;
 #   2. dives: the diver completes every fill (breaks allowed) as the beamer's
 #      --solid --end_dive would, with long polish walks, then walks the 461+
-#      boards twice more by local search; those with SCORE_KEEP+ edges are kept;
-#   3. reflow: the most pieces with no break on every fill; those with
-#      SOLID_KEEP+ pieces are kept;
+#      boards longer by local search; those with SCORE_KEEP+ edges are kept;
+#   3. reflow: the most pieces with no break on the fills within one piece of
+#      SOLID_KEEP; those with SOLID_KEEP+ pieces are kept;
 #   4. the kept boards are ranked and appended to the task's two files:
 #      slurm_<job>/task<NN>/best_dived.csv   complete boards, breaks allowed
 #      slurm_<job>/task<NN>/best_solid.csv   no break, empty cells allowed
 #   5. each tool's full log is gzipped into slurm_<job>/task<NN>/round<NN>/.
-# Each new beam rebuilds the chain database in memory (about 1 min on 4 threads, ~8 GB).
+# Steps 2-3 get at most a quarter of the beam's time. Each new beam rebuilds the
+# chain database in memory (about 1 min on 4 threads, ~8 GB).
 #
 # Disk: a round runs in node-local scratch ($TMPDIR or /tmp) and its board files
 # are deleted; only the two best files, log.txt ([cmd] and [sum] lines of every
@@ -52,9 +53,8 @@ set -euo pipefail
 
 # ---- settings: edit here, or pass NAME=value -----------------------------------
 REPO=..             # the E555 checkout, seen from the folder you submit from
-TOTAL_MIN=2880      # the job's minutes, used only if Slurm doesn't give its end time
-ROUND_MIN=90        # beam time of a round
-POST_MIN=60         # time kept after each beam for the dives, walks and reflow
+TOTAL_TIME=48:00:00 # the job's length as in --time, used only if Slurm doesn't give its end time
+ROUND_MIN=120       # beam time of a round; the dives, walks and reflow get at most 1/4 of it
 SIDEBURNS=3
 SCORE_KEEP=463      # complete boards kept: edges after the local search
 SOLID_KEEP=248      # boards with no break kept: pieces after the reflow
@@ -76,10 +76,13 @@ RUN=${SLURM_ARRAY_JOB_ID:-${SLURM_JOB_ID:-0}}
 THREADS=${SLURM_CPUS_PER_TASK:-4}
 OUT=$PWD/slurm_$RUN/task$(printf %02d "$TASK")
 mkdir -p "$OUT"
-# The job's end time from Slurm (TOTAL_MIN from now if it can't be read); rounds
+# The job's end time from Slurm (TOTAL_TIME from now if it can't be read); rounds
 # stop 10 minutes before it.
 JOB_END=${SLURM_JOB_END_TIME:-$(date -d "$(squeue -h -j "${SLURM_JOB_ID:-0}" -o %e 2>/dev/null)" +%s 2>/dev/null || echo 0)}
-if [ "$JOB_END" -le "$(date +%s)" ]; then JOB_END=$(( $(date +%s) + TOTAL_MIN * 60 )); fi
+if [ "$JOB_END" -le "$(date +%s)" ]; then
+    IFS=: read -r H M S <<< "$TOTAL_TIME"
+    JOB_END=$(( $(date +%s) + 10#$H * 3600 + 10#${M:-0} * 60 + 10#${S:-0} ))
+fi
 END=$(( JOB_END - 600 ))
 echo "task $TASK of job $RUN on $(hostname):$(grep -m1 'model name' /proc/cpuinfo | cut -d: -f2), $THREADS threads"
 echo "output: $OUT; the job ends $(date -d "@$JOB_END" '+%F %T')"
@@ -93,38 +96,43 @@ make -C "$WORK" beamer diver reflow ARCH=native > "$WORK/make.log" 2>&1 || { cat
 R=$WORK/round                                       # this round's files
 
 ROUND=0
-while [ $(( END - $(date +%s) )) -gt $(( (POST_MIN + 10) * 60 )) ]; do
+while :; do
+    # the beam gets 4/5 of the time left (at most ROUND_MIN), steps 2-3 the rest
+    BEAM_SEC=$(( (END - $(date +%s)) * 4 / 5 ))
+    if [ "$BEAM_SEC" -gt $(( ROUND_MIN * 60 )) ]; then BEAM_SEC=$(( ROUND_MIN * 60 )); fi
+    if [ "$BEAM_SEC" -lt 600 ]; then break; fi      # no beam shorter than 10 minutes
+    POST_SEC=$(( BEAM_SEC / 4 ))
     ROUND=$(( ROUND + 1 ))
     SEED=$(( RUN * 100000 + TASK * 1000 + ROUND ))
-    BEAM_SEC=$(( END - $(date +%s) - POST_MIN * 60 ))
-    if [ "$BEAM_SEC" -gt $(( ROUND_MIN * 60 )) ]; then BEAM_SEC=$(( ROUND_MIN * 60 )); fi
     rm -rf "$R"; mkdir -p "$R"
 
     # 1. beam: fills of the open centre with 246+ pieces and no break
     "$WORK/bin/E555_beamer" "$SEED_FILE" --random_edges --exhaust_border_color --samples 0 \
-        --stop_row 10 --sideburns "$SIDEBURNS" --solid \
+        --stop_row 10 --sideburns "$SIDEBURNS" --solid 1000 \
         --wall_time "$BEAM_SEC" --threads "$THREADS" --rng_seed "$SEED" \
         --prefix "j${RUN}t${TASK}r$ROUND" --out_dir "$R/beam" > "$R/beamer.log" 2>&1 \
         || { tail -n 30 "$R/beamer.log"; exit 1; }
     FILLS=$R/beam/beam_completions_random_10.csv
 
     # 2. dives: the beamer's own --solid chain on the fills (dives, then walks over
-    #    the whole board: polish is where the edges come from), then two rounds of
-    #    longer walks of the 461+; keep SCORE_KEEP+ edges
+    #    the whole board: polish is where the edges come from), then a longer walk
+    #    of the 461+; keep SCORE_KEEP+ edges
     "$WORK/bin/E555_diver" "$SEED_FILE" "$FILLS" "$R/dived.csv" \
-        --solid 500 --end_dive 1000 --end_polish 20000 --polish_top 32 --emit_score 461 \
-        --threads "$THREADS" --wall_time $(( POST_MIN * 60 / 2 )) > "$R/dive.log" 2>&1 \
+        --solid 500 --end_dive 2000 --end_polish 10000 --polish_top 32 --emit_score 461 \
+        --threads "$THREADS" --wall_time $(( POST_SEC * 2 / 3 )) > "$R/dive.log" 2>&1 \
         || { tail -n 30 "$R/dive.log"; exit 1; }
     "$WORK/bin/E555_diver" "$SEED_FILE" "$R/dived.csv" "$R/walked.csv" \
-        --local_search all --end_polish 20000 --rounds 2 --emit_score "$SCORE_KEEP" \
-        --threads "$THREADS" --wall_time $(( POST_MIN * 60 / 6 )) > "$R/walk.log" 2>&1 \
+        --local_search all --end_polish 20000 --emit_score "$SCORE_KEEP" \
+        --threads "$THREADS" --wall_time $(( POST_SEC / 6 )) > "$R/walk.log" 2>&1 \
         || { tail -n 30 "$R/walk.log"; exit 1; }
 
-    # 3. reflow: the most pieces with no break on every fill (its time shared equally
-    #    over them); keep SOLID_KEEP+ pieces
-    "$WORK/bin/E555_reflow" "$SEED_FILE" "$FILLS" "$R/reflowed.csv" \
+    # 3. reflow: the most pieces with no break on the fills within one piece of
+    #    SOLID_KEEP (field 2 of a fill is its pieces; the time is shared equally over
+    #    them); keep SOLID_KEEP+ pieces
+    awk -F, -v k=$(( SOLID_KEEP - 1 )) '$2 + 0 >= k' "$FILLS" > "$R/near.csv"
+    "$WORK/bin/E555_reflow" "$SEED_FILE" "$R/near.csv" "$R/reflowed.csv" \
         --clue_center --no_twins --ties 1 --max_empty $(( 256 - SOLID_KEEP )) \
-        --time_limit auto --wall_time $(( POST_MIN * 60 / 3 )) \
+        --time_limit auto --wall_time $(( POST_SEC / 6 )) \
         --threads "$THREADS" --rng_seed "$SEED" > "$R/reflow.log" 2>&1 \
         || { tail -n 30 "$R/reflow.log"; exit 1; }
 

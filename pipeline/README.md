@@ -788,11 +788,12 @@ from a folder right inside the checkout:
 ```bash
 mkdir -p runs && cd runs
 sbatch ../pipeline/slurm_beamer_array.sh                        # 25 tasks, 48 h
-sbatch --array=0-1 --time=40 ../pipeline/slurm_beamer_array.sh ROUND_MIN=10 POST_MIN=5   # a trial
+sbatch --array=0-1 --time=40 ../pipeline/slurm_beamer_array.sh ROUND_MIN=10   # a trial
 ```
 
 Every round beams for `ROUND_MIN`, then dives and walks the fills, keeping
-complete boards with `SCORE_KEEP` (463) edges or more, and reflows them, keeping
-boards with no break and `SOLID_KEEP` (248) pieces or more. Each task appends
+complete boards with `SCORE_KEEP` (463) edges or more, and reflows the fills
+within one piece of `SOLID_KEEP` (248), keeping boards with no break and 248
+pieces or more; these steps get at most a quarter of the beam's time. Each task appends
 them to `slurm_<job>/task<NN>/best_dived.csv` and `best_solid.csv`, and keeps
 each round's logs, gzipped, in `round<NN>/` beside them.
