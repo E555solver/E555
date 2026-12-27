@@ -2,7 +2,7 @@
 #SBATCH --job-name=E555
 #SBATCH --array=0-24
 #SBATCH --ntasks=1 --cpus-per-task=4 --hint=nomultithread
-#SBATCH --mem=12G
+#SBATCH --mem=16G
 #SBATCH --time=48:00:00
 #SBATCH --output=%x_%A_%a.out
 ##SBATCH --partition=...  --account=...
@@ -76,12 +76,11 @@ END=$(( JOB_END - 600 ))
 echo "task $TASK of job $RUN on $(hostname):$(grep -m1 'model name' /proc/cpuinfo | cut -d: -f2), $THREADS threads"
 echo "output: $OUT; the job ends $(date -d "@$JOB_END" '+%F %T')"
 
-# Compile for this node's CPU, in node-local scratch, so tasks never share a build.
+# Work folder in node-local scratch, one per task; the tools are compiled there for
+# this node's CPU at the start of the first round (again if the folder was deleted).
 if [ -n "$MODULES" ]; then module load $MODULES; fi
-WORK=$(mktemp -d "${TMPDIR:-/tmp}/e555.XXXXXX")
+WORK=$(mktemp -d "${TMPDIR:-/tmp}/e555_${RUN}_${TASK}.XXXXXX")
 trap 'rm -rf "$WORK"' EXIT
-cp -r "$REPO/Makefile" "$REPO/src" "$WORK"
-make -C "$WORK" beamer diver reflow ARCH=native > "$WORK/make.log" 2>&1 || { cat "$WORK/make.log"; exit 1; }
 R=$WORK/round                                       # this round's files
 
 ROUND=0
@@ -93,6 +92,11 @@ while :; do
     POST_SEC=$(( BEAM_SEC / 4 ))
     ROUND=$(( ROUND + 1 ))
     SEED=$(( RUN * 100000000 + TASK * 10000 + ROUND ))     # unique below 10,000 tasks and rounds
+    if [ ! -x "$WORK/bin/E555_reflow" ]; then
+        mkdir -p "$WORK"; cp -r "$REPO/Makefile" "$REPO/src" "$WORK"
+        make -C "$WORK" beamer diver reflow ARCH=native > "$WORK/make.log" 2>&1 \
+            || { cat "$WORK/make.log"; exit 1; }
+    fi
     rm -rf "$R"; mkdir -p "$R"
 
     # 1. beam: fills of the open centre with 246+ pieces and no break
