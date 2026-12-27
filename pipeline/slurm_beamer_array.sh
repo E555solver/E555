@@ -26,26 +26,24 @@
 # Each task compiles the beamer, the diver and the reflow on the node it runs on
 # (-march=native, so no single build has to suit every node of the cluster), then
 # loops until the job's time is up. A round:
-#   1. beam: random borders up to row 10 with the current defaults; columns 0-2
-#      and 13-15 completed (--sideburns 3); the open centre filled with the most
-#      pieces and no break (--solid); fills with 246+ pieces are written;
+#   1. beam: random borders that use up one frame colour (--exhaust_border_color)
+#      up to row 10 with the current defaults; columns 0-2 and 13-15 completed
+#      (--sideburns 3); the open centre filled with the most pieces and no break
+#      (--solid); fills with 246+ pieces are written;
 #   2. dives: the diver completes every fill (breaks allowed) as the beamer's
-#      --solid --end_dive would, then walks the 461+ boards longer by local
-#      search; those with SCORE_KEEP+ edges are kept;
+#      --solid --end_dive would, with long polish walks, then walks the 461+
+#      boards twice more by local search; those with SCORE_KEEP+ edges are kept;
 #   3. reflow: the most pieces with no break on every fill; those with
 #      SOLID_KEEP+ pieces are kept;
 #   4. the kept boards are ranked and appended to the task's two files:
 #      slurm_<job>/task<NN>/best_dived.csv   complete boards, breaks allowed
 #      slurm_<job>/task<NN>/best_solid.csv   no break, empty cells allowed
-#   5. the round's files (fills, dived, walked and reflowed boards, each tool's
-#      full log) are gzipped into slurm_<job>/task<NN>/round<NN>/.
+#   5. each tool's full log is gzipped into slurm_<job>/task<NN>/round<NN>/.
 # Each new beam rebuilds the chain database in memory (about 1 min on 4 threads, ~8 GB).
 #
-# Disk: a round runs in node-local scratch ($TMPDIR or /tmp); its files then move,
-# gzipped, to round<NN>/ in the submit folder, beside the two best files and
-# log.txt ([cmd] and [sum] lines of every step). A round folder is nearly all
-# fills, about 0.5 KB each (a few MB per round on 4 threads); uncomment the rm
-# line of step 5 to drop them.
+# Disk: a round runs in node-local scratch ($TMPDIR or /tmp) and its board files
+# are deleted; only the two best files, log.txt ([cmd] and [sum] lines of every
+# step) and the gzipped logs of each round reach the submit folder.
 #
 # All the boards of a run, best first:
 #   python3 ../tools/E555_rank.py slurm_<job>/task*/best_dived.csv --unique --sort score,solid,clean --top 20
@@ -55,8 +53,8 @@ set -euo pipefail
 # ---- settings: edit here, or pass NAME=value -----------------------------------
 REPO=..             # the E555 checkout, seen from the folder you submit from
 TOTAL_MIN=2880      # the job's minutes, used only if Slurm doesn't give its end time
-ROUND_MIN=120       # beam time of a round
-POST_MIN=40         # time kept after each beam for the dives, walks and reflow
+ROUND_MIN=90        # beam time of a round
+POST_MIN=60         # time kept after each beam for the dives, walks and reflow
 SIDEBURNS=3
 SCORE_KEEP=463      # complete boards kept: edges after the local search
 SOLID_KEEP=248      # boards with no break kept: pieces after the reflow
@@ -103,29 +101,30 @@ while [ $(( END - $(date +%s) )) -gt $(( (POST_MIN + 10) * 60 )) ]; do
     rm -rf "$R"; mkdir -p "$R"
 
     # 1. beam: fills of the open centre with 246+ pieces and no break
-    "$WORK/bin/E555_beamer" "$SEED_FILE" --random_edges --samples 0 \
+    "$WORK/bin/E555_beamer" "$SEED_FILE" --random_edges --exhaust_border_color --samples 0 \
         --stop_row 10 --sideburns "$SIDEBURNS" --solid \
         --wall_time "$BEAM_SEC" --threads "$THREADS" --rng_seed "$SEED" \
         --prefix "j${RUN}t${TASK}r$ROUND" --out_dir "$R/beam" > "$R/beamer.log" 2>&1 \
         || { tail -n 30 "$R/beamer.log"; exit 1; }
     FILLS=$R/beam/beam_completions_random_10.csv
 
-    # 2. dives: the beamer's own --solid chain on the fills (dives, then a walk over
-    #    the whole board), then a longer walk of the 461+; keep SCORE_KEEP+ edges
+    # 2. dives: the beamer's own --solid chain on the fills (dives, then walks over
+    #    the whole board: polish is where the edges come from), then two rounds of
+    #    longer walks of the 461+; keep SCORE_KEEP+ edges
     "$WORK/bin/E555_diver" "$SEED_FILE" "$FILLS" "$R/dived.csv" \
-        --solid 500 --end_dive 1000 --end_polish 3000 --polish_top 32 --emit_score 461 \
-        --threads "$THREADS" --wall_time $(( POST_MIN * 60 / 4 )) > "$R/dive.log" 2>&1 \
+        --solid 500 --end_dive 1000 --end_polish 20000 --polish_top 32 --emit_score 461 \
+        --threads "$THREADS" --wall_time $(( POST_MIN * 60 / 2 )) > "$R/dive.log" 2>&1 \
         || { tail -n 30 "$R/dive.log"; exit 1; }
     "$WORK/bin/E555_diver" "$SEED_FILE" "$R/dived.csv" "$R/walked.csv" \
-        --local_search all --end_polish 20000 --emit_score "$SCORE_KEEP" \
-        --threads "$THREADS" --wall_time $(( POST_MIN * 60 / 8 )) > "$R/walk.log" 2>&1 \
+        --local_search all --end_polish 20000 --rounds 2 --emit_score "$SCORE_KEEP" \
+        --threads "$THREADS" --wall_time $(( POST_MIN * 60 / 6 )) > "$R/walk.log" 2>&1 \
         || { tail -n 30 "$R/walk.log"; exit 1; }
 
     # 3. reflow: the most pieces with no break on every fill (its time shared equally
     #    over them); keep SOLID_KEEP+ pieces
     "$WORK/bin/E555_reflow" "$SEED_FILE" "$FILLS" "$R/reflowed.csv" \
         --clue_center --no_twins --ties 1 --max_empty $(( 256 - SOLID_KEEP )) \
-        --time_limit auto --wall_time $(( POST_MIN * 60 / 2 )) \
+        --time_limit auto --wall_time $(( POST_MIN * 60 / 3 )) \
         --threads "$THREADS" --rng_seed "$SEED" > "$R/reflow.log" 2>&1 \
         || { tail -n 30 "$R/reflow.log"; exit 1; }
 
@@ -145,11 +144,10 @@ while [ $(( END - $(date +%s) )) -gt $(( (POST_MIN + 10) * 60 )) ]; do
     echo "round $ROUND ($BEAM_SEC s of beam, ended $(date '+%F %T')): $(wc -l < "$FILLS") fills," \
          "$(wc -l < "$R/walked.csv") boards >= $SCORE_KEEP, $(wc -l < "$R/reflowed.csv") solid >= $SOLID_KEEP"
 
-    # 5. keep the round's files and full logs, gzipped, beside the two files
-    rm -f "$R/kept.csv"
-    # rm -f "$FILLS"                               # drop the fills to save disk
-    gzip -r "$R"
-    mv "$R" "$OUT/round$(printf %02d "$ROUND")"
+    # 5. keep the round's logs, gzipped
+    mkdir -p "$OUT/round$(printf %02d "$ROUND")"
+    gzip "$R"/*.log
+    mv "$R"/*.log.gz "$OUT/round$(printf %02d "$ROUND")/"
 done
 
 touch "$OUT/best_dived.csv" "$OUT/best_solid.csv"

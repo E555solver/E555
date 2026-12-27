@@ -795,5 +795,4 @@ Every round beams for `ROUND_MIN`, then dives and walks the fills, keeping
 complete boards with `SCORE_KEEP` (463) edges or more, and reflows them, keeping
 boards with no break and `SOLID_KEEP` (248) pieces or more. Each task appends
 them to `slurm_<job>/task<NN>/best_dived.csv` and `best_solid.csv`, and keeps
-each round's files and full logs, gzipped, in `round<NN>/` beside them (a few
-MB a round, nearly all of it the fills).
+each round's logs, gzipped, in `round<NN>/` beside them.
