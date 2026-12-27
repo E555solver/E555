@@ -10,7 +10,7 @@
 #   sbatch --cpus-per-task=32 --mem=64G pipeline/slurm_wrapper.sh pipeline/run_pipeline.sh THREADS=32
 #
 # The directives above are defaults; anything passed to sbatch overrides them.
-# This is the only file in the repository that knows what a scheduler is: the
-# science scripts are plain bash and stay that way.
+# The science scripts are plain bash and stay that way: this wrapper is how they
+# meet a scheduler. (slurm_beamer_array.sh is the one runner written for Slurm.)
 mkdir -p logs
 bash "$@"
