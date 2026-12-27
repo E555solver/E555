@@ -22,9 +22,9 @@
 # runs as task 0. sbatch options override the ones above (sbatch --array=0-99
 # ...: then mkdir logs first).
 #
-# Each task compiles the beamer, the diver and the reflow for its own node
-# (-march=native: the nodes are different Intel generations), then loops until
-# the job's time is up. A round:
+# Each task compiles the beamer, the diver and the reflow on the node it runs on
+# (-march=native, so no single build has to suit every node of the cluster), then
+# loops until the job's time is up. A round:
 #   1. beam: random borders up to row 10 with the current defaults; columns 0-2
 #      and 13-15 completed (--sideburns 3); the open centre filled with the most
 #      pieces and no break (--solid); fills with 246+ pieces are written;
@@ -40,7 +40,8 @@
 #
 # Disk: the round's files live in node-local scratch ($TMPDIR or /tmp) and are
 # deleted each round. Only the two best files, log.txt ([cmd] and [sum] lines of
-# every step) and logs/ are written to the submit folder.
+# every step) and logs/ are written to the submit folder, which keeps a run small
+# under a home-directory quota.
 #
 # All the boards of a run, best first:
 #   python3 ../tools/E555_rank.py slurm_<job>/t*/best_dived.csv --unique --sort score,solid,clean --top 20
@@ -54,7 +55,7 @@ ROUND_MIN=120       # beam time of a round
 POST_MIN=40         # time kept after each beam for the dives, walks and reflow
 SIDEBURNS=3
 SCORE_KEEP=463      # complete boards kept: edges after the local search
-SOLID_KEEP=247      # boards with no break kept: pieces after the reflow
+SOLID_KEEP=248      # boards with no break kept: pieces after the reflow
 MODULES=            # e.g. "gcc/12 python/3.11", loaded with `module load` first
 # --------------------------------------------------------------------------------
 for arg in "$@"; do

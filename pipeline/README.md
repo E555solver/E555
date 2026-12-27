@@ -781,8 +781,8 @@ the array case the sweep needs its slice, so give it one in the submit script
 rather than expecting it to read the scheduler's environment itself.
 
 `slurm_beamer_array.sh` is written for Slurm itself: an array whose tasks each
-compile the tools for their own node (`-march=native`, so nodes of different CPU
-generations all work) and loop until the job's time is up. Submit it from a
+compile the tools on their own node (`-march=native`, so no single build has to
+suit every node) and loop until the job's time is up. Submit it from a
 folder right inside the checkout; run by hand, it submits itself:
 
 ```bash
@@ -793,7 +793,7 @@ bash ../pipeline/slurm_beamer_array.sh TOTAL_MIN=40 ROUND_MIN=10 POST_MIN=5   # 
 
 Every round beams for `ROUND_MIN`, then dives and walks the fills, keeping
 complete boards with `SCORE_KEEP` (463) edges or more, and reflows them, keeping
-boards with no break and `SOLID_KEEP` (247) pieces or more. Each task appends
+boards with no break and `SOLID_KEEP` (248) pieces or more. Each task appends
 them to `slurm_<job>/t<NN>/best_dived.csv` and `best_solid.csv`. The round's own
 files stay in node-local scratch, so only those two files and short logs reach
-the submit folder's quota.
+the submit folder.
