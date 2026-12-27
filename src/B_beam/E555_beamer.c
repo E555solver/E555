@@ -205,8 +205,9 @@ static bool     g_free_top_clue   = false;
 #define PIN_RIGHTCOLOR 2
 /* The top-row near-duplicate filter (--no_top_dedup turns it off): a stop-row
    board whose top row repeats the previous one's columns 1..K and differs from
-   it in at most one other cell is dropped before its extension. See
-   bt_close_row. */
+   it in at most one other cell is dropped before its extension (under
+   --sideburns: the same band cells as any earlier board of the configuration,
+   the centre within one cell; sb_twin_keys). See bt_close_row. */
 static bool     g_top_dedup       = true;
 /* Under --backtrack_min_col K the backtracker cuts a partial row as soon as
    its column 1 can no longer be stacked to row 14, and a stop-row cell of
@@ -270,6 +271,8 @@ static uint32_t g_end_dive       = 0;
 static uint32_t g_solid          = 0;     /* --solid [M]: solid dives per board; 0 = off */
 static int      g_solid_min      = SL_MIN_DEFAULT;   /* --solid_min K */
 static bool     g_solid_min_set  = false;
+static int      g_solid_wall     = 3;     /* --solid_wall_holes N: --sideburns tickets with >= N forced holes are cut */
+static bool     g_solid_wall_set = false;
 static uint64_t g_solid_queued   = 0;     /* boards queued into this configuration's solid batch */
 /* Boards a configuration's solid batch takes, at most: each costs ~2.3 KB in the
    dive engine, and --incomplete_top can find millions (--sideburns). */
@@ -5127,6 +5130,7 @@ typedef struct {
     uint64_t part, pboards, cells;        /* partials written (--incomplete_top), boards
                                              with one; --center_block: longest runs' cells */
     uint64_t reach[2][PUZZLE_SIDE + 1];   /* boards whose upper window filled rows S+1..r, by band */
+    uint64_t wh[4], wall;                 /* --solid: tickets by forced holes (0, 1, 2, 3+), those cut */
     double   t;
 } SbStats;
 struct SbCtx;
@@ -5807,6 +5811,8 @@ static void bt_out_grow(BtNode *o) {
 #define SB_NONE  0xFFFFu                  /* an empty cell */
 #define SB_MAXC  CATALOG_SIZE             /* candidates of one cell, at most */
 #define SB_TICKETS_MAX 65536u             /* tickets one board may hold (memory only) */
+#define SB_WH_FRAME_MAX 12                /* frame pieces left for the exact DP of sb_wall_holes */
+#define SB_WH_NC (NUM_COLORS_TOTAL + 1)   /* its colour slots; the last: no colour (a hole, a run's start) */
 
 static int     g_sb_col[2][PUZZLE_SIDE];  /* a band's columns, from the centre outward */
 static int8_t  g_sb_band_of[PUZZLE_SIDE]; /* column -> band (0 left, 1 right), -1 core */
@@ -5868,7 +5874,56 @@ typedef struct SbCtx {
     uint16_t bpid[NUM_PIECES]; uint8_t brot[NUM_PIECES];
     uint32_t nfull;
     BtNode  *o; BtCtx *bx;
+    /* --solid_wall_holes: the frame DP's states, by mask of frame pieces used
+       and the colour shown to the next cell of the run (sb_wall_holes). */
+    uint8_t  wh_v[2][(1 << SB_WH_FRAME_MAX) * SB_WH_NC];
+    uint16_t wh_list[2][1 << SB_WH_FRAME_MAX];
+    uint8_t  wh_on[2][1 << SB_WH_FRAME_MAX];
 } SbCtx;
+
+/* --sideburns: the twin table of the top-row near-duplicate filter. A stop-row
+   board is a twin when an earlier board of the configuration in the table has
+   the same band cells (columns 1..K-1, 16-K..15) and differs from it in at most
+   one centre cell (K..15-K). Every searched board goes in, tickets or not: a
+   twin of a board whose bands failed seldom writes any (measured). Each board
+   stands for one key per centre column,
+   that cell left out, so two stop rows one centre cell apart share a key. The
+   table is lossy and shared by the threads: a key goes to one slot, overwriting
+   whatever was there, so old boards fade out; the configuration's hash is in
+   every key, so the table is never cleared. Which boards are dropped depends on
+   which thread gets there first. */
+#define SB_TWIN_BITS 22                   /* 4 M slots, 32 MB */
+static uint64_t *g_sb_twin     = NULL;
+static uint64_t  g_sb_twin_gen = 0;       /* the configuration (cfg_hash) */
+
+static int sb_twin_keys(const RowChoice *r, uint64_t key[PUZZLE_SIDE]) {
+    const int c0 = g_sb_K, c1 = PUZZLE_SIDE - 1 - g_sb_K;
+    uint64_t h = splitmix64(g_sb_twin_gen ^ 0x7A1B5ULL ^ (uint64_t)r->rterm << 32);
+    for (int c = 1; c <= EDGE_LEN; c++)
+        if (c < c0 || c > c1) h = splitmix64(h ^ ((uint64_t)c << 16 | r->ci[c - 1]));
+    int n = 0;
+    for (int j = c0; j <= c1; j++) {
+        uint64_t k = splitmix64(h ^ (uint64_t)j << 40);
+        for (int c = c0; c <= c1; c++)
+            if (c != j) k = splitmix64(k ^ ((uint64_t)c << 16 | r->ci[c - 1]));
+        key[n++] = k ? k : 1;
+    }
+    return n;
+}
+
+static bool sb_twin_seen(const uint64_t *key, int n) {
+    for (int i = 0; i < n; i++)
+        if (__atomic_load_n(&g_sb_twin[key[i] >> (64 - SB_TWIN_BITS)], __ATOMIC_RELAXED) == key[i])
+            return true;
+    return false;
+}
+
+static void sb_twin_put(const uint64_t *key, int n) {
+    for (int i = 0; i < n; i++)
+        __atomic_store_n(&g_sb_twin[key[i] >> (64 - SB_TWIN_BITS)], key[i], __ATOMIC_RELAXED);
+}
+
+static void wh_ring_init(void);
 
 static void sb_init(void) {
     for (int c = 0; c < PUZZLE_SIDE; c++)
@@ -5884,6 +5939,11 @@ static void sb_init(void) {
             g_sb_pin_cell[g_fixed_corner_pid[j]] = (int16_t)corner_cell[j];
     const char *fp = getenv("E555_SIDEBURNS_FULLPOOL");
     g_sb_full_pool = fp && *fp && strcmp(fp, "0") != 0;
+    wh_ring_init();
+    if (g_sb_K && g_top_dedup) {
+        g_sb_twin = calloc((size_t)1 << SB_TWIN_BITS, sizeof *g_sb_twin);
+        if (!g_sb_twin) fatal("out of memory");
+    }
 }
 
 static SbCtx *sb_new(void) {
@@ -6247,6 +6307,165 @@ static void sb_extend(SbCtx *e, int b) {
     e->T = T; e->rec = &e->up[b];
 }
 
+/* --solid_wall_holes: the holes a ticket must keep, counted from the walls of
+   its open cells. An open inner cell takes only a leftover inner piece that
+   matches its placed neighbours, so a maximum matching of the open inner cells
+   to such pieces leaves the rest empty. On the frame, a DP along each run of
+   open frame cells (the leftover frame pieces as a bitmask) also makes
+   neighbouring frame pieces match. The two kinds share no piece, so their
+   holes add up. A ticket with 3 or more seldom reaches --solid_min (5.10).
+   Returns the holes, or cap when they reach it: the DP drops every state that
+   has skipped too many cells, which leaves few (chains of matched edges). */
+static int g_wh_ring[4 * (PUZZLE_SIDE - 1)];   /* the frame cells, once round */
+
+static void wh_ring_init(void) {
+    int n = 0;
+    for (int c = 0; c < PUZZLE_SIDE; c++) g_wh_ring[n++] = c;
+    for (int r = 1; r < PUZZLE_SIDE; r++) g_wh_ring[n++] = r * PUZZLE_SIDE + PUZZLE_SIDE - 1;
+    for (int c = PUZZLE_SIDE - 2; c >= 0; c--) g_wh_ring[n++] = (PUZZLE_SIDE - 1) * PUZZLE_SIDE + c;
+    for (int r = PUZZLE_SIDE - 2; r >= 1; r--) g_wh_ring[n++] = r * PUZZLE_SIDE;
+}
+
+static bool wh_aug(int c, uint64_t (*adj)[4], int16_t *owner, uint64_t seen[4]) {
+    for (int k = 0; k < 4; k++)
+        for (uint64_t m = adj[c][k] & ~seen[k]; m; m &= m - 1) {
+            const int b = __builtin_ctzll(m), p = k * 64 + b;
+            seen[k] |= 1ULL << b;
+            if (owner[p] < 0 || wh_aug(owner[p], adj, owner, seen)) { owner[p] = (int16_t)c; return true; }
+        }
+    return false;
+}
+
+static int wh_match(int n, uint64_t (*adj)[4]) {
+    int16_t owner[NUM_PIECES];
+    for (int p = 0; p < NUM_PIECES; p++) owner[p] = -1;
+    int m = 0;
+    for (int c = 0; c < n; c++) { uint64_t seen[4] = { 0, 0, 0, 0 }; m += wh_aug(c, adj, owner, seen); }
+    return m;
+}
+
+static inline int wh_zeros(int p) {
+    return (g_seed_top[p] == 0) + (g_seed_right[p] == 0) + (g_seed_bottom[p] == 0) + (g_seed_left[p] == 0);
+}
+
+/* A spin of piece p showing every colour `need` asks for, or -1. */
+static int wh_rot(int p, const uint8_t need[4]) {
+    for (int s = 0; s < 4; s++) {
+        int d = 0;
+        while (d < 4 && (need[d] == LX_EMPTY || seed_side((uint32_t)p, (uint32_t)s, d) == need[d])) d++;
+        if (d == 4) return s;
+    }
+    return -1;
+}
+
+static inline int wh_side(int x, int y) {
+    return y == x + PUZZLE_SIDE ? 0 : y == x + 1 ? 1 : y == x - PUZZLE_SIDE ? 2 : 3;
+}
+
+static inline void wh_put(uint8_t *v, uint16_t *list, uint8_t *on, int *n, int mask, int c, int val) {
+    uint8_t *row = v + (size_t)mask * SB_WH_NC;
+    if (!on[mask]) { on[mask] = 1; list[(*n)++] = (uint16_t)mask; memset(row, 0xFF, SB_WH_NC); }
+    if (row[c] == 0xFF || row[c] < val) row[c] = (uint8_t)val;
+}
+
+static int sb_wall_holes(SbCtx *e, const uint32_t pos[NUM_PIECES], const uint32_t rot[NUM_PIECES], int cap) {
+    uint16_t at[NUM_PIECES];
+    uint8_t  ar[NUM_PIECES], need[NUM_PIECES][4];
+    for (int x = 0; x < NUM_PIECES; x++) at[x] = SB_NONE;
+    int ip[NUM_PIECES], fp[NUM_PIECES], ni = 0, nf = 0;
+    for (int p = 0; p < NUM_PIECES; p++) {
+        if (pos[p] < NUM_PIECES) { at[pos[p]] = (uint16_t)p; ar[pos[p]] = (uint8_t)rot[p]; }
+        else if (wh_zeros(p)) fp[nf++] = p;
+        else ip[ni++] = p;
+    }
+    bool fopen[NUM_PIECES] = { false };
+    uint64_t adj[NUM_PIECES][4];
+    int n = 0, nfc = 0;
+    for (int x = 0; x < NUM_PIECES; x++) {
+        if (at[x] != SB_NONE) continue;
+        const int r = x / PUZZLE_SIDE, c = x % PUZZLE_SIDE;
+        const int y[4] = { r < PUZZLE_SIDE - 1 ? x + PUZZLE_SIDE : -1, c < PUZZLE_SIDE - 1 ? x + 1 : -1,
+                           r > 0 ? x - PUZZLE_SIDE : -1, c > 0 ? x - 1 : -1 };
+        for (int d = 0; d < 4; d++)
+            need[x][d] = y[d] < 0 ? 0 : at[y[d]] == SB_NONE ? LX_EMPTY
+                       : (uint8_t)seed_side(at[y[d]], ar[y[d]], (d + 2) & 3);
+        if (g_lx_kind[x] != LX_INNER) { fopen[x] = true; nfc++; continue; }
+        memset(adj[n], 0, sizeof adj[n]);
+        for (int i = 0; i < ni; i++)
+            if (wh_rot(ip[i], need[x]) >= 0) adj[n][ip[i] >> 6] |= 1ULL << (ip[i] & 63);
+        n++;
+    }
+    const int holes = n - wh_match(n, adj);
+    if (holes >= cap || !nfc) return holes < cap ? holes : cap;
+    const int R = 4 * (PUZZLE_SIDE - 1);
+    int start = -1;
+    for (int i = 0; i < R && start < 0; i++) if (!fopen[g_wh_ring[i]]) start = i;
+    if (nf > SB_WH_FRAME_MAX || start < 0) {      /* a matching, as for the inner cells */
+        n = 0;
+        for (int x = 0; x < NUM_PIECES; x++) {
+            if (!fopen[x]) continue;
+            const int want = g_lx_kind[x] >= LX_CORNER ? 2 : 1;
+            memset(adj[n], 0, sizeof adj[n]);
+            for (int i = 0; i < nf; i++)
+                if (wh_zeros(fp[i]) == want && wh_rot(fp[i], need[x]) >= 0)
+                    adj[n][fp[i] >> 6] |= 1ULL << (fp[i] & 63);
+            n++;
+        }
+        const int h = holes + n - wh_match(n, adj);
+        return h < cap ? h : cap;
+    }
+    const int NONE = SB_WH_NC - 1;
+    uint8_t *cv = e->wh_v[0], *nv = e->wh_v[1], *con = e->wh_on[0], *non = e->wh_on[1];
+    uint16_t *cl = e->wh_list[0], *nl = e->wh_list[1];
+    memset(con, 0, (size_t)1 << nf);
+    memset(non, 0, (size_t)1 << nf);
+    int cn = 0;
+    wh_put(cv, cl, con, &cn, 0, NONE, 0);
+    int prev = -1;                                /* the previous ring cell, when it is open */
+    int floor = holes + 1 - cap;                  /* fewest pieces placed so far below the cap */
+    for (int k = 0; k < R; k++) {
+        const int x = g_wh_ring[(start + k) % R];
+        if (!fopen[x]) { prev = -1; continue; }
+        floor++;
+        const int y = g_wh_ring[(start + k + 1) % R];
+        const int dn = k + 1 < R && fopen[y] ? wh_side(x, y) : -1;
+        const int dp = prev >= 0 ? wh_side(x, prev) : -1;
+        const int want = g_lx_kind[x] >= LX_CORNER ? 2 : 1;
+        int rt[SB_WH_FRAME_MAX];
+        for (int i = 0; i < nf; i++) rt[i] = wh_zeros(fp[i]) == want ? wh_rot(fp[i], need[x]) : -1;
+        int nn = 0;
+        for (int a = 0; a < cn; a++) {
+            const int mask = cl[a];
+            for (int c = 0; c < SB_WH_NC; c++) {
+                const int v = cv[(size_t)mask * SB_WH_NC + c];
+                if (v == 0xFF) continue;
+                if (v >= floor) wh_put(nv, nl, non, &nn, mask, NONE, v);   /* x stays empty */
+                if (v + 1 < floor) continue;
+                for (int i = 0; i < nf; i++) {
+                    if ((mask >> i & 1) || rt[i] < 0) continue;
+                    if (c != NONE && seed_side((uint32_t)fp[i], (uint32_t)rt[i], dp) != c) continue;
+                    wh_put(nv, nl, non, &nn, mask | 1 << i,
+                           dn >= 0 ? seed_side((uint32_t)fp[i], (uint32_t)rt[i], dn) : NONE, v + 1);
+                }
+            }
+        }
+        for (int a = 0; a < cn; a++) con[cl[a]] = 0;
+        uint8_t *t8 = cv; cv = nv; nv = t8;
+        t8 = con; con = non; non = t8;
+        uint16_t *t16 = cl; cl = nl; nl = t16;
+        cn = nn;
+        prev = x;
+    }
+    if (!cn) return cap;
+    int best = 0;
+    for (int a = 0; a < cn; a++)
+        for (int c = 0; c < SB_WH_NC; c++) {
+            const int v = cv[(size_t)cl[a] * SB_WH_NC + c];
+            if (v != 0xFF && v > best) best = v;
+        }
+    return holes + nfc - best;
+}
+
 /* The centre problem a ticket leaves: the stop row under it, the colours the
    two bands show it (and, when they stop at row T < 15, show the open rows
    above them), and which pieces are left (those not on the board). full: the
@@ -6291,9 +6510,10 @@ static void alt_push(BtNode *o, BtCtx *x, const uint32_t pos[NUM_PIECES], const 
 }
 
 /* Write one ticket into the job's output: the stop-row board with both bands
-   as the ticket fills them. */
-static void sb_emit(BtNode *o, BtCtx *x, const SbCtx *e, const SbSol *s[2], uint64_t key,
-                    bool full, bool partial) {
+   as the ticket fills them. Under --solid a ticket with --solid_wall_holes
+   forced holes or more is cut instead (returns false). */
+static bool sb_emit(BtNode *o, BtCtx *x, SbCtx *e, const SbSol *s[2], uint64_t key,
+                    bool full, bool partial, SbStats *st) {
     uint32_t pos[NUM_PIECES], rot[NUM_PIECES];
     memcpy(pos, e->pos, sizeof pos);
     memcpy(rot, e->rot, sizeof rot);
@@ -6310,27 +6530,33 @@ static void sb_emit(BtNode *o, BtCtx *x, const SbCtx *e, const SbSol *s[2], uint
             }
         }
     }
+    if (g_solid && g_solid_wall) {
+        const int h = sb_wall_holes(e, pos, rot, g_solid_wall > 3 ? g_solid_wall : 3);
+        st->wh[h < 3 ? h : 3]++;
+        if (h >= g_solid_wall) { st->wall++; return false; }
+    }
     alt_push(o, x, pos, rot, key, partial, 0);
+    return true;
 }
 
 /* The tickets: a left and a right solution sharing no piece, each centre
-   problem once; returns how many were written. */
+   problem once; returns how many were found (--solid_wall_holes cuts included). */
 static uint32_t sb_tickets(BtNode *o, BtCtx *x, SbCtx *e, bool full, bool partial, SbStats *st) {
     const SbSol *L = full ? e->sol15[0] : e->sol[0], *R = full ? e->sol15[1] : e->sol[1];
     const uint32_t nl = full ? e->nsol15[0] : e->nsol[0], nr = full ? e->nsol15[1] : e->nsol[1];
     sbh_reset(&e->set);
-    uint32_t written = 0;
+    uint32_t found = 0, written = 0;
     for (uint32_t i = 0; i < nl; i++)
         for (uint32_t j = 0; j < nr; j++) {
             const SbSol *s[2] = { &L[i], &R[j] };
             if (!sb_disjoint(s[0]->used, s[1]->used)) continue;
             const uint64_t key = sb_centre_key(e, s[0], s[1], full);
             if (!sbh_put(&e->set, key, 1)) continue;
-            if (written == SB_TICKETS_MAX) { st->ceiling++; return written; }
-            sb_emit(o, x, e, s, key, full, partial);
-            written++;
+            if (written == SB_TICKETS_MAX) { st->ceiling++; return found; }
+            found++;
+            if (sb_emit(o, x, e, s, key, full, partial, st)) written++;
         }
-    return written;
+    return found;
 }
 
 /* --sideburns for one stop-row board: search, pair, write its tickets. Under
@@ -6706,7 +6932,7 @@ static bool bt_corners_ok(BtCtx *x, int row, const BeamEntry *t) {
    board with a new piece in columns 1..K is never a near duplicate -- those
    columns are where the extension starts from. Under --backtrack_unlock_right
    the row ends at column W and K counts band columns instead: all of columns
-   1..W are compared. */
+   1..W are compared. (--sideburns uses the twin table instead: sb_twin_keys.) */
 static bool top_near_dup(const RowChoice *a, const RowChoice *b) {
     const int K = g_unlock_right ? 0 : (int)g_bt_min_col;
     for (int c = 1; c <= K; c++) if (a->ci[c - 1] != b->ci[c - 1]) return false;
@@ -6724,7 +6950,9 @@ static bool top_near_dup(const RowChoice *a, const RowChoice *b) {
    cleared wherever the search may hand a subtree to another thread (rows up to
    split_max, and at the start of every job), so each subtree is judged the
    same way whichever thread runs it, and the output does not depend on the
-   thread count. */
+   thread count. Under --sideburns the twin table replaces the reference: a
+   board is dropped when its stop row is within one centre cell of any board
+   of the configuration in the table (sb_twin_keys). */
 static void bt_close_row(BtCtx *x, int row) {
     BeamEntry *t = &x->lvl[row];
     *t = x->lvl[row - 1];
@@ -6751,6 +6979,14 @@ static void bt_close_row(BtCtx *x, int row) {
     x->fill[row]++;
     if ((uint32_t)row == g_stop_row) {
         if (g_hinges) hg_stop_row(x, row);
+        if (g_top_dedup && g_sb_K) {
+            uint64_t key[PUZZLE_SIDE];
+            const int n = sb_twin_keys(&x->rows[row], key);
+            if (sb_twin_seen(key, n)) { x->near_dup++; return; }
+            sb_twin_put(key, n);
+            bt_out_push(bt_out(x), x, row, false);
+            return;
+        }
         if (g_top_dedup) {
             if (x->ref_ok && top_near_dup(&x->ref, &x->rows[row])) { x->near_dup++; return; }
             x->ref = x->rows[row]; x->ref_ok = true;
@@ -7371,6 +7607,8 @@ static void backtrack_emit(BeamCtx *ctx, const BeamEntry *beam, uint32_t kept,
         sb.both += s->both; sb.tickets += s->tickets; sb.ceiling += s->ceiling; sb.cut += s->cut;
         sb.refills += s->refills; sb.released += s->released; sb.nodes += s->nodes; sb.t += s->t;
         sb.part += s->part; sb.pboards += s->pboards; sb.cells += s->cells;
+        sb.wall += s->wall;
+        for (int k = 0; k < 4; k++) sb.wh[k] += s->wh[k];
         if (s->refills_max > sb.refills_max) sb.refills_max = s->refills_max;
         for (int b = 0; b < 2; b++)
             for (int r = 0; r <= PUZZLE_SIDE; r++) sb.reach[b][r] += s->reach[b][r];
@@ -7415,6 +7653,8 @@ static void backtrack_emit(BeamCtx *ctx, const BeamEntry *beam, uint32_t kept,
     g_sb_run.ceiling += sb.ceiling; g_sb_run.cut += sb.cut; g_sb_run.refills += sb.refills;
     g_sb_run.released += sb.released; g_sb_run.nodes += sb.nodes; g_sb_run.t += sb.t;
     g_sb_run.part += sb.part; g_sb_run.pboards += sb.pboards; g_sb_run.cells += sb.cells;
+    g_sb_run.wall += sb.wall;
+    for (int k = 0; k < 4; k++) g_sb_run.wh[k] += sb.wh[k];
     if (sb.refills_max > g_sb_run.refills_max) g_sb_run.refills_max = sb.refills_max;
     for (int b = 0; b < 2; b++)
         for (int r = 0; r <= PUZZLE_SIDE; r++) g_sb_run.reach[b][r] += sb.reach[b][r];
@@ -7945,6 +8185,10 @@ static void print_summary(double wall_total, double init_s, double sweep_s) {
             if (g_incomplete_top)
                 printf("; boards with both bands to row %d and no ticket to row 15: %" PRIu64 " wrote %"
                        PRIu64 " partial tickets", g_sb_T, s->pboards, s->part);
+            if (g_solid && g_solid_wall)
+                printf("; forced holes 0/1/2/3+: %" PRIu64 "/%" PRIu64 "/%" PRIu64 "/%" PRIu64
+                       ", %" PRIu64 " cut (>= %d)", s->wh[0], s->wh[1], s->wh[2], s->wh[3],
+                       s->wall, g_solid_wall);
             printf("; %.1f s", s->t);
             if (s->cut) printf("; node cap hit %" PRIu64, s->cut);
             if (s->ceiling) printf("; ticket ceiling (%u) hit %" PRIu64, SB_TICKETS_MAX, s->ceiling);
@@ -8639,6 +8883,8 @@ static void usage(const char *a0) {
 "                         are written (score = pieces), or with --end_dive dived and\n"
 "                         written by edges, ids tagged _s<pieces> (bare = 500)\n"
 "  --solid_min K          pieces a --solid fill needs (default 246; 245 with --end_dive)\n"
+"  --solid_wall_holes N   --sideburns with --solid: cut a ticket whose open cells'\n"
+"                         walls force N or more holes (default 3; 0 = off)\n"
 "                         Under --solid: a bare --end_dive is 1000 dives, and\n"
 "                         --end_polish R (default 3000; 0 = climb only) walks each\n"
 "                         dived board over the whole board, R kicks, never worse\n"
@@ -8740,7 +8986,7 @@ static void print_cmd(const char *a0, const char *seed_path, const char *csv_pat
     /* the top of the board */
     if (col_ext) printf(" --cap_top %d", g_cap_top ? 1 : 0);
     if (g_bt_min_col || g_unlock_right || col_ext) printf(" --backtrack_min_col %u", g_bt_min_col);
-    if (g_backtrack_row && !g_top_dedup && !alt_ext()) printf(" --no_top_dedup");
+    if (g_backtrack_row && !g_top_dedup && !g_cb_C) printf(" --no_top_dedup");
     if (g_sb_K) {
         printf(" --sideburns %d,%d", g_sb_K, g_sb_F);
         if (g_sb_T < PUZZLE_SIDE - 1) printf(" --sideburns_top %d", g_sb_T);
@@ -8769,6 +9015,7 @@ static void print_cmd(const char *a0, const char *seed_path, const char *csv_pat
     printf(" --parent_cap %u --frac_rand %g", g_parent_cap, g_frac_rand);
     /* the finish (no corner seeds under --solid) */
     if (g_solid) printf(" --solid %u --solid_min %d", g_solid, g_solid_min);
+    if (g_solid && g_sb_K) printf(" --solid_wall_holes %d", g_solid_wall);
     if (g_end_dive) {
         printf(" --end_dive %u", g_end_dive);
         if (g_end_polish >= 0) printf(" --end_polish %d", g_end_polish);
@@ -9235,6 +9482,10 @@ int main(int argc, char *argv[]) {
             if (v < 10 || v > 1000000000L) fatal("--solid must be in 10..1000000000");
             g_solid = (uint32_t)v;
         }
+        else if (!strcmp(argv[i], "--solid_wall_holes") && i+1 < argc) {
+            g_solid_wall = atoi(argv[++i]); g_solid_wall_set = true;
+            if (g_solid_wall < 0 || g_solid_wall > NUM_PIECES) fatal("--solid_wall_holes must be in 0..256");
+        }
         else if (!strcmp(argv[i], "--solid_min") && i+1 < argc) {
             g_solid_min = atoi(argv[++i]); g_solid_min_set = true;
             if (g_solid_min < 0 || g_solid_min > NUM_PIECES) fatal("--solid_min must be in 0..256");
@@ -9421,7 +9672,6 @@ int main(int argc, char *argv[]) {
         if (!g_extend_set) g_extend_nodes = SB_DEFAULT_NODES;
         if (!g_extend_nodes)
             fatal("--sideburns needs a node budget per board: --extend_nodes 0 turns it off");
-        g_top_dedup = false;             /* a near twin is another problem here */
     }
     if (g_cb_C) {
         if (!g_backtrack_row_set)
@@ -9559,6 +9809,8 @@ int main(int argc, char *argv[]) {
     if (!g_emit_score_set) g_emit_score = g_end_dive ? DEF_EMIT_DIVE : 0;
     if (g_emit_score < 0 || g_emit_score > 480) fatal("--emit_score must be in 0..480");
     if (g_solid_min_set && !g_solid) fatal("--solid_min is the floor of --solid: add --solid");
+    if (g_solid_wall_set && (!g_solid || !g_sb_K))
+        fatal("--solid_wall_holes cuts --sideburns tickets before --solid: add --sideburns K and --solid");
     if (g_solid) {
         if (g_end_dive_bare) g_end_dive = SL_DIVE_DEFAULT;
         if (g_end_dive && !g_end_polish_set) g_end_polish = SL_POLISH_DEFAULT;
@@ -9744,7 +9996,10 @@ int main(int argc, char *argv[]) {
         printf("[cfg] emit_hinges=%u (per row r of the search, the rows accepted above it; "
                "the best per row of every %u configurations is written)\n", g_hinges, g_hinges);
     if (g_backtrack_row)
-        printf("[cfg] top_dedup=%s\n", !g_top_dedup ? "off" : g_unlock_right
+        printf("[cfg] top_dedup=%s\n", !g_top_dedup ? "off" : g_sb_K
+               ? "on (a stop-row board with the band cells of an earlier board of the "
+                 "configuration, its centre within one cell, is dropped before the search)"
+               : g_unlock_right
                ? "on (a stop-row board within one cell of the previous one's top row is "
                  "dropped before its extension)"
                : "on (a stop-row board within one top-row cell of the previous one, its "
@@ -9793,6 +10048,10 @@ int main(int argc, char *argv[]) {
                g_incomplete_top ? " and partial" : "", g_solid, g_solid_min,
                g_end_dive ? "are dived and written by edges, ids tagged _s<pieces>"
                           : "are written, score = pieces");
+        if (g_sb_K)
+            printf("[cfg] solid_wall_holes=%d (%s)\n", g_solid_wall, g_solid_wall
+                   ? "a ticket whose open cells' walls force that many holes is cut before the solid search"
+                   : "off");
         if (g_end_dive && g_end_polish >= 0)
             printf("[cfg] end_polish=%d under --solid: each dived board is then walked over the "
                    "whole board, %d kicks, never worse\n", g_end_polish, g_end_polish);
@@ -10121,6 +10380,7 @@ int main(int argc, char *argv[]) {
                                     ^ (fnv1a_str(g_config_id_str) * 0x9E3779B97F4A7C15ULL));
 
                 g_emit_count = 0; memset(g_emit_htable, 0, g_emit_htable_sz*sizeof(uint64_t));
+                g_sb_twin_gen = cfg_hash;
                 g_bt_run.cfg_found = g_bt_run.cfg_dup = g_bt_run.cfg_mincol = 0;
                 g_bt_run.cfg_near_dup = g_bt_run.cfg_root_rep = g_bt_run.cfg_cut_score = 0;
                 g_bt_run.cfg_ext_max = 0;
@@ -10276,6 +10536,7 @@ int main(int argc, char *argv[]) {
                                     ^ (fnv1a_str(g_config_id_str) * 0x9E3779B97F4A7C15ULL));
 
                 g_emit_count = 0; memset(g_emit_htable, 0, g_emit_htable_sz*sizeof(uint64_t));
+                g_sb_twin_gen = cfg_hash;
                 g_bt_run.cfg_found = g_bt_run.cfg_dup = g_bt_run.cfg_mincol = 0;
                 g_bt_run.cfg_near_dup = g_bt_run.cfg_root_rep = g_bt_run.cfg_cut_score = 0;
                 g_bt_run.cfg_ext_max = 0;
