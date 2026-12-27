@@ -103,7 +103,7 @@ while :; do
     if [ "$BEAM_SEC" -lt 600 ]; then break; fi      # no beam shorter than 10 minutes
     POST_SEC=$(( BEAM_SEC / 4 ))
     ROUND=$(( ROUND + 1 ))
-    SEED=$(( RUN * 100000 + TASK * 1000 + ROUND ))
+    SEED=$(( RUN * 100000000 + TASK * 10000 + ROUND ))     # unique below 10,000 tasks and rounds
     rm -rf "$R"; mkdir -p "$R"
 
     # 1. beam: fills of the open centre with 246+ pieces and no break
