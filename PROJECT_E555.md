@@ -1428,14 +1428,18 @@ row  0   l  l  l  l  c  c  c  c  c  c  c  c  l  l  l  l        corners and frame
   top. The band rows F+1..S are not touched: each of their re-tilings is a
   stop-row board of its own, searched on its own.
 - **Near twins.** The top-row near-duplicate filter (5.9) drops a stop-row
-  board whose stop row has the same band cells as the last board that wrote
-  tickets and differs from it in at most one centre cell. A board with a new
-  band piece is always searched, and a board whose bands failed never becomes
-  the reference. `--no_top_dedup` turns it off. On one configuration
-  (`--exhaust_border_color --stop_row 10 --sideburns 3`, 4 threads) it dropped
-  0.7% of the stop-row boards, 9% of the tickets (51,215 to 46,411) and 15% of
-  the sideburns time; `E555_diver --solid 1000` then gave 9% fewer fills of
-  246+ (883 to 801), about as many per minute.
+  board whose stop row has the same band cells as an earlier board of the
+  configuration, searched with or without tickets, and differs from it in at
+  most one centre cell. A board with a new band piece is always searched.
+  The earlier boards sit in a lossy 32 MB table shared by the threads (one key
+  per centre cell left out), so old boards fade out and the boards dropped
+  depend on the thread timing. `--no_top_dedup` turns it off. On one
+  configuration (`--exhaust_border_color --stop_row 10 --sideburns 3`, 4
+  threads) it dropped 24% of the stop-row boards, 19% of the tickets (51,215 to
+  41,292) and 29% of the configuration's time; `E555_diver --solid 1000` then
+  gave 21% fewer fills of 246+ (883 to 697), about as many per minute (225 to
+  227). Keeping only boards that wrote tickets dropped 1% of the boards and
+  16% of the tickets.
 - **Upper windows** are filled row by row, each row from the centre outward.
   A memo cuts a row whose tops could not be filled up to row 15 (or T) even
   if pieces could repeat; the same test, on the whole pool, drops a board
@@ -1468,7 +1472,8 @@ row  0   l  l  l  l  c  c  c  c  c  c  c  c  l  l  l  l        corners and frame
   tries (default 10,000,000 under the flag), shared evenly by its four window
   searches so one too big to enumerate cannot starve the others. The right
   upper window skips the pieces every left solution holds. Order is fixed, so
-  any thread count writes the same file.
+  without the near-twin filter (`--no_top_dedup`) any thread count writes the
+  same file.
 - Refused with `--backtrack_min_col`, `--cap_top`, `--free_top_clue`,
   `--backtrack_unlock_right`, `--center_block` and `--lambda_corners`.
 - `[sum] sideburns K,F:` (`K,F to row T:` under `--sideburns_top`) gives the stop-row boards, those dropped at once

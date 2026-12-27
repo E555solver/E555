@@ -206,8 +206,8 @@ static bool     g_free_top_clue   = false;
 /* The top-row near-duplicate filter (--no_top_dedup turns it off): a stop-row
    board whose top row repeats the previous one's columns 1..K and differs from
    it in at most one other cell is dropped before its extension (under
-   --sideburns: the same band cells, the centre within one cell). See
-   bt_close_row. */
+   --sideburns: the same band cells as any earlier board of the configuration,
+   the centre within one cell; sb_twin_keys). See bt_close_row. */
 static bool     g_top_dedup       = true;
 /* Under --backtrack_min_col K the backtracker cuts a partial row as soon as
    its column 1 can no longer be stacked to row 14, and a stop-row cell of
@@ -5871,6 +5871,48 @@ typedef struct SbCtx {
     BtNode  *o; BtCtx *bx;
 } SbCtx;
 
+/* --sideburns: the twin table of the top-row near-duplicate filter. A stop-row
+   board is a twin when an earlier board of the configuration in the table has
+   the same band cells (columns 1..K-1, 16-K..15) and differs from it in at most
+   one centre cell (K..15-K). Every searched board goes in, tickets or not: a
+   twin of a board whose bands failed seldom writes any (measured). Each board
+   stands for one key per centre column,
+   that cell left out, so two stop rows one centre cell apart share a key. The
+   table is lossy and shared by the threads: a key goes to one slot, overwriting
+   whatever was there, so old boards fade out; the configuration's hash is in
+   every key, so the table is never cleared. Which boards are dropped depends on
+   which thread gets there first. */
+#define SB_TWIN_BITS 22                   /* 4 M slots, 32 MB */
+static uint64_t *g_sb_twin     = NULL;
+static uint64_t  g_sb_twin_gen = 0;       /* the configuration (cfg_hash) */
+
+static int sb_twin_keys(const RowChoice *r, uint64_t key[PUZZLE_SIDE]) {
+    const int c0 = g_sb_K, c1 = PUZZLE_SIDE - 1 - g_sb_K;
+    uint64_t h = splitmix64(g_sb_twin_gen ^ 0x7A1B5ULL ^ (uint64_t)r->rterm << 32);
+    for (int c = 1; c <= EDGE_LEN; c++)
+        if (c < c0 || c > c1) h = splitmix64(h ^ ((uint64_t)c << 16 | r->ci[c - 1]));
+    int n = 0;
+    for (int j = c0; j <= c1; j++) {
+        uint64_t k = splitmix64(h ^ (uint64_t)j << 40);
+        for (int c = c0; c <= c1; c++)
+            if (c != j) k = splitmix64(k ^ ((uint64_t)c << 16 | r->ci[c - 1]));
+        key[n++] = k ? k : 1;
+    }
+    return n;
+}
+
+static bool sb_twin_seen(const uint64_t *key, int n) {
+    for (int i = 0; i < n; i++)
+        if (__atomic_load_n(&g_sb_twin[key[i] >> (64 - SB_TWIN_BITS)], __ATOMIC_RELAXED) == key[i])
+            return true;
+    return false;
+}
+
+static void sb_twin_put(const uint64_t *key, int n) {
+    for (int i = 0; i < n; i++)
+        __atomic_store_n(&g_sb_twin[key[i] >> (64 - SB_TWIN_BITS)], key[i], __ATOMIC_RELAXED);
+}
+
 static void sb_init(void) {
     for (int c = 0; c < PUZZLE_SIDE; c++)
         g_sb_band_of[c] = (int8_t)(c < g_sb_K ? 0 : c >= PUZZLE_SIDE - g_sb_K ? 1 : -1);
@@ -5885,6 +5927,10 @@ static void sb_init(void) {
             g_sb_pin_cell[g_fixed_corner_pid[j]] = (int16_t)corner_cell[j];
     const char *fp = getenv("E555_SIDEBURNS_FULLPOOL");
     g_sb_full_pool = fp && *fp && strcmp(fp, "0") != 0;
+    if (g_sb_K && g_top_dedup) {
+        g_sb_twin = calloc((size_t)1 << SB_TWIN_BITS, sizeof *g_sb_twin);
+        if (!g_sb_twin) fatal("out of memory");
+    }
 }
 
 static SbCtx *sb_new(void) {
@@ -6707,19 +6753,8 @@ static bool bt_corners_ok(BtCtx *x, int row, const BeamEntry *t) {
    board with a new piece in columns 1..K is never a near duplicate -- those
    columns are where the extension starts from. Under --backtrack_unlock_right
    the row ends at column W and K counts band columns instead: all of columns
-   1..W are compared. Under --sideburns K the band cells (columns 1..K-1 and
-   16-K..15) must be the same and at most one centre cell (K..15-K) may differ:
-   a new band piece is a new problem for the bands. */
+   1..W are compared. (--sideburns uses the twin table instead: sb_twin_keys.) */
 static bool top_near_dup(const RowChoice *a, const RowChoice *b) {
-    if (g_sb_K) {
-        if (a->rterm != b->rterm) return false;
-        int diff = 0;
-        for (int c = 1; c <= EDGE_LEN; c++) {
-            if (a->ci[c - 1] == b->ci[c - 1]) continue;
-            if (c < g_sb_K || c > PUZZLE_SIDE - 1 - g_sb_K || ++diff > 1) return false;
-        }
-        return true;
-    }
     const int K = g_unlock_right ? 0 : (int)g_bt_min_col;
     for (int c = 1; c <= K; c++) if (a->ci[c - 1] != b->ci[c - 1]) return false;
     int diff = g_unlock_right ? 0 : (a->rterm != b->rterm);
@@ -6736,8 +6771,9 @@ static bool top_near_dup(const RowChoice *a, const RowChoice *b) {
    cleared wherever the search may hand a subtree to another thread (rows up to
    split_max, and at the start of every job), so each subtree is judged the
    same way whichever thread runs it, and the output does not depend on the
-   thread count. Under --sideburns the reference is the last board that wrote
-   tickets: a board whose bands failed never hides its twins. */
+   thread count. Under --sideburns the twin table replaces the reference: a
+   board is dropped when its stop row is within one centre cell of any board
+   of the configuration in the table (sb_twin_keys). */
 static void bt_close_row(BtCtx *x, int row) {
     BeamEntry *t = &x->lvl[row];
     *t = x->lvl[row - 1];
@@ -6764,13 +6800,19 @@ static void bt_close_row(BtCtx *x, int row) {
     x->fill[row]++;
     if ((uint32_t)row == g_stop_row) {
         if (g_hinges) hg_stop_row(x, row);
+        if (g_top_dedup && g_sb_K) {
+            uint64_t key[PUZZLE_SIDE];
+            const int n = sb_twin_keys(&x->rows[row], key);
+            if (sb_twin_seen(key, n)) { x->near_dup++; return; }
+            sb_twin_put(key, n);
+            bt_out_push(bt_out(x), x, row, false);
+            return;
+        }
         if (g_top_dedup) {
             if (x->ref_ok && top_near_dup(&x->ref, &x->rows[row])) { x->near_dup++; return; }
-            if (!g_sb_K) { x->ref = x->rows[row]; x->ref_ok = true; }
+            x->ref = x->rows[row]; x->ref_ok = true;
         }
-        const uint64_t kept = x->kept;
         bt_out_push(bt_out(x), x, row, false);
-        if (g_top_dedup && g_sb_K && x->kept > kept) { x->ref = x->rows[row]; x->ref_ok = true; }
         return;
     }
     if (row <= x->split_max) {
@@ -9759,8 +9801,8 @@ int main(int argc, char *argv[]) {
                "the best per row of every %u configurations is written)\n", g_hinges, g_hinges);
     if (g_backtrack_row)
         printf("[cfg] top_dedup=%s\n", !g_top_dedup ? "off" : g_sb_K
-               ? "on (a stop-row board with the band cells of the last board that wrote "
-                 "tickets and its centre within one cell of it is dropped before the search)"
+               ? "on (a stop-row board with the band cells of an earlier board of the "
+                 "configuration, its centre within one cell, is dropped before the search)"
                : g_unlock_right
                ? "on (a stop-row board within one cell of the previous one's top row is "
                  "dropped before its extension)"
@@ -10138,6 +10180,7 @@ int main(int argc, char *argv[]) {
                                     ^ (fnv1a_str(g_config_id_str) * 0x9E3779B97F4A7C15ULL));
 
                 g_emit_count = 0; memset(g_emit_htable, 0, g_emit_htable_sz*sizeof(uint64_t));
+                g_sb_twin_gen = cfg_hash;
                 g_bt_run.cfg_found = g_bt_run.cfg_dup = g_bt_run.cfg_mincol = 0;
                 g_bt_run.cfg_near_dup = g_bt_run.cfg_root_rep = g_bt_run.cfg_cut_score = 0;
                 g_bt_run.cfg_ext_max = 0;
@@ -10293,6 +10336,7 @@ int main(int argc, char *argv[]) {
                                     ^ (fnv1a_str(g_config_id_str) * 0x9E3779B97F4A7C15ULL));
 
                 g_emit_count = 0; memset(g_emit_htable, 0, g_emit_htable_sz*sizeof(uint64_t));
+                g_sb_twin_gen = cfg_hash;
                 g_bt_run.cfg_found = g_bt_run.cfg_dup = g_bt_run.cfg_mincol = 0;
                 g_bt_run.cfg_near_dup = g_bt_run.cfg_root_rep = g_bt_run.cfg_cut_score = 0;
                 g_bt_run.cfg_ext_max = 0;
