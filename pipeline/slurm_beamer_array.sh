@@ -4,13 +4,15 @@
 #SBATCH --ntasks=1 --cpus-per-task=4 --hint=nomultithread
 #SBATCH --mem=16G
 #SBATCH --time=48:00:00
-#SBATCH --output=%x_%A_%a.out
+#SBATCH --output=logs/%x_%A_%a.out
 ##SBATCH --partition=...  --account=...
 ##SBATCH --exclude=...  or  --constraint=...   (not --nodelist: it requests every listed node)
 #
 # slurm_beamer_array.sh: a Slurm array of beamer loops, one per task.
 #
-# From a folder inside the E555 checkout:
+# From a folder inside the E555 checkout, with a logs/ folder (Slurm writes the .out
+# files there and does not create it):
+#   mkdir -p logs
 #   sbatch ../pipeline/slurm_beamer_array.sh [NAME=value ...]
 #   sbatch --array=0-1 --time=40 ../pipeline/slurm_beamer_array.sh ROUND_MIN=10    # trial
 #   bash ../pipeline/slurm_beamer_array.sh TOTAL_TIME=1:00:00 THREADS=8          # one task, here
