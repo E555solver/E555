@@ -786,7 +786,7 @@ suit every node) and loop until the job's time is up. Submit it with `sbatch`
 from a folder right inside the checkout:
 
 ```bash
-mkdir -p runs && cd runs
+mkdir -p runs/logs && cd runs                                  # Slurm writes the .out files to logs/
 sbatch ../pipeline/slurm_beamer_array.sh                        # 25 tasks, 48 h
 sbatch --array=0-1 --time=40 ../pipeline/slurm_beamer_array.sh ROUND_MIN=10   # a trial
 ```
