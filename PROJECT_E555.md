@@ -742,7 +742,7 @@ Nothing past row N is scored or selected, so the output of the search does not
 depend on the thread count.
 
 **Top-row near duplicates** (on by default; `--no_top_dedup` turns it off;
-off under `--sideburns`, 5.10).
+in its own form under `--sideburns`, 5.10).
 Consecutive stop-row boards of the search usually share all their lower rows
 and differ in a piece or two of the top row. A board whose top row repeats the
 previous board's columns 1..K (`K` = `--backtrack_min_col`, 0 without it) and
@@ -1426,8 +1426,16 @@ row  0   l  l  l  l  c  c  c  c  c  c  c  c  l  l  l  l        corners and frame
   piece, an edge or a corner above all (5 frame colours against 17 inner
   ones), for an unplaced one with the same colours, which frees it for the
   top. The band rows F+1..S are not touched: each of their re-tilings is a
-  stop-row board of its own, searched on its own, so the top-row
-  near-duplicate filter (5.9) is off under the flag.
+  stop-row board of its own, searched on its own.
+- **Near twins.** The top-row near-duplicate filter (5.9) drops a stop-row
+  board whose stop row has the same band cells as the last board that wrote
+  tickets and differs from it in at most one centre cell. A board with a new
+  band piece is always searched, and a board whose bands failed never becomes
+  the reference. `--no_top_dedup` turns it off. On one configuration
+  (`--exhaust_border_color --stop_row 10 --sideburns 3`, 4 threads) it dropped
+  0.7% of the stop-row boards, 9% of the tickets (51,215 to 46,411) and 15% of
+  the sideburns time; `E555_diver --solid 1000` then gave 9% fewer fills of
+  246+ (883 to 801), about as many per minute.
 - **Upper windows** are filled row by row, each row from the centre outward.
   A memo cuts a row whose tops could not be filled up to row 15 (or T) even
   if pieces could repeat; the same test, on the whole pool, drops a board

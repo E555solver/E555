@@ -205,7 +205,8 @@ static bool     g_free_top_clue   = false;
 #define PIN_RIGHTCOLOR 2
 /* The top-row near-duplicate filter (--no_top_dedup turns it off): a stop-row
    board whose top row repeats the previous one's columns 1..K and differs from
-   it in at most one other cell is dropped before its extension. See
+   it in at most one other cell is dropped before its extension (under
+   --sideburns: the same band cells, the centre within one cell). See
    bt_close_row. */
 static bool     g_top_dedup       = true;
 /* Under --backtrack_min_col K the backtracker cuts a partial row as soon as
@@ -6706,8 +6707,19 @@ static bool bt_corners_ok(BtCtx *x, int row, const BeamEntry *t) {
    board with a new piece in columns 1..K is never a near duplicate -- those
    columns are where the extension starts from. Under --backtrack_unlock_right
    the row ends at column W and K counts band columns instead: all of columns
-   1..W are compared. */
+   1..W are compared. Under --sideburns K the band cells (columns 1..K-1 and
+   16-K..15) must be the same and at most one centre cell (K..15-K) may differ:
+   a new band piece is a new problem for the bands. */
 static bool top_near_dup(const RowChoice *a, const RowChoice *b) {
+    if (g_sb_K) {
+        if (a->rterm != b->rterm) return false;
+        int diff = 0;
+        for (int c = 1; c <= EDGE_LEN; c++) {
+            if (a->ci[c - 1] == b->ci[c - 1]) continue;
+            if (c < g_sb_K || c > PUZZLE_SIDE - 1 - g_sb_K || ++diff > 1) return false;
+        }
+        return true;
+    }
     const int K = g_unlock_right ? 0 : (int)g_bt_min_col;
     for (int c = 1; c <= K; c++) if (a->ci[c - 1] != b->ci[c - 1]) return false;
     int diff = g_unlock_right ? 0 : (a->rterm != b->rterm);
@@ -6724,7 +6736,8 @@ static bool top_near_dup(const RowChoice *a, const RowChoice *b) {
    cleared wherever the search may hand a subtree to another thread (rows up to
    split_max, and at the start of every job), so each subtree is judged the
    same way whichever thread runs it, and the output does not depend on the
-   thread count. */
+   thread count. Under --sideburns the reference is the last board that wrote
+   tickets: a board whose bands failed never hides its twins. */
 static void bt_close_row(BtCtx *x, int row) {
     BeamEntry *t = &x->lvl[row];
     *t = x->lvl[row - 1];
@@ -6753,9 +6766,11 @@ static void bt_close_row(BtCtx *x, int row) {
         if (g_hinges) hg_stop_row(x, row);
         if (g_top_dedup) {
             if (x->ref_ok && top_near_dup(&x->ref, &x->rows[row])) { x->near_dup++; return; }
-            x->ref = x->rows[row]; x->ref_ok = true;
+            if (!g_sb_K) { x->ref = x->rows[row]; x->ref_ok = true; }
         }
+        const uint64_t kept = x->kept;
         bt_out_push(bt_out(x), x, row, false);
+        if (g_top_dedup && g_sb_K && x->kept > kept) { x->ref = x->rows[row]; x->ref_ok = true; }
         return;
     }
     if (row <= x->split_max) {
@@ -8740,7 +8755,7 @@ static void print_cmd(const char *a0, const char *seed_path, const char *csv_pat
     /* the top of the board */
     if (col_ext) printf(" --cap_top %d", g_cap_top ? 1 : 0);
     if (g_bt_min_col || g_unlock_right || col_ext) printf(" --backtrack_min_col %u", g_bt_min_col);
-    if (g_backtrack_row && !g_top_dedup && !alt_ext()) printf(" --no_top_dedup");
+    if (g_backtrack_row && !g_top_dedup && !g_cb_C) printf(" --no_top_dedup");
     if (g_sb_K) {
         printf(" --sideburns %d,%d", g_sb_K, g_sb_F);
         if (g_sb_T < PUZZLE_SIDE - 1) printf(" --sideburns_top %d", g_sb_T);
@@ -9421,7 +9436,6 @@ int main(int argc, char *argv[]) {
         if (!g_extend_set) g_extend_nodes = SB_DEFAULT_NODES;
         if (!g_extend_nodes)
             fatal("--sideburns needs a node budget per board: --extend_nodes 0 turns it off");
-        g_top_dedup = false;             /* a near twin is another problem here */
     }
     if (g_cb_C) {
         if (!g_backtrack_row_set)
@@ -9744,7 +9758,10 @@ int main(int argc, char *argv[]) {
         printf("[cfg] emit_hinges=%u (per row r of the search, the rows accepted above it; "
                "the best per row of every %u configurations is written)\n", g_hinges, g_hinges);
     if (g_backtrack_row)
-        printf("[cfg] top_dedup=%s\n", !g_top_dedup ? "off" : g_unlock_right
+        printf("[cfg] top_dedup=%s\n", !g_top_dedup ? "off" : g_sb_K
+               ? "on (a stop-row board with the band cells of the last board that wrote "
+                 "tickets and its centre within one cell of it is dropped before the search)"
+               : g_unlock_right
                ? "on (a stop-row board within one cell of the previous one's top row is "
                  "dropped before its extension)"
                : "on (a stop-row board within one top-row cell of the previous one, its "
