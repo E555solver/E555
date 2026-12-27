@@ -4,23 +4,24 @@
 #SBATCH --ntasks=1 --cpus-per-task=4 --hint=nomultithread
 #SBATCH --mem=12G
 #SBATCH --time=48:00:00
-#SBATCH --output=logs/%x_%A_%a.out
+#SBATCH --output=%x_%A_%a.out
 ##SBATCH --partition=...  --account=...     (remove one # if your cluster needs them)
+##SBATCH --exclude=...  or  --constraint=... (to keep tasks off some nodes; --nodelist
+##                                           would ask for every listed node at once)
 #
 # slurm_beamer_array.sh -- 25 beamer loops of 4 threads for 48 hours, a Slurm array.
 #
-# Submit from a folder right inside the E555 checkout (runs/ is gitignored):
+# Submit with sbatch from a folder right inside the E555 checkout (runs/ is gitignored):
 #
 #   mkdir -p ~/E555/runs && cd ~/E555/runs
-#   bash ../pipeline/slurm_beamer_array.sh                 # submits itself
-#   bash ../pipeline/slurm_beamer_array.sh TOTAL_MIN=40 ROUND_MIN=10 POST_MIN=5
+#   sbatch ../pipeline/slurm_beamer_array.sh
+#   sbatch --array=0-1 --time=40 ../pipeline/slurm_beamer_array.sh ROUND_MIN=10 POST_MIN=5
 #                                                     # a trial: two short rounds
 #
-# A copy of this file in that folder works the same way. From a deeper folder,
-# pass REPO (REPO=../.. two levels down). Run by hand, the script makes logs/
-# and calls sbatch on itself; inside a job it does the work. Under `salloc` it
-# runs as task 0. sbatch options override the ones above (sbatch --array=0-99
-# ...: then mkdir logs first).
+# Options given to sbatch override the #SBATCH lines above; NAME=value after the
+# script sets the settings below. A copy of this file in that folder works the
+# same way. From a deeper folder, pass REPO (REPO=../.. two levels down). Each
+# task stops starting rounds 10 minutes before the job's end time (--time).
 #
 # Each task compiles the beamer, the diver and the reflow on the node it runs on
 # (-march=native, so no single build has to suit every node of the cluster), then
@@ -36,12 +37,12 @@
 #   4. the kept boards are ranked and appended to the task's two files:
 #      slurm_<job>/t<NN>/best_dived.csv   complete boards, breaks allowed
 #      slurm_<job>/t<NN>/best_solid.csv   no break, empty cells allowed
-# Each new beam rebuilds the chain database in memory (2-5 min, ~8 GB).
+# Each new beam rebuilds the chain database in memory (about 1 min on 4 threads, ~8 GB).
 #
 # Disk: the round's files live in node-local scratch ($TMPDIR or /tmp) and are
 # deleted each round. Only the two best files, log.txt ([cmd] and [sum] lines of
-# every step) and logs/ are written to the submit folder, which keeps a run small
-# under a home-directory quota.
+# every step) and the Slurm logs are written to the submit folder, which keeps a
+# run small under a home-directory quota.
 #
 # All the boards of a run, best first:
 #   python3 ../tools/E555_rank.py slurm_<job>/t*/best_dived.csv --unique --sort score,solid,clean --top 20
@@ -50,7 +51,7 @@ set -euo pipefail
 
 # ---- settings: edit here, or pass NAME=value -----------------------------------
 REPO=..             # the E555 checkout, seen from the folder you submit from
-TOTAL_MIN=2880      # the job's minutes: keep equal to --time above (48 h)
+TOTAL_MIN=2880      # the job's minutes, used only if Slurm doesn't give its end time
 ROUND_MIN=120       # beam time of a round
 POST_MIN=40         # time kept after each beam for the dives, walks and reflow
 SIDEBURNS=3
@@ -65,24 +66,22 @@ for arg in "$@"; do
     esac
 done
 
-# Run by hand: make the folder Slurm writes its logs to, then submit this file.
-if [ -z "${SLURM_JOB_ID:-}" ]; then
-    mkdir -p logs
-    exec sbatch "$0" "$@"
-fi
-
-cd "$SLURM_SUBMIT_DIR"
+cd "${SLURM_SUBMIT_DIR:-.}"
 REPO=$(cd "$REPO" && pwd)
 [ -f "$REPO/src/B_beam/E555_beamer.c" ] || { echo "REPO=$REPO is not the E555 checkout" >&2; exit 1; }
 SEED_FILE=$REPO/data/seed_Edge5.txt
 TASK=${SLURM_ARRAY_TASK_ID:-0}
-RUN=${SLURM_ARRAY_JOB_ID:-$SLURM_JOB_ID}
+RUN=${SLURM_ARRAY_JOB_ID:-${SLURM_JOB_ID:-0}}
 THREADS=${SLURM_CPUS_PER_TASK:-4}
 OUT=$PWD/slurm_$RUN/t$(printf %02d "$TASK")
 mkdir -p "$OUT"
-END=$(( $(date +%s) + (TOTAL_MIN - 10) * 60 ))     # 10 minutes before Slurm stops the job
+# The job's end time from Slurm (TOTAL_MIN from now if it can't be read); rounds
+# stop 10 minutes before it.
+JOB_END=${SLURM_JOB_END_TIME:-$(date -d "$(squeue -h -j "${SLURM_JOB_ID:-0}" -o %e 2>/dev/null)" +%s 2>/dev/null || echo 0)}
+if [ "$JOB_END" -le "$(date +%s)" ]; then JOB_END=$(( $(date +%s) + TOTAL_MIN * 60 )); fi
+END=$(( JOB_END - 600 ))
 echo "task $TASK of job $RUN on $(hostname):$(grep -m1 'model name' /proc/cpuinfo | cut -d: -f2), $THREADS threads"
-echo "output: $OUT"
+echo "output: $OUT; the job ends $(date -d "@$JOB_END" '+%F %T')"
 
 # Compile for this node's CPU, in node-local scratch, so tasks never share a build.
 if [ -n "$MODULES" ]; then module load $MODULES; fi
