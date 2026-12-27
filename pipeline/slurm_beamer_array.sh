@@ -13,6 +13,7 @@
 # From a folder inside the E555 checkout:
 #   sbatch ../pipeline/slurm_beamer_array.sh [NAME=value ...]
 #   sbatch --array=0-1 --time=40 ../pipeline/slurm_beamer_array.sh ROUND_MIN=10    # trial
+#   bash ../pipeline/slurm_beamer_array.sh TOTAL_TIME=1:00:00 THREADS=8          # one task, here
 # sbatch options override the #SBATCH lines; NAME=value overrides the settings below.
 #
 # Each task compiles the tools for its node (-march=native), then runs rounds until
@@ -38,7 +39,8 @@ set -euo pipefail
 
 # ---- settings: edit here, or pass NAME=value -----------------------------------
 REPO=..             # the E555 checkout, relative to the submit folder
-TOTAL_TIME=48:00:00 # the job's length as in --time, used only if Slurm doesn't give its end time
+THREADS=${SLURM_CPUS_PER_TASK:-4}   # threads per task; under sbatch set --cpus-per-task
+TOTAL_TIME=48:00:00 # run length (H:MM:SS) when not an sbatch array task; under sbatch: --time
 ROUND_MIN=120       # beam time of a round; the dives, walks and reflow get at most 1/4 of it
 SIDEBURNS=3
 SCORE_KEEP=463      # complete boards kept: edges after the local search
@@ -58,12 +60,14 @@ REPO=$(cd "$REPO" && pwd)
 SEED_FILE=$REPO/data/seed_Edge5.txt
 TASK=${SLURM_ARRAY_TASK_ID:-0}
 RUN=${SLURM_ARRAY_JOB_ID:-${SLURM_JOB_ID:-0}}
-THREADS=${SLURM_CPUS_PER_TASK:-4}
 OUT=$PWD/slurm_$RUN/task$(printf %02d "$TASK")
 mkdir -p "$OUT"
-# The job's end time from Slurm (TOTAL_TIME from now if it can't be read); rounds
-# stop 10 minutes before it.
-JOB_END=${SLURM_JOB_END_TIME:-$(date -d "$(squeue -h -j "${SLURM_JOB_ID:-0}" -o %e 2>/dev/null)" +%s 2>/dev/null || echo 0)}
+# End time: an array task asks Slurm; anything else (or if Slurm can't tell) runs
+# TOTAL_TIME from now. Rounds stop 10 minutes before it.
+JOB_END=0
+if [ -n "${SLURM_ARRAY_TASK_ID:-}" ]; then
+    JOB_END=${SLURM_JOB_END_TIME:-$(date -d "$(squeue -h -j "$SLURM_JOB_ID" -o %e 2>/dev/null)" +%s 2>/dev/null || echo 0)}
+fi
 if [ "$JOB_END" -le "$(date +%s)" ]; then
     IFS=: read -r H M S <<< "$TOTAL_TIME"
     JOB_END=$(( $(date +%s) + 10#$H * 3600 + 10#${M:-0} * 60 + 10#${S:-0} ))
