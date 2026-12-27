@@ -35,18 +35,21 @@
 #   3. reflow: the most pieces with no break on every fill; those with
 #      SOLID_KEEP+ pieces are kept;
 #   4. the kept boards are ranked and appended to the task's two files:
-#      slurm_<job>/t<NN>/best_dived.csv   complete boards, breaks allowed
-#      slurm_<job>/t<NN>/best_solid.csv   no break, empty cells allowed
+#      slurm_<job>/task<NN>/best_dived.csv   complete boards, breaks allowed
+#      slurm_<job>/task<NN>/best_solid.csv   no break, empty cells allowed
+#   5. the round's files (fills, dived, walked and reflowed boards, each tool's
+#      full log) are gzipped into slurm_<job>/task<NN>/round<NN>/.
 # Each new beam rebuilds the chain database in memory (about 1 min on 4 threads, ~8 GB).
 #
-# Disk: the round's files live in node-local scratch ($TMPDIR or /tmp) and are
-# deleted each round. Only the two best files, log.txt ([cmd] and [sum] lines of
-# every step) and the Slurm logs are written to the submit folder, which keeps a
-# run small under a home-directory quota.
+# Disk: a round runs in node-local scratch ($TMPDIR or /tmp); its files then move,
+# gzipped, to round<NN>/ in the submit folder, beside the two best files and
+# log.txt ([cmd] and [sum] lines of every step). A round folder is nearly all
+# fills, about 0.5 KB each (a few MB per round on 4 threads); uncomment the rm
+# line of step 5 to drop them.
 #
 # All the boards of a run, best first:
-#   python3 ../tools/E555_rank.py slurm_<job>/t*/best_dived.csv --unique --sort score,solid,clean --top 20
-#   python3 ../tools/E555_rank.py slurm_<job>/t*/best_solid.csv --unique --sort solid,score,clean --top 20
+#   python3 ../tools/E555_rank.py slurm_<job>/task*/best_dived.csv --unique --sort score,solid,clean --top 20
+#   python3 ../tools/E555_rank.py slurm_<job>/task*/best_solid.csv --unique --sort solid,score,clean --top 20
 set -euo pipefail
 
 # ---- settings: edit here, or pass NAME=value -----------------------------------
@@ -73,7 +76,7 @@ SEED_FILE=$REPO/data/seed_Edge5.txt
 TASK=${SLURM_ARRAY_TASK_ID:-0}
 RUN=${SLURM_ARRAY_JOB_ID:-${SLURM_JOB_ID:-0}}
 THREADS=${SLURM_CPUS_PER_TASK:-4}
-OUT=$PWD/slurm_$RUN/t$(printf %02d "$TASK")
+OUT=$PWD/slurm_$RUN/task$(printf %02d "$TASK")
 mkdir -p "$OUT"
 # The job's end time from Slurm (TOTAL_MIN from now if it can't be read); rounds
 # stop 10 minutes before it.
@@ -141,6 +144,12 @@ while [ $(( END - $(date +%s) )) -gt $(( (POST_MIN + 10) * 60 )) ]; do
         >> "$OUT/log.txt" || true
     echo "round $ROUND ($BEAM_SEC s of beam, ended $(date '+%F %T')): $(wc -l < "$FILLS") fills," \
          "$(wc -l < "$R/walked.csv") boards >= $SCORE_KEEP, $(wc -l < "$R/reflowed.csv") solid >= $SOLID_KEEP"
+
+    # 5. keep the round's files and full logs, gzipped, beside the two files
+    rm -f "$R/kept.csv"
+    # rm -f "$FILLS"                               # drop the fills to save disk
+    gzip -r "$R"
+    mv "$R" "$OUT/round$(printf %02d "$ROUND")"
 done
 
 touch "$OUT/best_dived.csv" "$OUT/best_solid.csv"
