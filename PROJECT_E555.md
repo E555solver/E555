@@ -1440,6 +1440,16 @@ row  0   l  l  l  l  c  c  c  c  c  c  c  c  l  l  l  l        corners and frame
   gave 21% fewer fills of 246+ (883 to 697), about as many per minute (225 to
   227). Keeping only boards that wrote tickets dropped 1% of the boards and
   16% of the tickets.
+- **Forced holes (`--solid_wall_holes N`, default 3; 0 = off).** Under
+  `--solid`, a ticket is cut before the solid search when the walls of its
+  open cells force N or more holes: open inner cells that no leftover inner
+  piece can fill against their placed neighbours (a maximum matching), plus
+  the open frame cells that the leftover edges cannot fill in a matched run
+  (a DP over the edges left). On 11,603 tickets of one configuration, each
+  given the whole solid chain, 3% reached 246 pieces: 5.9% of those with no
+  forced hole, 3.3% with 1, 1.8% with 2, 0.3% with 3 or more. Cutting 3 or
+  more drops 8% of the tickets and 1% of the fills of 246+; the bound costs
+  about 0.15 ms a ticket, a solid search of 1,000 refills about 13.
 - **Upper windows** are filled row by row, each row from the centre outward.
   A memo cuts a row whose tops could not be filled up to row 15 (or T) even
   if pieces could repeat; the same test, on the whole pool, drops a board
@@ -1478,7 +1488,8 @@ row  0   l  l  l  l  c  c  c  c  c  c  c  c  l  l  l  l        corners and frame
   `--backtrack_unlock_right`, `--center_block` and `--lambda_corners`.
 - `[sum] sideburns K,F:` (`K,F to row T:` under `--sideburns_top`) gives the stop-row boards, those dropped at once
   (by band), the bands completed (left, right, both), the lower re-tilings
-  and pieces released per board, tickets found and written, and the time; a
+  and pieces released per board, tickets found and written (under `--solid`
+  also the tickets by forced holes, 0/1/2/3+, and those cut), and the time; a
   second line gives, per band, how many boards' upper windows reached each
   row. `--verbose` adds `sb_both=` and `sb_tickets=` to `[dfs]`.
 
@@ -2070,6 +2081,7 @@ same stop-row boards or roots they write the same file at any thread count.
 | `--end_polish R` | off (3000 under `--solid --end_dive`) | polish plus R kick rounds; under `--solid`, R kicks over the whole dived board (0 = climb only) |
 | `--solid [M]` | off; bare 500 | the most pieces with no break, then the filter (5.11a) |
 | `--solid_min K` | 246; 245 with `--end_dive` | pieces a `--solid` fill needs to pass |
+| `--solid_wall_holes N` | 3 | `--sideburns` with `--solid`: cut a ticket whose open cells' walls force N or more holes (0 = off; 5.10) |
 | `--emit_score S` | 450 with `--end_dive`, else 0 | matched edges a finished board needs to be written (and the stage-2 bar, 5.11); without `--end_dive`, under `--backtrack_unlock_right` only and when given, the extended board's |
 | `--corner_seeds N` | 4 | corner-seeded copies per board (with `--lambda_corners`) |
 | `--frac_rand F` | 0.10 | random selection band |
