@@ -15,6 +15,9 @@ WHAT IT DOES
     the four corners share the load. --side then chooses WHICH border band is
     opened for mutation, so breaks stranded on the left or the bottom can be
     attacked where they are instead of being dragged across the whole board.
+    --pull_to R,C0-C1 pulls them to chosen cells instead (rows first, then
+    columns), e.g. 15,7-8, the middle of the top row, for boards whose open
+    block is the top centre (beamer --sideburns).
 
 EXAMPLE RUNS
 
@@ -237,15 +240,17 @@ for _cell in range(NUM_PIECES):
 # down to the bottom; likewise left/right. Minimizing the vertical part first
 # and the horizontal part second sends a break to the corner closest to it.
 # ---------------------------------------------------------------------------
+PULL = None     # --pull_to (row, col0, col1): measure to those cells instead
+
 def _v(cell):
-    """Rows between a cell and the nearest horizontal border (0..7)."""
+    """Rows between a cell and the nearest horizontal border (0..7), or the --pull_to row."""
     r = cell // SIDE
-    return min(r, SIDE - 1 - r)
+    return abs(r - PULL[0]) if PULL else min(r, SIDE - 1 - r)
 
 def _h(cell):
-    """Columns between a cell and the nearest vertical border (0..7)."""
+    """Columns between a cell and the nearest vertical border (0..7), or the --pull_to columns."""
     c = cell % SIDE
-    return min(c, SIDE - 1 - c)
+    return max(PULL[1] - c, 0, c - PULL[2]) if PULL else min(c, SIDE - 1 - c)
 
 def row_cost(a, b):
     """Combined vertical distance-to-border of two adjacent cells (0..14)."""
@@ -670,8 +675,9 @@ def solve_frontier(pos, rot, tiles, free_cells, args, verbose, pins=()):
 HOLE_SEP_WEIGHT = 8          # one hole/piece joint outweighs any border distance (0..7)
 
 def dist_to_frame(cell):
-    """Steps from a cell to the nearest frame side (0 on the frame, 7 at most)."""
-    return min(_v(cell), _h(cell))
+    """Steps from a cell to the nearest frame side (0 on the frame, 7 at most),
+    or to the nearest --pull_to cell."""
+    return _v(cell) + _h(cell) if PULL else min(_v(cell), _h(cell))
 
 def real_breaks(pos, rot, tiles):
     """Joints between two PLACED cells whose colours differ."""
@@ -1130,6 +1136,9 @@ def main():
                          "for rank 1; 0 restores equal splitting (default 0.60)")
     ap.add_argument("--relax_breaks", action="store_true",
                     help="allow break count to trade against a longer corner push")
+    ap.add_argument("--pull_to", default=None, metavar="R,C0-C1",
+                    help="pull breaks (--solid: empty cells) to these cells of row R, "
+                         "rows first, instead of the nearest corner; e.g. 15,7-8")
 
     # --solid: the most pieces with no broken edge
     ap.add_argument("--solid", action="store_true",
@@ -1179,6 +1188,18 @@ def main():
     ap.add_argument("--verbose", action="store_true", help="Print detailed solver telemetry")
     args = ap.parse_args()
 
+    if args.pull_to:
+        global PULL, MAX_ROW_COST, MAX_COL_COST
+        try:
+            r, cs = args.pull_to.split(",")
+            c0, c1 = (cs.split("-") + [cs])[:2]
+            PULL = (int(r), int(c0), int(c1))
+        except ValueError:
+            sys.exit("[ERROR] --pull_to wants R,C or R,C0-C1, e.g. 15,7-8.")
+        if not (0 <= PULL[0] < SIDE and 0 <= PULL[1] <= PULL[2] < SIDE):
+            sys.exit(f"[ERROR] --pull_to {args.pull_to}: cells off the board.")
+        MAX_ROW_COST = 2 * max(_v(c) for c in range(NUM_PIECES))
+        MAX_COL_COST = 2 * max(_h(c) for c in range(NUM_PIECES))
     band_given = args.band_depth is not None
     if args.band_depth is None:
         args.band_depth = 4
