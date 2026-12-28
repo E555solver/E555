@@ -306,7 +306,7 @@ static inline bool score_cuts(void) {
 static uint32_t g_beam_expand     = 1;
 static uint32_t g_beam_expand_row = 7;
 static double   g_lambda_maha     = DEF_LAMBDA_M;   /* --lambda_Mahalanobis, in score-SD */
-static double   g_frac_rand       = 0.10;  /* flat across rows; see below */
+static double   g_frac_rand       = 0.0;   /* flat across rows; see below */
 /* Share of the beam reserved as a per-orientation floor, split evenly over the
    four orientations (so K/8 each). Not a CLI knob: it exists to stop one
    orientation crowding the others out, and unused floor is handed straight
@@ -626,7 +626,8 @@ static uint32_t beam_eff_K(int row) {
    select_beam, which only runs when the pool EXCEEDS the row width, and at the
    expanded rows it rarely does -- measured mean occupancy at row 8 was 700k of
    1.31M slots. Where selection does not bind, every candidate survives and the
-   fraction is moot. */
+   fraction is moot. Off by default: the lines of random picks were rarely
+   picked on score again, and their roots gave a third of the fills (5.13). */
 
 /* gumbel_noise() and gumbel_key() are shared with the border ranking and the
    side samplers -- see E555_database.h. */
@@ -9044,7 +9045,7 @@ static void usage(const char *a0) {
 "                         with a top corner block fixed (default 4)\n"
 "\n"
 "Selection and expansion:\n"
-"  --frac_rand F          share of each row chosen at random (default 0.10)\n"
+"  --frac_rand F          share of each row chosen at random (default 0)\n"
 "  --parent_cap N         children per parent in the score-chosen part; doubled from\n"
 "                         beam_expand_row-1 (default 4, 16 with --blackwood;\n"
 "                         0 = uncapped)\n"
