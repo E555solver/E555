@@ -140,7 +140,7 @@ static uint64_t g_master_seed = 0;
 #define DEF_WIDTH     3000
 #define DEF_STOP_ROW  10
 #define DEF_BT_ROW    6        /* --backtrack_row, when --stop_row is above it */
-#define DEF_BT_FACTOR 16       /* --backtrack_row_factor, with the backtracker */
+#define DEF_BT_FACTOR 10       /* --backtrack_row_factor, with the backtracker */
 #define DEF_MIN_COL   3        /* --backtrack_min_col, with the column extension */
 #define DEF_LAMBDA_J  3.0
 #define DEF_LAMBDA_M  2.0
@@ -315,11 +315,11 @@ static double   g_frac_rand       = 0.10;  /* flat across rows; see below */
 static uint16_t g_clue_ci[4][CLUE_N];      /* catalog index of each oriented clue */
 static double   g_lambda_J        = DEF_LAMBDA_J;   /* --lambda_J, the closure weight */
 static uint32_t g_bc_nB           = 8;      /* --bc_window nB,nC; 1,1 = legacy */
-static uint32_t g_bc_nC           = 7;
+static uint32_t g_bc_nC           = 8;
 static double   g_bc_accept       = 0.9;    /* --bc_window_accept F: P(keep the best) */
 static uint32_t g_parent_cap      = 4;
 static bool     g_parent_cap_set  = false;
-static uint32_t g_pool_factor     = 100;
+static uint32_t g_pool_factor     = 150;
 /* Segment-A decode budget per requested child. Was --scan_factor; a sweep found
    8192 BYTE-identical to 1024 over 219 beam rows, because the per-parent quota
    is what actually binds (and at a starved row neither does), so it is a fixed
@@ -404,7 +404,7 @@ static int      g_partials_full    = 0;
 /* The partials --max_emitted counts: all of them, or none under --max_partials. */
 static inline uint64_t partials_in_budget(void);
 static long     g_top_bottoms      = 10;    /* leading bottoms per border row (<1 = all) */
-static long     g_top_columns      = 8;     /* leading left columns per bottom (<1 = all) */
+static long     g_top_columns      = 5;     /* leading left columns per bottom (<1 = all) */
 /* Selection temperature for the border ranks themselves, the same Gumbel knob
    the beam rows use. 0 = off, i.e. the greedy head of the ranking as before. */
 static double   g_tau_bottoms      = 0.0;
@@ -3245,7 +3245,7 @@ static void try_A(Expand *e, BeamCtx *ctx, uint32_t j, Scratch *sc) {
     /* Beam row, two regimes.
 
        BEAM AT CAPACITY -- up to B_TRY conflict-free B chains, and with
-       --bc_window nB,nC (default 8,7) up to nB workable B chains x nC C
+       --bc_window nB,nC (default 8,8) up to nB workable B chains x nC C
        completions are scored, of which the best is kept. The row's B and C
        segments -- 10 of its 14 pieces -- then stop being whatever the database's
        global, board-blind fan-out sort offered first, and the objective steers
@@ -8904,7 +8904,7 @@ static void usage(const char *a0) {
 "                         6 when the stop row is above it; 0 = off)\n"
 "  --backtrack_row_factor M\n"
 "                         roots = the best M x width boards of row N; 0 = every\n"
-"                         candidate, raw (default 16)\n"
+"                         candidate, raw (default 10)\n"
 "  --root_with_Maha       rank those roots with the Mahalanobis correction too\n"
 "                         (default: closure and lookahead only)\n"
 "  --extend_nodes N       with --backtrack_row: extend each stop-row board column by\n"
@@ -9039,9 +9039,9 @@ static void usage(const char *a0) {
 "  --parent_cap N         children per parent in the score-chosen part; doubled from\n"
 "                         beam_expand_row-1 (default 4, 16 with --blackwood;\n"
 "                         0 = uncapped)\n"
-"  --pool_factor N        candidate pool, in multiples of beam_width (default 100)\n"
+"  --pool_factor N        candidate pool, in multiples of beam_width (default 150)\n"
 "  --bc_window nB,nC      while the beam is full: score up to nB B chains x nC C\n"
-"                         chains per segment-A record and keep the best (default 8,7)\n"
+"                         chains per segment-A record and keep the best (default 8,8)\n"
 "  --bc_window_accept F   keep the window's best child with probability F, else the\n"
 "                         second best (default 0.9)\n"
 
@@ -9049,7 +9049,7 @@ static void usage(const char *a0) {
 "Sweep control:\n"
 "  --top_bottoms N        bottoms per border row, best first (<1 = all; default 10)\n"
 "  --top_columns N        left columns per bottom, ranked for that bottom (<1 = all;\n"
-"                         default 8)\n"
+"                         default 5)\n"
 "  --tau_bottoms T        sample the bottoms with probability ~ exp(rank/T) instead\n"
 "                         of the greedy head (0.1 mild, 2 near uniform; default 0)\n"
 "  --tau_columns T        the same for the left columns (default 0)\n"

@@ -520,7 +520,7 @@ per-parent cap doubles there.
    order; a second visits the records the first did not reach in a random
    full-cycle order (random start, coprime stride), so no record is tried twice
    for one parent. Work per parent is bounded by `--pool_factor` (child quota,
-   x K per row) and a decode budget. **`--bc_window nB,nC`** (default 8,7): while
+   x K per row) and a decode budget. **`--bc_window nB,nC`** (default 8,8): while
    the beam is full, up to nB workable B chains x nC C completions are scored per
    A record and the best child kept; while it is below capacity every completion
    is kept, since selection would discard nothing anyway.
@@ -1805,8 +1805,11 @@ is a mild bias; the summary line `[sum] reserve at stop row` shows its effect.
 
 ### 5.13 Measured settings
 
+Since 2026-12-28 the defaults also take `--top_columns 5`, `--pool_factor 150`,
+`--bc_window 8,8` and `--backtrack_row_factor 10`; the tables below predate that.
+
 **The defaults: solid search, then dives** (2026-12-26). The beamer's defaults
-are the setting below: `--clue_center`, width 3000, the beam to row 6
+were the setting below: `--clue_center`, width 3000, the beam to row 6
 (`--backtrack_row 6`, factor 16), exhaustive to `--stop_row 10`, then the
 column extension (`--backtrack_min_col 3`, `--cap_top 1`), `--lambda_J 3
 --lambda_Mahalanobis 2`, and `--solid 500` (bare). Each arm changed one setting
@@ -2077,7 +2080,7 @@ same stop-row boards or roots they write the same file at any thread count.
 | `--beam_width K` | 3000 | boards per row |
 | `--stop_row R` | 10 | last row filled, 1..13 |
 | `--backtrack_row N` | 6 if the stop row is above it; 0 = off | exhaustive search from row N (5.9) |
-| `--backtrack_row_factor M` | 16 with the backtracker | roots = best M x width boards of row N; 0 = every candidate, raw (5.9) |
+| `--backtrack_row_factor M` | 10 with the backtracker | roots = best M x width boards of row N; 0 = every candidate, raw (5.9) |
 | `--root_with_Maha` | off | rank those roots with the Mahalanobis correction too; by default lookahead and closure only (5.9) |
 | `--extend_nodes N` | 100000 | extension budget per board, column-major or layered; 0 = off; < 0 = no limit (5.10) |
 | `--cap_top [N]` | 1 | the extension places the top-left border: every row-14 cell it fills is closed above; 0 = off (5.10) |
@@ -2105,10 +2108,10 @@ same stop-row boards or roots they write the same file at any thread count.
 | `--corner_seeds N` | 4 | corner-seeded copies per board (with `--lambda_corners`) |
 | `--frac_rand F` | 0.10 | random selection band |
 | `--parent_cap N` | 4 (16 with `--blackwood`) | children per parent in the score band; 0 = uncapped |
-| `--pool_factor N` | 100 | candidate pool, x beam width; at least min(8, N) children per parent |
-| `--bc_window nB,nC` | 8,7 | B/C completions scored per A record while the beam is full; each 1..128 |
+| `--pool_factor N` | 150 | candidate pool, x beam width; at least min(8, N) children per parent |
+| `--bc_window nB,nC` | 8,8 | B/C completions scored per A record while the beam is full; each 1..128 |
 | `--bc_window_accept F` | 0.9 | probability of keeping the window's best child, else its second best |
-| `--top_bottoms N`, `--top_columns N` | 10, 8 | bottoms per border row, columns per bottom; < 1 = all |
+| `--top_bottoms N`, `--top_columns N` | 10, 5 | bottoms per border row, columns per bottom; < 1 = all |
 | `--tau_bottoms T`, `--tau_columns T` | 0 | ranking temperatures |
 | `--bail_columns N` | 0 | abandon a bottom after N barren columns |
 | `--time_limit T` | 600 | per configuration: the beam and the search, then each `--end_dive` batch again (5.11); T in seconds, or a number with `s`, `m`, `h` or `d` (`90`, `1.5m`, `2h`); `auto[,K]`: K (10) times the running median search, dive batches per board (5.11) |
@@ -2136,8 +2139,9 @@ ignored.
 | 3,3 | 867 / 795 | 147 / 147 | 77% / 69% |
 
 A wider window examines fewer borders per hour but more of them reach the stop
-row, for more foundations per minute; 3,2 and 3,3 are close. The default is now
-8,7, with `--bc_window_accept 0.9`, `--pool_factor 100` and `--beam_expand 1`.
+row, for more foundations per minute; 3,2 and 3,3 are close. The default became
+8,7, with `--bc_window_accept 0.9`, `--pool_factor 100` and `--beam_expand 1`;
+since 2026-12-28 it is 8,8 with `--pool_factor 150` (5.13).
 
 ### 5.17 Performance and memory
 
