@@ -20,9 +20,9 @@
  *   reporting   run totals for the summary
  *
  * STAGES (per batch)
- *   stage 1  M/10 plain dives per board; its best is kept
+ *   stage 1  M/10 + 20 plain dives per board; its best is kept
  *   stage 2  boards whose stage-1 best is >= S-4 (or the top 10% when that is
- *            under 20% of the batch) get the other M - M/10 dives, in 18
+ *            under 20% of the batch) get the rest of the M dives, in 18
  *            cross-entropy rounds learning from the board's own best dives
  *   polish   (R >= 0) boards within 6 of S: their K best distinct dives are
  *            hill-climbed (K = 32; diver --polish_top, default 64), then R kick-and-polish

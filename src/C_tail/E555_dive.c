@@ -25,7 +25,8 @@
 /* ============================================================================
  * Tuning (measured; see PROJECT_E555.md, "Finishing boards")
  * ========================================================================== */
-#define DV_S1_SHARE      0.10   /* share of M spent in stage 1 */
+#define DV_S1_SHARE      0.10   /* share of M spent in stage 1... */
+#define DV_S1_ADD        20     /* ...plus this many dives (stage 2 gets the rest of M) */
 #define DV_ROUNDS        18     /* stage-2 cross-entropy rounds */
 #define DV_S2_BETA       2.0    /* stage-2 weight on the learned w */
 #define DV_ELITE         0.05   /* share of a round's dives that vote */
@@ -2556,7 +2557,7 @@ void dv_run(const char *id) {
         }
     }
     const uint32_t M = g_sl ? g_sl_dives : g_p.dives;
-    uint32_t n1 = (uint32_t)(M * DV_S1_SHARE + 0.5);
+    uint32_t n1 = (uint32_t)(M * DV_S1_SHARE + 0.5) + DV_S1_ADD;
     if (n1 < 1) n1 = 1;
     if (n1 > M) n1 = M;
     if (g_dv_local) n1 = 0;                          /* no dives: polish the incumbents */
