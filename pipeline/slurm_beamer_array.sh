@@ -25,8 +25,8 @@
 #      (--solid SOLID_DIVES); writes the fills with >= SOLID_MIN pieces;
 #   2. diver: dives and polishes every fill, then a local search on those with
 #      >= WALK_FROM edges;
-#   3. reflow: the fills with >= REFLOW_FROM pieces.
-# Steps 2-3 take at most 1/4 of the beam time. The chain database (~8 GB, ~1 min)
+#   3. reflow: the fills with >= REFLOW_FROM pieces, and the boards step 2 kept.
+# Steps 2-3 take at most 1/2 of the beam time. The chain database (~8 GB, ~1 min)
 # is rebuilt in memory each round; round files stay in node-local scratch.
 #
 # To stop early and keep the round in progress (scancel loses it):
@@ -50,7 +50,7 @@ set -euo pipefail
 REPO=..             # the E555 checkout, relative to the submit folder
 THREADS=${SLURM_CPUS_PER_TASK:-4}   # threads per task; under sbatch set --cpus-per-task
 TOTAL_TIME=48:00:00 # run length (H:MM:SS) when not an sbatch array task; under sbatch: --time
-ROUND_MIN=120       # beam time of a round; the dives, walks and reflow get at most 1/4 of it
+ROUND_MIN=120       # beam time of a round; the dives, walks and reflow get at most 1/2 of it
 TIME_LIMIT=auto     # beamer --time_limit per configuration: seconds, or auto (10 x the median)
 SIDEBURNS=3         # --sideburns K: columns 0..K-1 and 16-K..15 completed to row 15
 STOP_ROW=10         # beam rows 0..STOP_ROW
@@ -103,11 +103,11 @@ R=$WORK/round                                       # this round's files
 ROUND=0
 while :; do
     if stop_asked; then echo "STOP file found"; break; fi
-    # the beam gets 4/5 of the time left (at most ROUND_MIN), steps 2-3 the rest
-    BEAM_SEC=$(( (END - $(date +%s)) * 4 / 5 ))
+    # the beam gets 2/3 of the time left (at most ROUND_MIN), steps 2-3 the rest
+    BEAM_SEC=$(( (END - $(date +%s)) * 2 / 3 ))
     if [ "$BEAM_SEC" -gt $(( ROUND_MIN * 60 )) ]; then BEAM_SEC=$(( ROUND_MIN * 60 )); fi
     if [ "$BEAM_SEC" -lt 600 ]; then break; fi      # no beam shorter than 10 minutes
-    POST_SEC=$(( BEAM_SEC / 4 ))
+    POST_SEC=$(( BEAM_SEC / 2 ))
     ROUND=$(( ROUND + 1 ))
     SEED=$(( RUN * 100000000 + TASK * 10000 + ROUND ))     # unique below 10,000 tasks and rounds
     if [ ! -x "$WORK/bin/E555_reflow" ]; then
@@ -136,20 +136,21 @@ while :; do
     # 2. dive and polish the fills (the beamer's --solid --end_dive chain), then a
     #    local search on the WALK_FROM+; keep SCORE_KEEP+ edges
     "$WORK/bin/E555_diver" "$SEED_FILE" "$FILLS" "$R/dived.csv" \
-        --solid 500 --end_dive 2000 --end_polish 10000 --polish_top 32 --emit_score "$WALK_FROM" \
-        --threads "$THREADS" --print_cmd --wall_time $(( POST_SEC * 2 / 3 )) > "$R/dive.log" 2>&1 \
+        --solid 500 --end_dive 2000 --end_polish 10000 --polish_top 8 --emit_score "$WALK_FROM" \
+        --threads "$THREADS" --print_cmd --wall_time $(( POST_SEC * 3 / 4 )) > "$R/dive.log" 2>&1 \
         || { tail -n 30 "$R/dive.log"; exit 1; }
     "$WORK/bin/E555_diver" "$SEED_FILE" "$R/dived.csv" "$R/walked.csv" \
         --local_search all --end_polish 20000 --emit_score "$SCORE_KEEP" \
-        --threads "$THREADS" --print_cmd --wall_time $(( POST_SEC / 6 )) > "$R/walk.log" 2>&1 \
+        --threads "$THREADS" --print_cmd --wall_time $(( POST_SEC / 8 )) > "$R/walk.log" 2>&1 \
         || { tail -n 30 "$R/walk.log"; exit 1; }
 
-    # 3. reflow the fills with >= REFLOW_FROM pieces (field 2 = pieces); keep
-    #    SOLID_KEEP+ pieces
+    # 3. reflow the fills with >= REFLOW_FROM pieces (field 2 = pieces) and the
+    #    boards kept in step 2; keep SOLID_KEEP+ pieces
     awk -F, -v k="$REFLOW_FROM" '$2 + 0 >= k' "$FILLS" > "$R/near.csv"
+    cat "$R/walked.csv" >> "$R/near.csv"
     "$WORK/bin/E555_reflow" "$SEED_FILE" "$R/near.csv" "$R/reflowed.csv" \
         --clue_center --no_twins --ties 1 --max_empty $(( 256 - SOLID_KEEP )) \
-        --time_limit auto --wall_time $(( POST_SEC / 6 )) \
+        --time_limit auto --wall_time $(( POST_SEC / 8 )) \
         --threads "$THREADS" --rng_seed "$SEED" --print_cmd > "$R/reflow.log" 2>&1 \
         || { tail -n 30 "$R/reflow.log"; exit 1; }
 
