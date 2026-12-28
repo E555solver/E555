@@ -1652,6 +1652,25 @@ between checks. The boards the deadline leaves without a dive are not written:
 `[sweep]` shows `undived=N (time)`, and `[sum] boards:` gives the run's total. Without `--end_dive`, `--emit_score`
 acts only under `--backtrack_unlock_right`, on the extended board (5.9).
 
+**`--time_limit auto[,K]`** learns the limit from the run, so one setting fits
+any thread count, CPU or settings.
+- **Rule.** A configuration's beam and search get K (default 10) times an upper
+  97.5% confidence bound of the median search: among the n sorted times, the
+  u-th, u = ⌈n/2 + 0.98√n⌉. That rank is high while n is small (the maximum at
+  n = 6) and nears the median as n grows. Configuration times are heavy-tailed,
+  so no mean or deviation is used.
+- **Start.** 600 s, or a tenth of `--wall_time` if more, for the first 6
+  searches. It stays a ceiling unless K times the median exceeds it.
+- **Samples.** The last 256 configurations that reached the search (beam
+  deaths excluded). A cut one counts at its limit, so the limit cannot spiral
+  down.
+- **Dive batches.** Each kind learns its seconds per queued board, and a batch
+  gets K times that bound times its boards, so a big batch is not cut for being
+  big.
+- **Log.** `[time_limit]` lines show the limit when it moves by more than
+  ×1.5. A cut configuration's `[sweep]` line shows `(cap Ns)`, and `[sum]
+  time_limit auto` gives the share cut and the time they used.
+
 **Corner-seeded copies** (`--corner_seeds N`, default 4, with
 `--lambda_corners`): a board with an alive top-corner block (5.12) is also dived
 in up to N copies with such a block and a free pair of its top-border witnesses
@@ -2092,7 +2111,7 @@ same stop-row boards or roots they write the same file at any thread count.
 | `--top_bottoms N`, `--top_columns N` | 10, 8 | bottoms per border row, columns per bottom; < 1 = all |
 | `--tau_bottoms T`, `--tau_columns T` | 0 | ranking temperatures |
 | `--bail_columns N` | 0 | abandon a bottom after N barren columns |
-| `--time_limit T` | 600 | per configuration: the beam and the search, then each `--end_dive` batch again (5.11); T in seconds, or a number with `s`, `m`, `h` or `d` (`90`, `1.5m`, `2h`) |
+| `--time_limit T` | 600 | per configuration: the beam and the search, then each `--end_dive` batch again (5.11); T in seconds, or a number with `s`, `m`, `h` or `d` (`90`, `1.5m`, `2h`); `auto[,K]`: K (10) times the running median search, dive batches per board (5.11) |
 | `--wall_time T` | 0 | total budget, as `--time_limit` (`3600`, `60m` and `1h` are the same); SIGINT/SIGTERM also stop cleanly (current configuration, summary), a second signal kills |
 | `--max_emitted N` | 2000000 | stop after N boards written (with `--end_dive`: dived boards written; the configuration in flight finishes); partials included only under `--max_partials 0`; 0 = no cap. The default keeps an unbounded run from filling the disk (~2.1 KB a board) |
 | `--max_partials N` | 2000000 with `--incomplete_top` | write at most N partials, then drop them and stop searching for one-break rows; `--max_emitted` then counts perfect boards only. Under `--end_dive` the first N one-break boards are dived (5.9). 0 = no cap of their own |
