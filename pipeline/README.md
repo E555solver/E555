@@ -791,7 +791,7 @@ sbatch ../pipeline/slurm_beamer_array.sh                        # 25 tasks, 48 h
 sbatch --array=0-1 --time=40 ../pipeline/slurm_beamer_array.sh ROUND_MIN=10   # a trial
 ```
 
-Every round beams for `ROUND_MIN`, then dives and walks the fills, keeping
+Every round beams for `ROUND_MIN` (each configuration limited by `TIME_LIMIT`, `auto` by default: 10 times the round's median search), then dives and walks the fills, keeping
 complete boards with `SCORE_KEEP` (463) edges or more, and reflows the fills
 with `REFLOW_FROM` (247) pieces or more, keeping boards with no break and
 `SOLID_KEEP` (248) pieces or more; these steps get at most a quarter of the beam's time. Each
