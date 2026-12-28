@@ -384,6 +384,7 @@ static bool     g_time_auto        = false; /* --time_limit auto[,K]: the cap le
 static double   g_time_K           = 10.0;
 static double   g_cfg_cap          = 0.0;   /* the cap the current configuration got */
 static bool     g_cfg_reached      = false; /* it reached the backtrack (or stop) row */
+static bool     g_cfg_capped       = false; /* the cap (not --wall_time) stopped it */
 static double   g_t_start          = 0.0;   /* the run's start (omp_get_wtime) */
 static uint64_t g_dive_cfg_undived = 0;     /* this configuration's boards the dives' deadline left undived */
 static uint64_t g_undived_total    = 0;     /* ... and the run's */
@@ -8042,21 +8043,29 @@ static double cfg_slice_end(double tc0, double t_start) {
 /* After the beam and search of a configuration (before its dives): sample the
    ones that reached the search (beam deaths are another population) and those
    the cap cut, at the cap; a signal or the --wall_time end is no sample. */
+static bool g_ac_show = false;     /* the cap moved: cfg_time_show prints it */
 static void cfg_time_done(const BeamResult *br, double secs) {
+    g_cfg_capped = false;
     if (!g_time_auto || !strcmp(br->reason, "interrupted")) return;
     const bool cut = !strcmp(br->reason, "time");
     if (cut ? secs < g_cfg_cap : !g_cfg_reached) return;
+    g_cfg_capped = cut;
     AutoCap *t = &g_ac_search;
     ac_add(t, cut ? g_cfg_cap : secs, cut);
     t->all_s += secs;
     if (cut) t->cut_s += secs;
-    if (ac_moved(t, ac_cap(t, 1.0))) {
-        double med;
-        const double b = ac_bound(t, &med);
-        printf("[time_limit] search cap %.0fs: median %.1fs, upper bound %.1fs (%" PRIu64
-               " searches, %" PRIu64 " cut)\n", t->shown, med, b, t->seen, t->cut);
-        fflush(stdout);
-    }
+    if (ac_moved(t, ac_cap(t, 1.0))) g_ac_show = true;
+}
+/* After the configuration's [sweep] line, which is written in stages. */
+static void cfg_time_show(void) {
+    if (!g_ac_show) return;
+    g_ac_show = false;
+    double med;
+    const double b = ac_bound(&g_ac_search, &med);
+    printf("[time_limit] search cap %.0fs: median %.1fs, upper bound %.1fs (%" PRIu64
+           " searches, %" PRIu64 " cut)\n", g_ac_search.shown, med, b, g_ac_search.seen,
+           g_ac_search.cut);
+    fflush(stdout);
 }
 
 /* -- Summary ------------------------------------------------------------------ */
@@ -8385,7 +8394,7 @@ static void print_summary(double wall_total, double init_s, double sweep_s) {
     if (g_solid_dropped_total)                printf(", %" PRIu64 " dropped at the solid queue cap",
                                                      g_solid_dropped_total);
     if (g_end_dive && !g_solid)               printf(", dived %" PRIu64, dv_boards());
-    if (g_undived_total) printf(" (%" PRIu64 " left without a dive: --time_limit)", g_undived_total);
+    if (g_undived_total) printf(" (%" PRIu64 " left without a dive: --time_limit or --wall_time)", g_undived_total);
     printf(", written %" PRIu64 "\n", g_written_total);
     if (g_incomplete_top) {
         if (bt_breaks())
@@ -9341,8 +9350,7 @@ static void sweep_report(const char *group, long li, const BeamResult *br, doubl
             if (g_end_dive && g_brk_cfg_best >= 0) printf(" partial_best=%d", g_brk_cfg_best);
             if (g_dive_cfg_undived) printf(" undived=%" PRIu64 " (time)", g_dive_cfg_undived);
             if (exceptional) printf(" stopped=%s at row %u", sweep_reason(br), br->row);
-            if (exceptional && g_time_auto && !strcmp(br->reason, "time"))
-                printf(" (cap %.0fs)", g_cfg_cap);
+            if (exceptional && g_cfg_capped) printf(" (cap %.0fs)", g_cfg_cap);
             printf(" wall=%.1fs\n", wall);
             fflush(stdout);
             return;
@@ -9378,7 +9386,7 @@ static void sweep_report(const char *group, long li, const BeamResult *br, doubl
     if (g_dive_cfg_undived) printf(" undived=%" PRIu64 " (time)", g_dive_cfg_undived);
     if (g_solid) printf(" solid=%d/%" PRIu64, g_solid_cfg_best, g_solid_cfg_pass);
     if (g_solid_dropped) printf(" solid_dropped=%" PRIu64 " (queue cap)", g_solid_dropped);
-    if (g_time_auto && !strcmp(br->reason, "time")) printf(" (cap %.0fs)", g_cfg_cap);
+    if (g_cfg_capped) printf(" (cap %.0fs)", g_cfg_cap);
     if (dive_form()) printf(" written=%" PRIu64 " wall=%.1fs\n", dv_written() - g_brk_written, wall);
     else            printf(" sol_total=%" PRIu64 " wall=%.1fs\n", g_solution_idx, wall);
     fflush(stdout);
@@ -10571,6 +10579,7 @@ int main(int argc, char *argv[]) {
                 hg_config_done();
                 { char grp[64]; snprintf(grp, sizeof grp, "rndb%zu", bi);
                   sweep_report(grp, (long)li, &br, omp_get_wtime()-tc0); }
+                cfg_time_show();
                 if (g_completions_fp) fflush(g_completions_fp);
                 partial_outputs_flush();
                 partials_budget_announce();
@@ -10725,6 +10734,7 @@ int main(int argc, char *argv[]) {
                 cfg_count_written(w0);
                 hg_config_done();
                 sweep_report(blab, (long)li, &br, omp_get_wtime()-tc0);
+                cfg_time_show();
                 if (g_completions_fp) fflush(g_completions_fp);
                 partial_outputs_flush();
                 partials_budget_announce();
