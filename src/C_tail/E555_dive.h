@@ -150,6 +150,8 @@ uint64_t dv_last_undived(void);
 int      dv_last_best(void);
 /* Boards queued (dv_add/dv_queue calls) in the last dv_run batch: dv_result's range. */
 size_t   dv_last_boards(void);
+/* Entries queued for the next dv_run, seeded copies included (its work). */
+size_t   dv_queued(void);
 uint64_t dv_boards(void);
 /* Written boards at a score (matched edges), and the time spent diving. */
 uint64_t dv_score_count(int score);

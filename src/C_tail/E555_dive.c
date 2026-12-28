@@ -1197,6 +1197,7 @@ void     dv_set_deadline(double t) { g_p.deadline = t; }
 uint64_t dv_last_undived(void) { return g_dv_last_undived; }
 int      dv_last_best(void) { return g_dv_run.last_best; }
 size_t   dv_last_boards(void) { return g_dv_ran ? g_dv_grpn : 0; }
+size_t   dv_queued(void) { return g_dv_qn; }
 uint64_t dv_boards(void)  { return g_dv_runs[0].roots; }
 uint64_t dv_score_count(int score) {
     return score >= 0 && score <= DV_EDGES ? g_dv_runs[0].hist[score] : 0;

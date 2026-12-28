@@ -140,7 +140,7 @@ static uint64_t g_master_seed = 0;
 #define DEF_WIDTH     3000
 #define DEF_STOP_ROW  10
 #define DEF_BT_ROW    6        /* --backtrack_row, when --stop_row is above it */
-#define DEF_BT_FACTOR 16       /* --backtrack_row_factor, with the backtracker */
+#define DEF_BT_FACTOR 10       /* --backtrack_row_factor, with the backtracker */
 #define DEF_MIN_COL   3        /* --backtrack_min_col, with the column extension */
 #define DEF_LAMBDA_J  3.0
 #define DEF_LAMBDA_M  2.0
@@ -315,11 +315,11 @@ static double   g_frac_rand       = 0.10;  /* flat across rows; see below */
 static uint16_t g_clue_ci[4][CLUE_N];      /* catalog index of each oriented clue */
 static double   g_lambda_J        = DEF_LAMBDA_J;   /* --lambda_J, the closure weight */
 static uint32_t g_bc_nB           = 8;      /* --bc_window nB,nC; 1,1 = legacy */
-static uint32_t g_bc_nC           = 7;
+static uint32_t g_bc_nC           = 8;
 static double   g_bc_accept       = 0.9;    /* --bc_window_accept F: P(keep the best) */
 static uint32_t g_parent_cap      = 4;
 static bool     g_parent_cap_set  = false;
-static uint32_t g_pool_factor     = 100;
+static uint32_t g_pool_factor     = 150;
 /* Segment-A decode budget per requested child. Was --scan_factor; a sweep found
    8192 BYTE-identical to 1024 over 219 beam rows, because the per-parent quota
    is what actually binds (and at a starved row neither does), so it is a fixed
@@ -380,6 +380,10 @@ static int      g_exhaust_ok_n = 0;
 static uint32_t g_samples          = 1;   /* --samples: random borders to try under --random_edges;
                                               0 = uncapped, run until --wall_time/--max_emitted stops you */
 static double   g_config_time_sec  = 600.0;
+static bool     g_time_auto        = false; /* --time_limit auto[,K]: the cap learns (ac_*) */
+static double   g_time_K           = 10.0;
+static double   g_cfg_cap          = 0.0;   /* the cap the current configuration got */
+static bool     g_cfg_reached      = false; /* it reached the backtrack (or stop) row */
 static double   g_t_start          = 0.0;   /* the run's start (omp_get_wtime) */
 static uint64_t g_dive_cfg_undived = 0;     /* this configuration's boards the dives' deadline left undived */
 static uint64_t g_undived_total    = 0;     /* ... and the run's */
@@ -400,7 +404,7 @@ static int      g_partials_full    = 0;
 /* The partials --max_emitted counts: all of them, or none under --max_partials. */
 static inline uint64_t partials_in_budget(void);
 static long     g_top_bottoms      = 10;    /* leading bottoms per border row (<1 = all) */
-static long     g_top_columns      = 8;     /* leading left columns per bottom (<1 = all) */
+static long     g_top_columns      = 5;     /* leading left columns per bottom (<1 = all) */
 /* Selection temperature for the border ranks themselves, the same Gumbel knob
    the beam rows use. 0 = off, i.e. the greedy head of the ranking as before. */
 static double   g_tau_bottoms      = 0.0;
@@ -3241,7 +3245,7 @@ static void try_A(Expand *e, BeamCtx *ctx, uint32_t j, Scratch *sc) {
     /* Beam row, two regimes.
 
        BEAM AT CAPACITY -- up to B_TRY conflict-free B chains, and with
-       --bc_window nB,nC (default 8,7) up to nB workable B chains x nC C
+       --bc_window nB,nC (default 8,8) up to nB workable B chains x nC C
        completions are scored, of which the best is kept. The row's B and C
        segments -- 10 of its 14 pieces -- then stop being whatever the database's
        global, board-blind fan-out sort offered first, and the objective steers
@@ -7737,6 +7741,7 @@ static BeamResult beam_search_config(BeamCtx *ctx, Scratch **scratch,
     beam_init_border(&cur[0], g_cur_bottom, g_cur_left);
     uint32_t beam_n = 1;
     g_beam_unpruned = false;          /* row 1 keeps the one-child economy */
+    g_cfg_reached = false;
     memset(ctx->log_n, 0, sizeof ctx->log_n);
     maha_reset_config();
     if (g_aux_on) corner_reset_config();
@@ -7797,6 +7802,7 @@ static BeamResult beam_search_config(BeamCtx *ctx, Scratch **scratch,
                 fflush(stdout);
             }
             sweep_beam_done(roots);
+            g_cfg_reached = true;
             double t0 = omp_get_wtime();
             backtrack_emit(ctx, cur, roots, row, deadline, &res);
             g_stats.t_emit += omp_get_wtime() - t0;
@@ -7807,6 +7813,7 @@ static BeamResult beam_search_config(BeamCtx *ctx, Scratch **scratch,
             res.width = kept;
             g_stats.row_selected[row] += kept;
             sweep_beam_done(kept);
+            g_cfg_reached = true;
             double t0 = omp_get_wtime();
             emit_stop_row(ctx, cur, kept, row);
             g_stats.t_emit += omp_get_wtime() - t0;
@@ -7941,6 +7948,115 @@ static void read_checkpoint(const char *path) {
     g_resume_active = true;
     printf("[resume] start_row=%u bi=%u li=%u sol_idx=%" PRIu64 "\n",
            g_start_row, g_resume_bi, g_resume_li, g_resume_sol_idx);
+}
+
+/* -- --time_limit auto ----------------------------------------------------------
+ * The cap learns from the run: K x an upper confidence bound of the median.
+ * Among n sorted samples the u-th, u = ceil(n/2 + 0.98 sqrt(n)), lies above the
+ * true median with ~97.5% confidence (binomial, normal approximation). With few
+ * samples that is a high rank, so the cap tightens as the run learns. The start
+ * value (600 s, or a tenth of --wall_time) applies under AC_MIN_N samples, where
+ * not even the maximum is such a bound, and stays a ceiling unless K x the
+ * median itself exceeds it (a slow machine or setting). Configuration times are
+ * heavy-tailed, so no mean or deviation is used. A cut sample is stored at its
+ * cap (it took at least that): K x the median sits far above most samples, and
+ * if more than half were cut the stored caps would lift the median, so the cap
+ * cannot spiral down. Only the last AC_WIN samples count, so the cap follows a
+ * drift to the end. */
+#define AC_WIN   256
+#define AC_MIN_N 6
+#define AC_FLOOR 10.0          /* seconds: nothing is cut sooner */
+typedef struct {
+    double   v[AC_WIN];        /* the last AC_WIN samples (a ring) */
+    int      n, head;
+    uint64_t seen, cut;        /* samples ever, cut ones among them */
+    double   all_s, cut_s;     /* their seconds (the search tracker) */
+    double   shown;            /* the cap (or rate) last printed, 0: none */
+} AutoCap;
+/* The dive batches, each kind a tracker of seconds per queued board. */
+enum { AC_SOLID, AC_FILL, AC_WALK, AC_DIVE, AC_BREAK, AC_N };
+static const char *const g_ac_name[AC_N] = {
+    "solid", "dive of the solid fills", "walk", "dive", "one-break dive" };
+static AutoCap g_ac_search, g_ac_dive[AC_N];
+static double  g_time_start = 600.0;     /* the cap before AC_MIN_N samples */
+
+static int cmp_dbl(const void *a, const void *b) {
+    const double x = *(const double *)a, y = *(const double *)b;
+    return (x > y) - (x < y);
+}
+
+/* The u-th smallest sample (the bound on the median) and, in *med, the median;
+   0 under AC_MIN_N samples. */
+static double ac_bound(const AutoCap *t, double *med) {
+    *med = 0.0;
+    if (t->n < AC_MIN_N) return 0.0;
+    double s[AC_WIN];
+    memcpy(s, t->v, (size_t)t->n * sizeof s[0]);
+    qsort(s, (size_t)t->n, sizeof s[0], cmp_dbl);
+    int u = (int)ceil(t->n / 2.0 + 0.98 * sqrt((double)t->n));
+    if (u > t->n) u = t->n;
+    *med = s[(t->n - 1) / 2];
+    return s[u - 1];
+}
+
+/* The budget of `per` units (1 for a configuration, the queued boards for a
+   dive batch): K x the bound per unit, at most the start value or K x the
+   median if that is more, at least AC_FLOOR; the start value until the tracker
+   has AC_MIN_N samples. */
+static double ac_cap(const AutoCap *t, double per) {
+    double med;
+    const double b = ac_bound(t, &med);
+    if (t->n < AC_MIN_N) return g_time_start;
+    double c = g_time_K * b * per;
+    const double m = g_time_K * med * per;
+    const double ceil_ = m > g_time_start ? m : g_time_start;
+    if (c > ceil_) c = ceil_;
+    return c > AC_FLOOR ? c : AC_FLOOR;
+}
+
+static void ac_add(AutoCap *t, double x, bool cut) {
+    t->v[t->head] = x;
+    t->head = (t->head + 1) % AC_WIN;
+    if (t->n < AC_WIN) t->n++;
+    t->seen++;
+    if (cut) t->cut++;
+}
+
+/* True when x (a cap, or a bound per board) moved by more than x1.5 since it
+   was last printed, and from AC_MIN_N samples on: a few lines per run. */
+static bool ac_moved(AutoCap *t, double x) {
+    if (t->n < AC_MIN_N) return false;
+    if (t->shown > 0.0 && x < 1.5 * t->shown && 1.5 * x > t->shown) return false;
+    t->shown = x;
+    return true;
+}
+
+/* The deadline of a configuration's beam and search, from its start tc0. */
+static double cfg_slice_end(double tc0, double t_start) {
+    g_cfg_cap = g_time_auto ? ac_cap(&g_ac_search, 1.0) : g_config_time_sec;
+    double e = tc0 + g_cfg_cap;
+    if (g_max_wall_sec > 0.0) { const double ge = t_start + g_max_wall_sec; if (ge < e) e = ge; }
+    return e;
+}
+
+/* After the beam and search of a configuration (before its dives): sample the
+   ones that reached the search (beam deaths are another population) and those
+   the cap cut, at the cap; a signal or the --wall_time end is no sample. */
+static void cfg_time_done(const BeamResult *br, double secs) {
+    if (!g_time_auto || !strcmp(br->reason, "interrupted")) return;
+    const bool cut = !strcmp(br->reason, "time");
+    if (cut ? secs < g_cfg_cap : !g_cfg_reached) return;
+    AutoCap *t = &g_ac_search;
+    ac_add(t, cut ? g_cfg_cap : secs, cut);
+    t->all_s += secs;
+    if (cut) t->cut_s += secs;
+    if (ac_moved(t, ac_cap(t, 1.0))) {
+        double med;
+        const double b = ac_bound(t, &med);
+        printf("[time_limit] search cap %.0fs: median %.1fs, upper bound %.1fs (%" PRIu64
+               " searches, %" PRIu64 " cut)\n", t->shown, med, b, t->seen, t->cut);
+        fflush(stdout);
+    }
 }
 
 /* -- Summary ------------------------------------------------------------------ */
@@ -8145,6 +8261,19 @@ static void print_summary(double wall_total, double init_s, double sweep_s) {
             printf("%s r%d:%" PRIu64, any ? "" : "; extinct", r, g_stats.extinct_at[r]);
             any = true;
         }
+        printf("\n");
+    }
+    if (g_time_auto) {
+        const AutoCap *t = &g_ac_search;
+        printf("[sum] time_limit auto: search cap %s at the end; %" PRIu64 " searches, %" PRIu64
+               " cut (%.1f%%)", fmt_dur(b1, sizeof b1, ac_cap(t, 1.0)), t->seen, t->cut,
+               t->seen ? 100.0 * (double)t->cut / (double)t->seen : 0.0);
+        if (t->cut)
+            printf(" using %s (%.0f%% of search time)", fmt_dur(b2, sizeof b2, t->cut_s),
+                   t->all_s > 0.0 ? 100.0 * t->cut_s / t->all_s : 0.0);
+        uint64_t db = 0, dc = 0;
+        for (int k = 0; k < AC_N; k++) { db += g_ac_dive[k].seen; dc += g_ac_dive[k].cut; }
+        if (db) printf("; dive batches cut %" PRIu64 " of %" PRIu64, dc, db);
         printf("\n");
     }
     if (g_backtrack_row && g_bt_run.roots) {
@@ -8434,15 +8563,34 @@ static int64_t batch_room(uint64_t cap, uint64_t written) {
     return written >= cap ? 0 : (int64_t)(cap - written);
 }
 
-/* Each dive batch of a configuration gets --time_limit from its own start,
-   within --wall_time. */
-static void dive_deadline(void) {
-    double t = g_config_time_sec > 0.0 ? omp_get_wtime() + g_config_time_sec : 0.0;
+/* Run the queued dive batch (an AC_* kind). Each batch of a configuration gets
+   --time_limit from its own start, within --wall_time; under --time_limit auto,
+   K x the bound of its kind's seconds per queued board, times its boards, so a
+   big batch is not cut for being big. */
+static void dive_batch(int kind) {
+    AutoCap *a = &g_ac_dive[kind];
+    const size_t q = dv_queued();
+    const double lim = g_time_auto ? ac_cap(a, (double)q) : g_config_time_sec;
+    const double t0 = omp_get_wtime();
+    double t = lim > 0.0 ? t0 + lim : 0.0;
     if (g_max_wall_sec > 0.0) {
         const double w = g_t_start + g_max_wall_sec;
         if (t == 0.0 || w < t) t = w;
     }
     dv_set_deadline(t);
+    dv_run(g_board_id_str);
+    if (!g_time_auto || q == 0 || g_stop) return;
+    const bool cut = dv_last_undived() > 0;
+    const double secs = omp_get_wtime() - t0;
+    if (cut && secs < lim) return;              /* the --wall_time end */
+    ac_add(a, (cut ? lim : secs) / (double)q, cut);
+    double med;
+    const double b = ac_bound(a, &med);
+    if (g_verbose && ac_moved(a, b)) {
+        printf("[time_limit] %s batches: %g x %.3gs per board, median %.3gs (%" PRIu64
+               " batches, %" PRIu64 " cut)\n", g_ac_name[kind], g_time_K, b, med, a->seen, a->cut);
+        fflush(stdout);
+    }
 }
 
 /* --solid: the configuration's boards (stop-row boards and --incomplete_top
@@ -8459,8 +8607,7 @@ static void solid_config(void) {
     const bool by_side = !g_free_edges && !g_random_edges && !g_unlock_right && !g_sb_K;
     dv_frame(by_side);
     dv_keeping(!g_end_dive);
-    dive_deadline();
-    dv_run(g_board_id_str);
+    dive_batch(AC_SOLID);
     g_dive_cfg_undived = dv_last_undived();
     g_undived_total += g_dive_cfg_undived;
     g_solid_cfg_best = dv_last_best();
@@ -8496,8 +8643,7 @@ static void solid_config(void) {
             DvQueue o = { .solid = k[i] };
             dv_queue(pid[i], rot[i], &o);
         }
-        dive_deadline();
-        dv_run(g_board_id_str);
+        dive_batch(AC_FILL);
         g_dive_cfg_undived += dv_last_undived();
         g_undived_total += dv_last_undived();
         if (polish >= 0) {
@@ -8526,8 +8672,7 @@ static void solid_config(void) {
                 DvQueue o = { .inc_pid = pid[i], .inc_rot = rot[i], .solid = k[i] };
                 dv_queue(lp, lr, &o);
             }
-            dive_deadline();
-            dv_run(g_board_id_str);
+            dive_batch(AC_WALK);
             dv_local_search(false);
         }
         dv_flush_max(g_completions_fp, batch_room(g_max_partials, dv_written()));
@@ -8542,8 +8687,7 @@ static void solid_config(void) {
 static void dive_config(void) {
     if (g_solid) { solid_config(); return; }
     dv_frame(!g_free_edges && !g_random_edges && !g_unlock_right && !g_sb_K);
-    dive_deadline();
-    dv_run(g_board_id_str);
+    dive_batch(AC_DIVE);
     g_dive_cfg_undived = dv_last_undived();
     g_undived_total += g_dive_cfg_undived;
     dv_flush_max(g_completions_fp, batch_room(g_max_partials, dv_written() - g_brk_written));
@@ -8561,8 +8705,7 @@ static void dive_config(void) {
     }
     g_brk_qn = 0;
     dv_set_row_hook(brk_row_written);
-    dive_deadline();
-    dv_run(g_board_id_str);
+    dive_batch(AC_BREAK);
     g_dive_cfg_undived += dv_last_undived();
     g_undived_total += dv_last_undived();
     dv_flush(g_partial_fp[PFILE_TWO]);
@@ -8761,7 +8904,7 @@ static void usage(const char *a0) {
 "                         6 when the stop row is above it; 0 = off)\n"
 "  --backtrack_row_factor M\n"
 "                         roots = the best M x width boards of row N; 0 = every\n"
-"                         candidate, raw (default 16)\n"
+"                         candidate, raw (default 10)\n"
 "  --root_with_Maha       rank those roots with the Mahalanobis correction too\n"
 "                         (default: closure and lookahead only)\n"
 "  --extend_nodes N       with --backtrack_row: extend each stop-row board column by\n"
@@ -8896,9 +9039,9 @@ static void usage(const char *a0) {
 "  --parent_cap N         children per parent in the score-chosen part; doubled from\n"
 "                         beam_expand_row-1 (default 4, 16 with --blackwood;\n"
 "                         0 = uncapped)\n"
-"  --pool_factor N        candidate pool, in multiples of beam_width (default 100)\n"
+"  --pool_factor N        candidate pool, in multiples of beam_width (default 150)\n"
 "  --bc_window nB,nC      while the beam is full: score up to nB B chains x nC C\n"
-"                         chains per segment-A record and keep the best (default 8,7)\n"
+"                         chains per segment-A record and keep the best (default 8,8)\n"
 "  --bc_window_accept F   keep the window's best child with probability F, else the\n"
 "                         second best (default 0.9)\n"
 
@@ -8906,14 +9049,16 @@ static void usage(const char *a0) {
 "Sweep control:\n"
 "  --top_bottoms N        bottoms per border row, best first (<1 = all; default 10)\n"
 "  --top_columns N        left columns per bottom, ranked for that bottom (<1 = all;\n"
-"                         default 8)\n"
+"                         default 5)\n"
 "  --tau_bottoms T        sample the bottoms with probability ~ exp(rank/T) instead\n"
 "                         of the greedy head (0.1 mild, 2 near uniform; default 0)\n"
 "  --tau_columns T        the same for the left columns (default 0)\n"
 "  --bail_columns N       leave a bottom after N columns in a row emit nothing\n"
 "                         (default 0 = never)\n"
 "  --time_limit T         per-configuration time budget (default 600); T is seconds,\n"
-"                         or a number with s, m, h or d: 90, 90s, 1.5m, 2h, 1d\n"
+"                         or a number with s, m, h or d: 90, 90s, 1.5m, 2h, 1d;\n"
+"                         auto[,K]: K (10) x the running median search, learned\n"
+"                         by the run (dive batches: per board)\n"
 "  --wall_time T          total time budget, as --time_limit (default 0 = unlimited)\n"
 "  --max_emitted N        stop after N written boards (the configuration in flight\n"
 "                         finishes; under --end_dive, dived boards written); with\n"
@@ -9023,8 +9168,10 @@ static void print_cmd(const char *a0, const char *seed_path, const char *csv_pat
     if (g_end_dive || score_cuts()) printf(" --emit_score %d", g_emit_score);
     if (g_end_dive && g_corners_on && !g_solid) printf(" --corner_seeds %d", g_corner_seeds);
     /* budget */
-    printf(" --time_limit %g --wall_time %g --max_emitted %" PRIu64,
-           g_config_time_sec, g_max_wall_sec, g_max_partials);
+    if (!g_time_auto)               printf(" --time_limit %g", g_config_time_sec);
+    else if (g_time_K == 10.0)      printf(" --time_limit auto");
+    else                            printf(" --time_limit auto,%g", g_time_K);
+    printf(" --wall_time %g --max_emitted %" PRIu64, g_max_wall_sec, g_max_partials);
     if (g_incomplete_top) printf(" --max_partials %" PRIu64, g_partial_cap);
     /* threads, seed and files */
     printf(" --threads %d --rng_seed %" PRIu64 " --out_dir %s", g_nthreads, g_master_seed, g_out_dir);
@@ -9194,6 +9341,8 @@ static void sweep_report(const char *group, long li, const BeamResult *br, doubl
             if (g_end_dive && g_brk_cfg_best >= 0) printf(" partial_best=%d", g_brk_cfg_best);
             if (g_dive_cfg_undived) printf(" undived=%" PRIu64 " (time)", g_dive_cfg_undived);
             if (exceptional) printf(" stopped=%s at row %u", sweep_reason(br), br->row);
+            if (exceptional && g_time_auto && !strcmp(br->reason, "time"))
+                printf(" (cap %.0fs)", g_cfg_cap);
             printf(" wall=%.1fs\n", wall);
             fflush(stdout);
             return;
@@ -9229,6 +9378,7 @@ static void sweep_report(const char *group, long li, const BeamResult *br, doubl
     if (g_dive_cfg_undived) printf(" undived=%" PRIu64 " (time)", g_dive_cfg_undived);
     if (g_solid) printf(" solid=%d/%" PRIu64, g_solid_cfg_best, g_solid_cfg_pass);
     if (g_solid_dropped) printf(" solid_dropped=%" PRIu64 " (queue cap)", g_solid_dropped);
+    if (g_time_auto && !strcmp(br->reason, "time")) printf(" (cap %.0fs)", g_cfg_cap);
     if (dive_form()) printf(" written=%" PRIu64 " wall=%.1fs\n", dv_written() - g_brk_written, wall);
     else            printf(" sol_total=%" PRIu64 " wall=%.1fs\n", g_solution_idx, wall);
     fflush(stdout);
@@ -9548,7 +9698,21 @@ int main(int argc, char *argv[]) {
         else if (!strcmp(argv[i], "--print_cmd"))       { /* accepted, nothing to do: [cmd] always prints */ }
         else if (!strcmp(argv[i], "--threads")     && i+1 < argc) g_nthreads = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--rng_seed")    && i+1 < argc) { unsigned long long s; if (!parse_u64_token(argv[++i], &s)) fatal("--rng_seed needs an integer"); g_master_seed = (uint64_t)s; g_seed_given = true; }
-        else if (!strcmp(argv[i], "--time_limit")  && i+1 < argc) { g_config_time_sec = parse_secs(argv[i], argv[i + 1]); i++; }
+        else if (!strcmp(argv[i], "--time_limit")  && i+1 < argc) {
+            const char *v = argv[++i];
+            if (!strncmp(v, "auto", 4) && (!v[4] || v[4] == ',')) {
+                g_time_auto = true;
+                if (v[4]) {
+                    char *end;
+                    g_time_K = strtod(v + 5, &end);
+                    if (end == v + 5 || *end || !(g_time_K >= 1.0))
+                        fatal("--time_limit auto,K expects K >= 1, got '%s'", v);
+                }
+            } else {
+                g_time_auto = false;
+                g_config_time_sec = parse_secs(argv[i - 1], v);
+            }
+        }
         else if (!strcmp(argv[i], "--wall_time")       && i+1 < argc) { g_max_wall_sec = parse_secs(argv[i], argv[i + 1]); i++; }
         else if (!strcmp(argv[i], "--max_emitted")     && i+1 < argc) g_max_partials = strtoull(argv[++i], NULL, 10);
         else if (!strcmp(argv[i], "--max_partials")    && i+1 < argc) {
@@ -9561,6 +9725,8 @@ int main(int argc, char *argv[]) {
         else if (!strcmp(argv[i], "--verbose"))         g_verbose = true;
         else { fprintf(stderr, "Unknown argument: %s\n\n", argv[i]); usage(argv[0]); return 1; }
     }
+    /* --time_limit auto starts generous: today's 600 s, or a tenth of the run. */
+    if (g_max_wall_sec / 10.0 > g_time_start) g_time_start = g_max_wall_sec / 10.0;
     /* Measured default (5.13): the backtracker from row DEF_BT_ROW when the
        stop row is above it. The rest of the defaults follow the presets. */
     if (!g_backtrack_row_set && !g_backtrack_off && g_stop_row > DEF_BT_ROW) {
@@ -10109,9 +10275,15 @@ int main(int argc, char *argv[]) {
     if (g_lambda_reserve > 0.0)
         printf("[cfg] lambda_reserve=%.3f (score-SD units per TOP reserve piece placed)\n",
                g_lambda_reserve);
-    printf("[cfg] top_bottoms=%ld top_columns=%ld time_limit=%.0fs wall_time=%.0fs max_emitted=%" PRIu64 " db_file=%s\n",
-           g_top_bottoms, g_top_columns, g_config_time_sec, g_max_wall_sec, g_max_partials,
-           g_db_file ? g_db_file : "(none)");
+    printf("[cfg] top_bottoms=%ld top_columns=%ld", g_top_bottoms, g_top_columns);
+    if (g_time_auto) printf(" time_limit=auto");
+    else             printf(" time_limit=%.0fs", g_config_time_sec);
+    printf(" wall_time=%.0fs max_emitted=%" PRIu64 " db_file=%s\n",
+           g_max_wall_sec, g_max_partials, g_db_file ? g_db_file : "(none)");
+    if (g_time_auto)
+        printf("[cfg] time_limit auto: %.0fs for the first %d searches, then %g x the upper "
+               "bound of the median search (last %d); dive batches per board\n",
+               g_time_start, AC_MIN_N, g_time_K, AC_WIN);
     if (g_partial_cap)
         printf("[cfg] max_partials=%" PRIu64 " (%s; --max_emitted counts perfect boards only)\n",
                g_partial_cap, g_end_dive ? "one-break boards dived, at most; past it the search "
@@ -10387,11 +10559,11 @@ int main(int argc, char *argv[]) {
                 if (g_incomplete_top) partial_config_reset();
                 g_solid_dropped = 0;
                 double tc0 = omp_get_wtime();
-                double slice_end = tc0 + g_config_time_sec;
-                if (g_max_wall_sec > 0.0) { double ge = t_start + g_max_wall_sec; if (ge < slice_end) slice_end = ge; }
+                double slice_end = cfg_slice_end(tc0, t_start);
 
                 sweep_head();
                 BeamResult br = beam_search_config(&ctx, scratch, cfg_hash, slice_end);
+                cfg_time_done(&br, omp_get_wtime() - tc0);
                 const uint64_t w0 = dv_written();
                 g_dive_cfg_undived = 0;
                 if (dive_form()) dive_config();
@@ -10543,10 +10715,10 @@ int main(int argc, char *argv[]) {
                 if (g_incomplete_top) partial_config_reset();
                 g_solid_dropped = 0;
                 double tc0 = omp_get_wtime();
-                double slice_end = tc0 + g_config_time_sec;
-                if (g_max_wall_sec > 0.0) { double ge = t_start + g_max_wall_sec; if (ge < slice_end) slice_end = ge; }
+                double slice_end = cfg_slice_end(tc0, t_start);
 
                 BeamResult br = beam_search_config(&ctx, scratch, cfg_hash, slice_end);
+                cfg_time_done(&br, omp_get_wtime() - tc0);
                 const uint64_t w0 = dv_written();
                 g_dive_cfg_undived = 0;
                 if (dive_form()) dive_config();

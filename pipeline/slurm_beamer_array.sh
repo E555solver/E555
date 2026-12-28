@@ -51,6 +51,7 @@ REPO=..             # the E555 checkout, relative to the submit folder
 THREADS=${SLURM_CPUS_PER_TASK:-4}   # threads per task; under sbatch set --cpus-per-task
 TOTAL_TIME=48:00:00 # run length (H:MM:SS) when not an sbatch array task; under sbatch: --time
 ROUND_MIN=120       # beam time of a round; the dives, walks and reflow get at most 1/4 of it
+TIME_LIMIT=auto     # beamer --time_limit per configuration: seconds, or auto (10 x the median)
 SIDEBURNS=3         # --sideburns K: columns 0..K-1 and 16-K..15 completed to row 15
 STOP_ROW=10         # beam rows 0..STOP_ROW
 SOLID_DIVES=500     # beamer --solid M, dives per board
@@ -121,7 +122,7 @@ while :; do
     "$WORK/bin/E555_beamer" "$SEED_FILE" --random_edges --exhaust_border_color --samples 0 \
         --stop_row "$STOP_ROW" --sideburns "$SIDEBURNS" \
         --solid "$SOLID_DIVES" --solid_min "$SOLID_MIN" \
-        --wall_time "$BEAM_SEC" --threads "$THREADS" --rng_seed "$SEED" \
+        --time_limit "$TIME_LIMIT" --wall_time "$BEAM_SEC" --threads "$THREADS" --rng_seed "$SEED" \
         --prefix "j${RUN}t${TASK}r$ROUND" --out_dir "$R/beam" > "$R/beamer.log" 2>&1 &
     PID=$! B0=$(date +%s)
     while kill -0 "$PID" 2>/dev/null; do
