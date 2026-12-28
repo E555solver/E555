@@ -210,7 +210,7 @@ first_match() { local f; for f in "$@"; do [ -e "$f" ] && { printf '%s\n' "$f"; 
 # backtracker's old off / factor 2 / min_col 0 where it relies on them. Every
 # beamer check passes its own --top_columns, and --emit_score with --end_dive.
 OLDB=(--no_clue_center --lambda_J 1 --lambda_Mahalanobis 1 --pool_factor 64 --bc_window 7,7
-      --bc_window_accept 1)
+      --bc_window_accept 1 --frac_rand 0.1)
 OLDBT=(--backtrack_row_factor 2 --backtrack_min_col 0)
 
 gate_db() {

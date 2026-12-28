@@ -532,7 +532,7 @@ per-parent cap doubles there.
    determine a board's entire future), keeping the best copy. If the pool
    exceeds the row width, it is cut to a score band with at most
    `--parent_cap` children per parent plus a random band of `--frac_rand` of the
-   width (default 0.10, flat over rows). With clues on, each orientation first
+   width (flat over rows; default 0, none). With clues on, each orientation first
    gets a floor of K/8 in its own score order.
 4. **Materialize.** Moves go to an ancestry log from which emitted boards are
    rebuilt; a beam entry is 128 bytes.
@@ -1806,7 +1806,11 @@ is a mild bias; the summary line `[sum] reserve at stop row` shows its effect.
 ### 5.13 Measured settings
 
 Since 2026-12-28 the defaults also take `--top_columns 5`, `--pool_factor 150`,
-`--bc_window 8,8` and `--backtrack_row_factor 10`; the tables below predate that.
+`--bc_window 8,8`, `--backtrack_row_factor 10` and `--frac_rand 0`; the tables
+below predate that. Over 2 M roots in one-hour rounds of that setting with
+`--frac_rand 0.10`, roots descended from a random pick gave 1.4 to 1.9 solid
+fills per 100 against 4.75 for the rest, while those descended from a
+`--bc_window_accept` runner-up gave 5.0.
 
 **The defaults: solid search, then dives** (2026-12-26). The beamer's defaults
 were the setting below: `--clue_center`, width 3000, the beam to row 6
@@ -2106,7 +2110,7 @@ same stop-row boards or roots they write the same file at any thread count.
 | `--solid_wall_holes N` | 3 | `--sideburns` with `--solid`: cut a ticket whose open cells' walls force N or more holes (0 = off; 5.10) |
 | `--emit_score S` | 450 with `--end_dive`, else 0 | matched edges a finished board needs to be written (and the stage-2 bar, 5.11); without `--end_dive`, under `--backtrack_unlock_right` only and when given, the extended board's |
 | `--corner_seeds N` | 4 | corner-seeded copies per board (with `--lambda_corners`) |
-| `--frac_rand F` | 0.10 | random selection band |
+| `--frac_rand F` | 0 | random selection band |
 | `--parent_cap N` | 4 (16 with `--blackwood`) | children per parent in the score band; 0 = uncapped |
 | `--pool_factor N` | 150 | candidate pool, x beam width; at least min(8, N) children per parent |
 | `--bc_window nB,nC` | 8,8 | B/C completions scored per A record while the beam is full; each 1..128 |
