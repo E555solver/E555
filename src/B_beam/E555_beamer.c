@@ -8870,7 +8870,7 @@ static void usage(const char *a0) {
 "\n"
 "Finishing boards:\n"
 "  --end_dive [M]         complete every stop-row board with M greedy dives that allow\n"
-"                         breaks (M/10, then cross-entropy rounds on the promising\n"
+"                         breaks (M/10 + 20, then cross-entropy rounds on the promising\n"
 "                         ones) and write the best (bare = 10000; default off)\n"
 "  --end_polish R         with --end_dive: hill-climb the best dives, then R\n"
 "                         kick-and-polish rounds (0 = polish only; default off)\n"

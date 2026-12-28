@@ -1615,7 +1615,7 @@ side under `--free_edges`/`--random_edges`/`--backtrack_unlock_right`.
 
 **Per configuration:**
 
-1. **Stage 1**: M/10 dives per board.
+1. **Stage 1**: M/10 + 20 dives per board.
 2. **Stage 2**: boards whose stage-1 best is `>= S-4` (`S` = `--emit_score`,
    default 450), or the configuration's top 10% when that is fewer than 20%, get
    the remaining dives in 18 **cross-entropy rounds**. A weight `w(piece, cell)`
@@ -1689,7 +1689,7 @@ in its configuration's batch:
 1. **Lift.** Both pieces of every broken joint (a one-break stop row, a break the
    extension's second pass made) are lifted. A clue piece on its clue cell at its
    clue spin stays.
-2. **Solid dives.** M dives (bare: 500, 5.13), M/10 then cross-entropy rounds as in
+2. **Solid dives.** M dives (bare: 500, 5.13), M/10 + 20 then cross-entropy rounds as in
    5.11, where a cell with no exact fit stays empty instead of taking a break.
    Rank: pieces, then the hole bias `8 * (hole/piece joints) + each hole's
    distance to the frame` (the topper's and reflow's), smaller first.
