@@ -28,6 +28,12 @@
 # Steps 2-3 take at most 1/4 of the beam time. The chain database (~8 GB, ~1 min)
 # is rebuilt in memory each round; round files stay in node-local scratch.
 #
+# To stop early and keep the round in progress (scancel loses it):
+#   touch slurm_<job>/STOP              every task
+#   touch slurm_<job>/task<NN>/STOP     one task
+# The beam ends after its configuration in progress (checked every 10 s), steps
+# 2-3 run on its fills, and the task ends.
+#
 # Output in slurm_<job>/task<NN>/:
 #   best_dived.csv   complete boards with >= SCORE_KEEP edges
 #   best_solid.csv   break-free boards with >= SOLID_KEEP pieces
@@ -82,11 +88,14 @@ echo "output: $OUT; the job ends $(date -d "@$JOB_END" '+%F %T')"
 # this node's CPU at the start of the first round (again if the folder was deleted).
 if [ -n "$MODULES" ]; then module load $MODULES; fi
 WORK=$(mktemp -d "${TMPDIR:-/tmp}/e555_${RUN}_${TASK}.XXXXXX")
-trap 'rm -rf "$WORK"' EXIT
+PID=                                                # the beamer, run in the background
+trap '[ -z "$PID" ] || kill -9 "$PID" 2>/dev/null || true; rm -rf "$WORK"' EXIT
+stop_asked() { [ -e "$OUT/STOP" ] || [ -e "$OUT/../STOP" ]; }
 R=$WORK/round                                       # this round's files
 
 ROUND=0
 while :; do
+    if stop_asked; then echo "STOP file found"; break; fi
     # the beam gets 4/5 of the time left (at most ROUND_MIN), steps 2-3 the rest
     BEAM_SEC=$(( (END - $(date +%s)) * 4 / 5 ))
     if [ "$BEAM_SEC" -gt $(( ROUND_MIN * 60 )) ]; then BEAM_SEC=$(( ROUND_MIN * 60 )); fi
@@ -101,12 +110,19 @@ while :; do
     fi
     rm -rf "$R"; mkdir -p "$R"
 
-    # 1. beam: fills of the open centre with 246+ pieces and no break
+    # 1. beam: fills of the open centre with 246+ pieces and no break; a STOP file
+    #    sends it SIGTERM, which ends it like --wall_time (fills written)
     "$WORK/bin/E555_beamer" "$SEED_FILE" --random_edges --exhaust_border_color --samples 0 \
         --stop_row 10 --sideburns "$SIDEBURNS" --solid 1000 \
         --wall_time "$BEAM_SEC" --threads "$THREADS" --rng_seed "$SEED" \
-        --prefix "j${RUN}t${TASK}r$ROUND" --out_dir "$R/beam" > "$R/beamer.log" 2>&1 \
-        || { tail -n 30 "$R/beamer.log"; exit 1; }
+        --prefix "j${RUN}t${TASK}r$ROUND" --out_dir "$R/beam" > "$R/beamer.log" 2>&1 &
+    PID=$! B0=$(date +%s)
+    while kill -0 "$PID" 2>/dev/null; do
+        if stop_asked; then kill -TERM "$PID" 2>/dev/null || true; break; fi   # once: a second kills
+        sleep 10
+    done
+    wait "$PID" || { tail -n 30 "$R/beamer.log"; exit 1; }
+    PID= BEAM_SEC=$(( $(date +%s) - B0 ))
     FILLS=$R/beam/beam_completions_random_10.csv
 
     # 2. dive and polish the fills (the beamer's --solid --end_dive chain), then a
