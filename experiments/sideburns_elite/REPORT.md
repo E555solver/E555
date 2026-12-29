@@ -7,7 +7,7 @@ the beamer defaults of that day.*
 
 | # | Action | Why | Status |
 |---|---|---|---|
-| 1 | Give the dives enough time to dive every fill | 42% of the fills were never dived; all elites came from dived ones | **done** in the script |
+| 1 | Dive, walk and reflow every fill the beam gives, with no time share | 42% of the fills were never dived; all elites came from dived ones | **done** in the script |
 | 2 | Polish with `--polish_top 8` instead of 32 | 13-24% more boards at 461-462 for the same time | **done** in the script |
 | 3 | Reflow the dived elites too, not only the 247-piece fills | 1 in 40 elites gave a 248; no 247 fill did | **done** in the script |
 | 4 | Give the 247-piece fills a second, heavier dive | a 247 fill is 13 times more likely to give a 463 | proposed (5.1) |
@@ -158,23 +158,29 @@ optimum. The other boards did not move in 10 s.
 
 ### 4.1 `pipeline/slurm_beamer_array.sh`
 
+Only the beam has a time budget now. Steps 2-3 process everything the beam gave; their
+`--wall_time` is just a safety stop 10 minutes before the job ends.
+
 | | before | after |
 |---|---|---|
-| Steps 2-3 (dives, walk, reflow) | 1/4 of the beam time | 1/2 of the beam time |
-| Dives (`E555_diver --solid 500 --end_dive 2000 --end_polish 10000`) | 2/3 of that, `--polish_top 32` | 3/4 of that, `--polish_top 8` |
-| Walk (`--local_search all`) | 1/6 | 1/8 |
+| Dives (`E555_diver --solid 500 --end_dive 2000 --end_polish 10000`) | 1/6 of the beam time, `--polish_top 32` | every fill, `--polish_top 8` |
+| Walk (`--local_search all`, boards >= 461) | 1/24 of the beam time | every board |
+| Reflow (`--no_twins --ties 1`) | 1/24 of the beam time, shared over the boards | 2 s per board |
 | Reflow input | fills with >= 247 pieces | the same, plus the elites the walk kept |
+| Beam of a round | 4/5 of the time left, at most `ROUND_MIN` | 2/3 of the time left, at most `ROUND_MIN` |
 
-With `ROUND_MIN=60`, a round goes from 75 to 90 minutes:
+Estimated minutes per hour of beam, from the run's rates (0.056 s a fill, about 20k fills an
+hour; the round line in the log now reports the real time of steps 2-3):
 
-| per round | beam | dives | walk | reflow |
+| per hour of beam | dives | walk | reflow | round |
 |---|---|---|---|---|
-| before | 60 min | 10 min | 2.5 min | 2.5 min |
-| after | 60 min | 22.5 min | 3.75 min | 3.75 min |
+| before (time shares) | 10 | 2.5 | 2.5 | 75 |
+| after (everything) | about 19 | about 5 | about 3.5 | about 87 |
 
-At the run's 0.056 s a fill, a round's 20k fills need about 19 minutes of diving, so every fill
-gets dived. Expected effect: about 1.7 times the fills dived, plus the polish gain of
-section 3.2, for rounds 1.2 times longer. This is a projection: the new script has not been run yet.
+Expected effect: about 1.7 times the fills dived, plus the polish gain of section 3.2, for
+rounds about 1.2 times longer. Steps 2-3 take about 0.45 of the beam time, so the 2/3 beam
+share still lets the last round finish before the job ends. This is a projection: the new
+script has not been run yet.
 
 ### 4.2 Topper: `--pull_to SPEC`
 
