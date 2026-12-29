@@ -274,6 +274,11 @@ static bool     g_solid_min_set  = false;
 static int      g_solid_wall     = 3;     /* --solid_wall_holes N: --sideburns tickets with >= N forced holes are cut */
 static bool     g_solid_wall_set = false;
 static uint64_t g_solid_queued   = 0;     /* boards queued into this configuration's solid batch */
+/* --match_keep B[,T]: with --sideburns, keep the best B% of a configuration's
+   stop-row boards and the best T% of its tickets, by matching count (mt_score).
+   100 = all of them, no count taken. */
+static int      g_mt_B = 100, g_mt_T = 100;
+static bool     g_mt_set = false;
 /* Boards a configuration's solid batch takes, at most: each costs ~2.3 KB in the
    dive engine, and --incomplete_top can find millions (--sideburns). */
 #define SL_QUEUE_CAP (1u << 18)
@@ -4071,9 +4076,11 @@ static int prepare_board(const RowChoice rows[EDGE_LEN], int row, int orient,
 
 /* Write one board, or queue it for the dives; returns the data row it was
    written to (UINT64_MAX when queued). */
+static void mt_push(const char *slot);
 static uint64_t emit_board_line(const char *slot, size_t len) {
     if (dive_form()) {
         if (g_solid && !solid_room()) return UINT64_MAX;
+        if (g_mt_T < 100) { mt_push(slot); g_solid_queued++; return UINT64_MAX; }
         uint16_t pid[NUM_PIECES];
         memcpy(pid, slot, sizeof pid);
         dv_add(pid, (const uint8_t *)slot + sizeof pid);
@@ -5207,6 +5214,10 @@ typedef struct {
     uint64_t  exin_ck[PUZZLE_SIDE + 1], exin_cut[EXIN_CUTS][PUZZLE_SIDE + 1], exin_resn[PUZZLE_SIDE + 1];
     uint64_t  exin_hl[PUZZLE_SIDE + 1][EXIN_HB], exin_hr[PUZZLE_SIDE + 1][EXIN_HB];   /* --verbose */
     double    exin_res[PUZZLE_SIDE + 1];
+    /* --match_keep: the probe's histogram of stop-row counts (made on first
+       use), and the boards the cut-off dropped. */
+    uint32_t *mt_hist;
+    uint64_t  mt_cut;
     /* --sideburns: the search's scratch (made on first use) and its counts. */
     struct SbCtx *sb;
     SbStats   sbs;
@@ -5276,6 +5287,8 @@ static struct {
     bool      abort;
     uint64_t  emitted, roots_emitting, dup;
     BeamEntry border;                     /* --backtrack_unlock_right: the bare border */
+    bool      mt_probe;                   /* --match_keep: the pass that only counts */
+    int       mt_cutoff;                  /* ... stop-row boards below this bin are dropped */
 } g_bt;
 
 /* -- Hinges (--emit_hinges N) ------------------------------------------------- *
@@ -6651,6 +6664,164 @@ done:
     st->t += omp_get_wtime() - t0;
 }
 
+/* -- Matching count (--match_keep B[,T]) -------------------------------------- *
+
+   How many ways can the open cells still be matched? Deal the faces of the
+   pieces left out at random onto the open cells' faces. With R[c] faces of
+   inner colour c on the inner pieces left, W[c] of them claimed by the placed
+   faces around the hole and by the inner faces of the edges left, colour c is
+   dealt right in R! / ((R-W)/2)! ways, times a factor that depends on the
+   hole's shape alone. The sum over c of ln R! - ln((R-W)/2)! therefore ranks
+   the boards of one stop row. The faces are not free (four to a piece), so it
+   ranks but does not estimate.
+
+   A ticket adds two terms, each weighted by its fit to which tickets reach 246
+   pieces: MT_CORNER ln(n + 0.3) per open inner cell with two or more known
+   sides, n the pieces left that fit it, and MT_FRAME ln n! per frame colour, n
+   the joints of that colour the open run of row 15 can hold. */
+#define MT_CORNER 1.25
+#define MT_FRAME  1.4
+#define MT_BIN    64                      /* histogram bins per unit of the count */
+#define MT_BINS   (1024 * MT_BIN)
+#define MT_STRIDE 4                       /* the probe searches every MT_STRIDE-th root */
+
+static double   g_mt_lf[4 * NUM_PIECES + 1];             /* ln n! */
+static uint8_t  g_mt_kind[NUM_PIECES];                   /* sides on the frame: 0 inner, 1 edge, 2 corner */
+static uint8_t  g_mt_edge[NUM_PIECES][4];                /* an edge's sides, its frame side on top */
+static uint64_t g_mt_boards = 0, g_mt_dropped = 0;       /* stop-row boards counted, dropped */
+static uint64_t g_mt_tickets = 0, g_mt_searched = 0;     /* tickets queued, solid-searched */
+static double   g_mt_probe_t = 0.0;
+
+static void mt_init(void) {
+    for (int n = 2; n <= 4 * NUM_PIECES; n++) g_mt_lf[n] = g_mt_lf[n - 1] + log(n);
+    for (int p = 0; p < NUM_PIECES; p++) {
+        g_mt_kind[p] = (uint8_t)wh_zeros(p);
+        if (g_mt_kind[p] != 1) continue;
+        int s = 0;
+        while (seed_side((uint32_t)p, (uint32_t)s, 0) != 0) s++;
+        for (int d = 0; d < 4; d++) g_mt_edge[p][d] = (uint8_t)seed_side((uint32_t)p, (uint32_t)s, d);
+    }
+}
+
+/* The count of a board given cell by cell (DV_EMPTY: open), above a full stop row. */
+static double mt_score(const uint16_t pid[NUM_PIECES], const uint8_t rot[NUM_PIECES], bool ticket) {
+    int R[NUM_COLORS_TOTAL] = { 0 }, W[NUM_COLORS_TOTAL] = { 0 };
+    int cw[NUM_COLORS_TOTAL] = { 0 }, ccw[NUM_COLORS_TOTAL] = { 0 };
+    bool used[NUM_PIECES] = { false };
+    for (int x = 0; x < NUM_PIECES; x++) if (pid[x] != DV_EMPTY) used[pid[x]] = true;
+    uint16_t left[NUM_PIECES];
+    int nl = 0;
+    for (int p = 0; p < NUM_PIECES; p++) {
+        if (used[p]) continue;
+        if (g_mt_kind[p] == 0) {
+            left[nl++] = (uint16_t)p;
+            R[g_seed_top[p]]++; R[g_seed_right[p]]++; R[g_seed_bottom[p]]++; R[g_seed_left[p]]++;
+        } else if (g_mt_kind[p] == 1) {
+            W[g_mt_edge[p][2]]++;
+            cw[g_mt_edge[p][1]]++; ccw[g_mt_edge[p][3]]++;
+        }
+    }
+    double corners = 0.0;
+    static const int step[4] = { PUZZLE_SIDE, 1, -PUZZLE_SIDE, -1 };
+    for (int x = ((int)g_stop_row + 1) * PUZZLE_SIDE; x < NUM_PIECES; x++) {
+        if (pid[x] != DV_EMPTY) continue;
+        const int r = x / PUZZLE_SIDE, c = x % PUZZLE_SIDE;
+        const bool on[4] = { r < PUZZLE_SIDE - 1, c < PUZZLE_SIDE - 1, true, c > 0 };
+        const bool inner = on[0] && on[1] && on[3];
+        uint8_t need[4] = { LX_EMPTY, LX_EMPTY, LX_EMPTY, LX_EMPTY };
+        int known = 0;
+        for (int d = 0; d < 4; d++) {
+            const int y = x + step[d];
+            if (!on[d] || pid[y] == DV_EMPTY) continue;
+            const int col = seed_side(pid[y], rot[y], (d + 2) & 3);
+            need[d] = (uint8_t)col; known++;
+            if (color_is_inner(col)) W[col] += inner ? 1 : -1;     /* an edge takes it, not an inner piece */
+            else if (d == 3) cw[col]++;
+            else if (d == 1) ccw[col]++;
+        }
+        if (!ticket || !inner || known < 2) continue;
+        int n = 0;
+        for (int i = 0; i < nl; i++) n += wh_rot(left[i], need) >= 0;
+        corners += log(n + 0.3);
+    }
+    double s = 0.0;
+    for (int c = 0; c < NUM_COLORS_TOTAL; c++) {
+        if (color_is_inner(c)) s += g_mt_lf[R[c]] - g_mt_lf[R[c] > W[c] ? (R[c] - (W[c] > 0 ? W[c] : 0)) / 2 : 0];
+        else if (ticket)       s += MT_FRAME * g_mt_lf[cw[c] < ccw[c] ? cw[c] : ccw[c]];
+    }
+    return s + MT_CORNER * corners;
+}
+
+/* The histogram bin of the stop-row board in x->rows. */
+static int mt_board_bin(const BtCtx *x, int stop) {
+    uint16_t pid[NUM_PIECES];
+    uint8_t  rot[NUM_PIECES] = { 0 };
+    for (int c = 0; c < NUM_PIECES; c++) pid[c] = DV_EMPTY;
+    for (int r = 0; r <= stop; r++)
+        for (int c = 0; c < PUZZLE_SIDE; c++)
+            board_cell(x->rows, r, c, &pid[r * PUZZLE_SIDE + c], &rot[r * PUZZLE_SIDE + c]);
+    const int b = (int)(mt_score(pid, rot, false) * MT_BIN);
+    return b < 0 ? 0 : b >= MT_BINS ? MT_BINS - 1 : b;
+}
+
+/* The cut-off that keeps the best --match_keep B% of the probe's boards. */
+static int mt_cutoff(int nt) {
+    uint64_t n = 0, up = 0;
+    for (int t = 0; t < nt; t++)
+        if (g_bt_ctx[t]->mt_hist)
+            for (int b = 0; b < MT_BINS; b++) n += g_bt_ctx[t]->mt_hist[b];
+    for (int b = MT_BINS - 1; b > 0; b--) {
+        for (int t = 0; t < nt; t++) if (g_bt_ctx[t]->mt_hist) up += g_bt_ctx[t]->mt_hist[b];
+        if (up * 100 >= n * (uint64_t)g_mt_B) return b;
+    }
+    return 0;
+}
+
+/* --match_keep T: the configuration's tickets, as dive slots, until solid_config
+   ranks them and queues the best T% in their own order. */
+static char  *g_mt_q = NULL;
+static size_t g_mt_qn = 0, g_mt_qcap = 0;
+
+static void mt_push(const char *slot) {
+    if (g_mt_qn == g_mt_qcap) {
+        g_mt_qcap = g_mt_qcap ? g_mt_qcap * 2 : 4096;
+        g_mt_q = xrealloc(g_mt_q, g_mt_qcap * DIVE_SLOT_BYTES);
+    }
+    memcpy(g_mt_q + g_mt_qn++ * DIVE_SLOT_BYTES, slot, DIVE_SLOT_BYTES);
+}
+
+typedef struct { double s; uint32_t i; } MtRank;
+static int mt_rank_cmp(const void *a, const void *b) {     /* best first, then queue order */
+    const MtRank *p = a, *q = b;
+    return p->s != q->s ? (p->s < q->s ? 1 : -1) : (p->i > q->i) - (p->i < q->i);
+}
+
+static void mt_select(void) {
+    const size_t n = g_mt_qn, k = (n * (size_t)g_mt_T + 99) / 100;
+    MtRank *v = xmalloc((n ? n : 1) * sizeof *v);
+    bool *keep = calloc(n ? n : 1, sizeof *keep);
+    if (!keep) fatal("out of memory");
+    #pragma omp parallel for schedule(static) num_threads(g_nthreads > 0 ? g_nthreads : omp_get_max_threads())
+    for (size_t i = 0; i < n; i++) {
+        uint16_t pid[NUM_PIECES];
+        const char *slot = g_mt_q + i * DIVE_SLOT_BYTES;
+        memcpy(pid, slot, sizeof pid);
+        v[i] = (MtRank){ mt_score(pid, (const uint8_t *)slot + sizeof pid, true), (uint32_t)i };
+    }
+    qsort(v, n, sizeof *v, mt_rank_cmp);
+    for (size_t j = 0; j < k; j++) keep[v[j].i] = true;
+    for (size_t i = 0; i < n; i++) {
+        if (!keep[i]) continue;
+        uint16_t pid[NUM_PIECES];
+        const char *slot = g_mt_q + i * DIVE_SLOT_BYTES;
+        memcpy(pid, slot, sizeof pid);
+        dv_add(pid, (const uint8_t *)slot + sizeof pid);
+    }
+    g_mt_tickets += n; g_mt_searched += k;
+    g_mt_qn = 0;
+    free(v); free(keep);
+}
+
 /* -- Centre block (--center_block C[,R]) ------------------------------------- *
 
    Another alternative to the extension for the stop-row boards of the
@@ -6985,6 +7156,11 @@ static void bt_close_row(BtCtx *x, int row) {
     x->fill[row]++;
     if ((uint32_t)row == g_stop_row) {
         if (g_hinges) hg_stop_row(x, row);
+        if (g_mt_B < 100) {               /* before the twin table: a dropped board shadows none */
+            const int b = mt_board_bin(x, row);
+            if (g_bt.mt_probe) { x->mt_hist[b]++; return; }
+            if (b < g_bt.mt_cutoff) { x->mt_cut++; return; }
+        }
         if (g_top_dedup && g_sb_K) {
             uint64_t key[PUZZLE_SIDE];
             const int n = sb_twin_keys(&x->rows[row], key);
@@ -7434,6 +7610,7 @@ static void bt_run_job(BtCtx *x, const BtJob *j) {
         commit_row(r, N, &pe->mv);
     }
     r->depth = (uint16_t)N; r->flags = pe->flags;
+    if (g_bt.mt_probe && j->k == N && j->root % MT_STRIDE) return;
     x->out = j->out_slot ? j->out_slot : &handoff;
     x->deadline = g_bt.deadline; x->root = j->root;
     x->ref_ok = false;
@@ -7484,43 +7661,9 @@ static void bt_job_done(uint32_t root) {
     if (left == 0) bt_try_commit();
 }
 
-/* Search every row-N candidate (ctx->keep[0..kept), rank order) to the stop row
-   and emit what completes it. Fills in the configuration's result. */
-static void backtrack_emit(BeamCtx *ctx, const BeamEntry *beam, uint32_t kept,
-                           int N, double deadline, BeamResult *res) {
-    const int nt = g_nthreads > 0 ? g_nthreads : omp_get_max_threads();
-    if (g_bt_nctx < nt) {
-        g_bt_ctx = xrealloc(g_bt_ctx, (size_t)nt * sizeof *g_bt_ctx);
-        /* Each thread allocates and zeroes its own context, so first touch puts
-           it in the memory of the socket that thread runs on (two-socket
-           machines; pair with OMP_PROC_BIND=close OMP_PLACES=cores). */
-        const int have = g_bt_nctx;
-        for (int t = have; t < nt; t++) g_bt_ctx[t] = NULL;
-        #pragma omp parallel num_threads(nt)
-        {
-            const int t = omp_get_thread_num();
-            if (t >= have && t < nt) {
-                BtCtx *c = xmalloc(sizeof(BtCtx));
-                memset(c, 0, sizeof(BtCtx));
-                g_bt_ctx[t] = c;
-            }
-        }
-        for (int t = have; t < nt; t++)            /* fewer threads than asked */
-            if (!g_bt_ctx[t]) { g_bt_ctx[t] = xmalloc(sizeof(BtCtx)); memset(g_bt_ctx[t], 0, sizeof(BtCtx)); }
-        g_bt_nctx = nt;
-        omp_init_lock(&g_bt.qlock);
-        omp_init_lock(&g_bt.commit);
-    }
-    const uint32_t win = 1024u + 64u * (uint32_t)nt;
-    if (g_bt.win < win) {
-        free(g_bt.slot);
-        g_bt.slot = xmalloc((size_t)win * sizeof *g_bt.slot);
-        g_bt.win = win;
-    }
-    memset(g_bt.slot, 0, (size_t)g_bt.win * sizeof *g_bt.slot);
-    g_bt.ctx = ctx; g_bt.beam = beam; g_bt.N = N; g_bt.kept = kept;
-    g_bt.deadline = deadline;
-    if (g_unlock_right && g_unlock_row <= (uint32_t)N) beam_init_border(&g_bt.border, g_cur_bottom, g_cur_left);
+/* One pass over the roots, from clean counters: every thread takes hand-offs and
+   roots until none are left. */
+static void bt_search(int nt, int N) {
     g_bt.qhead = g_bt.qn = 0;
     g_bt.next = g_bt.cursor = 0;
     g_bt.abort = false;
@@ -7534,7 +7677,7 @@ static void backtrack_emit(BeamCtx *ctx, const BeamEntry *beam, uint32_t kept,
         memset(x->exin_ck, 0, sizeof x->exin_ck); memset(x->exin_cut, 0, sizeof x->exin_cut);
         memset(x->exin_res, 0, sizeof x->exin_res); memset(x->exin_resn, 0, sizeof x->exin_resn);
         memset(x->exin_hl, 0, sizeof x->exin_hl); memset(x->exin_hr, 0, sizeof x->exin_hr);
-        x->ext_nodes_cap = x->cut_mincol = x->cut_score = 0;
+        x->ext_nodes_cap = x->cut_mincol = x->cut_score = x->mt_cut = 0;
         x->cut_col = x->strip_unknown = x->near_dup = 0;
         x->fill_brk = x->brk_mincol = x->ext_brk = 0;
         memset(&x->sbs, 0, sizeof x->sbs);
@@ -7542,7 +7685,6 @@ static void backtrack_emit(BeamCtx *ctx, const BeamEntry *beam, uint32_t kept,
         x->abort = false;
         x->split_max = split_max;
     }
-    const double t0 = omp_get_wtime();
 
     #pragma omp parallel num_threads(nt)
     {
@@ -7599,10 +7741,64 @@ static void backtrack_emit(BeamCtx *ctx, const BeamEntry *beam, uint32_t kept,
             else { struct timespec ts = { 0, 20000 }; nanosleep(&ts, NULL); }
         }
     }
+}
+
+/* Search every row-N candidate (ctx->keep[0..kept), rank order) to the stop row
+   and emit what completes it. Fills in the configuration's result. */
+static void backtrack_emit(BeamCtx *ctx, const BeamEntry *beam, uint32_t kept,
+                           int N, double deadline, BeamResult *res) {
+    const int nt = g_nthreads > 0 ? g_nthreads : omp_get_max_threads();
+    if (g_bt_nctx < nt) {
+        g_bt_ctx = xrealloc(g_bt_ctx, (size_t)nt * sizeof *g_bt_ctx);
+        /* Each thread allocates and zeroes its own context, so first touch puts
+           it in the memory of the socket that thread runs on (two-socket
+           machines; pair with OMP_PROC_BIND=close OMP_PLACES=cores). */
+        const int have = g_bt_nctx;
+        for (int t = have; t < nt; t++) g_bt_ctx[t] = NULL;
+        #pragma omp parallel num_threads(nt)
+        {
+            const int t = omp_get_thread_num();
+            if (t >= have && t < nt) {
+                BtCtx *c = xmalloc(sizeof(BtCtx));
+                memset(c, 0, sizeof(BtCtx));
+                g_bt_ctx[t] = c;
+            }
+        }
+        for (int t = have; t < nt; t++)            /* fewer threads than asked */
+            if (!g_bt_ctx[t]) { g_bt_ctx[t] = xmalloc(sizeof(BtCtx)); memset(g_bt_ctx[t], 0, sizeof(BtCtx)); }
+        g_bt_nctx = nt;
+        omp_init_lock(&g_bt.qlock);
+        omp_init_lock(&g_bt.commit);
+    }
+    const uint32_t win = 1024u + 64u * (uint32_t)nt;
+    if (g_bt.win < win) {
+        free(g_bt.slot);
+        g_bt.slot = xmalloc((size_t)win * sizeof *g_bt.slot);
+        g_bt.win = win;
+    }
+    memset(g_bt.slot, 0, (size_t)g_bt.win * sizeof *g_bt.slot);
+    g_bt.ctx = ctx; g_bt.beam = beam; g_bt.N = N; g_bt.kept = kept;
+    g_bt.deadline = deadline;
+    if (g_unlock_right && g_unlock_row <= (uint32_t)N) beam_init_border(&g_bt.border, g_cur_bottom, g_cur_left);
+    const double t0 = omp_get_wtime();
+    if (g_mt_B < 100) {                   /* a quarter of the roots, for the cut-off */
+        for (int t = 0; t < nt; t++) {
+            uint32_t **h = &g_bt_ctx[t]->mt_hist;
+            if (!*h) *h = xmalloc(MT_BINS * sizeof **h);
+            memset(*h, 0, MT_BINS * sizeof **h);
+        }
+        g_bt.mt_probe = true;
+        bt_search(nt, N);
+        g_bt.mt_probe = false;
+        g_bt.mt_cutoff = mt_cutoff(nt);
+        g_mt_probe_t += omp_get_wtime() - t0;
+        memset(g_bt.slot, 0, (size_t)g_bt.win * sizeof *g_bt.slot);
+    }
+    bt_search(nt, N);
 
     uint64_t fill[EDGE_LEN + 1] = {0}, nodes = 0, cut_p = 0, cut_c = 0, ecap = 0, cut_m = 0;
     uint64_t cut_col = 0, unknown = 0, near_dup = 0, cut_s = 0, brk = 0, brk_m = 0, ext_b = 0;
-    uint64_t exh_cut = 0;
+    uint64_t exh_cut = 0, mt_cut = 0;
     SbStats sb = { 0 };
     bool aborted = g_bt.abort;
     for (int t = 0; t < nt; t++) {
@@ -7623,7 +7819,7 @@ static void backtrack_emit(BeamCtx *ctx, const BeamEntry *beam, uint32_t kept,
         cut_col += x->cut_col; unknown += x->strip_unknown; near_dup += x->near_dup;
         cut_s += x->cut_score; brk += x->fill_brk; brk_m += x->brk_mincol; ext_b += x->ext_brk;
         for (int r = 0; r <= EDGE_LEN; r++) fill[r] += x->fill[r];
-        exh_cut += x->cut_exhaust;
+        exh_cut += x->cut_exhaust; mt_cut += x->mt_cut;
         for (int r = 0; r <= PUZZLE_SIDE; r++) {
             g_exin.ck_checked[r] += x->exin_ck[r];
             for (int k = 0; k < EXIN_CUTS; k++) g_exin.ck_cut[k][r] += x->exin_cut[k][r];
@@ -7652,6 +7848,7 @@ static void backtrack_emit(BeamCtx *ctx, const BeamEntry *beam, uint32_t kept,
     g_bt_run.near_dup += near_dup; g_bt_run.cfg_near_dup = near_dup;
     g_bt_run.cut_score += cut_s; g_bt_run.cfg_cut_score = cut_s;
     g_bt_run.brk += brk; g_bt_run.cfg_brk = brk; g_bt_run.brk_mincol += brk_m;
+    if (g_mt_B < 100) { g_mt_boards += fill[g_stop_row]; g_mt_dropped += mt_cut; }
     for (int r = 0; r <= EDGE_LEN; r++) g_bt_run.fill[r] += fill[r];
     g_sb_run.boards += sb.boards; g_sb_run.dropped += sb.dropped; g_sb_run.left += sb.left;
     g_sb_run.dead[0] += sb.dead[0]; g_sb_run.dead[1] += sb.dead[1];
@@ -7693,6 +7890,8 @@ static void backtrack_emit(BeamCtx *ctx, const BeamEntry *beam, uint32_t kept,
         if (score_cuts())   printf(" cut_score=%" PRIu64, cut_s);
         if (g_col_check)    printf(" cut_col=%" PRIu64 " unknown=%" PRIu64, cut_col, unknown);
         if (g_exhaust_inner) printf(" cut_exhaust=%" PRIu64, exh_cut);
+        if (g_mt_B < 100)   printf(" cut_match=%" PRIu64 " (count under %.2f)", mt_cut,
+                                   (double)g_bt.mt_cutoff / MT_BIN);
         if (g_top_dedup)    printf(" near_dups=%" PRIu64, near_dup);
         if (bt_breaks())    printf(" breaks=%" PRIu64 " breaks_below_min_col=%" PRIu64
                                    " ext_breaks=%" PRIu64, brk, brk_m, ext_b);
@@ -8337,6 +8536,18 @@ static void print_summary(double wall_total, double init_s, double sweep_s) {
                 printf("  r%d:%" PRIu64 "/%" PRIu64, r, s->reach[0][r], s->reach[1][r]);
             printf("\n");
         }
+        if (g_mt_set) {
+            printf("[sum] match_keep %d,%d:", g_mt_B, g_mt_T);
+            if (g_mt_B < 100)
+                printf(" %" PRIu64 " of %" PRIu64 " stop-row boards kept (%.1f%%; cut-offs found in %.1f s)",
+                       g_mt_boards - g_mt_dropped, g_mt_boards,
+                       g_mt_boards ? 100.0 * (double)(g_mt_boards - g_mt_dropped) / (double)g_mt_boards : 0.0,
+                       g_mt_probe_t);
+            if (g_mt_T < 100)
+                printf("%s %" PRIu64 " of %" PRIu64 " tickets solid-searched", g_mt_B < 100 ? ";" : "",
+                       g_mt_searched, g_mt_tickets);
+            printf("\n");
+        }
         if (g_cb_C) {
             const SbStats *s = &g_sb_run;
             printf("[sum] center_block %d (columns %d..%d): %" PRIu64 " stop-row boards; longest run "
@@ -8617,6 +8828,7 @@ static void solid_config(void) {
     const bool by_side = !g_free_edges && !g_random_edges && !g_unlock_right && !g_sb_K;
     dv_frame(by_side);
     dv_keeping(!g_end_dive);
+    if (g_mt_T < 100) mt_select();
     dive_batch(AC_SOLID);
     g_dive_cfg_undived = dv_last_undived();
     g_undived_total += g_dive_cfg_undived;
@@ -8935,6 +9147,10 @@ static void usage(const char *a0) {
 "                         open, their pieces free, for the dives; with\n"
 "                         --incomplete_top the tickets go to row 15 and T (default\n"
 "                         14) is the partials' row\n"
+"  --match_keep B[,T]     with --sideburns: complete only the best B%% of each\n"
+"                         configuration's stop-row boards, and solid-search only the\n"
+"                         best T%% of its tickets, by how many ways the open cells'\n"
+"                         colours can still be matched (default 100,100 = all)\n"
 "  --center_block C[,R]   instead of the extension: fill the C centre columns\n"
 "                         (8-ceil(C/2)..7+floor(C/2), C = 2..14) of every stop-row\n"
 "                         board up to row 15, row by row; every distinct complete\n"
@@ -9145,6 +9361,7 @@ static void print_cmd(const char *a0, const char *seed_path, const char *csv_pat
     if (g_sb_K) {
         printf(" --sideburns %d,%d", g_sb_K, g_sb_F);
         if (g_sb_T < PUZZLE_SIDE - 1) printf(" --sideburns_top %d", g_sb_T);
+        if (g_mt_set) printf(" --match_keep %d,%d", g_mt_B, g_mt_T);
     }
     if (g_cb_C)          printf(" --center_block %d,%d", g_cb_C, g_cb_R);
     if (g_unlock_right)  printf(" --backtrack_unlock_right %u,%u", g_unlock_right, g_unlock_row);
@@ -9641,6 +9858,14 @@ int main(int argc, char *argv[]) {
             if (v < 10 || v > 1000000000L) fatal("--solid must be in 10..1000000000");
             g_solid = (uint32_t)v;
         }
+        else if (!strcmp(argv[i], "--match_keep") && i+1 < argc) {
+            char junk;
+            const int k = sscanf(argv[++i], "%d,%d%c", &g_mt_B, &g_mt_T, &junk);
+            if ((k != 1 && k != 2) || (k == 1 && strchr(argv[i], ',')) || g_mt_B < 1 || g_mt_B > 100
+                || g_mt_T < 1 || g_mt_T > 100)
+                fatal("--match_keep expects B[,T], the percentages kept, each in 1..100");
+            g_mt_set = true;
+        }
         else if (!strcmp(argv[i], "--solid_wall_holes") && i+1 < argc) {
             g_solid_wall = atoi(argv[++i]); g_solid_wall_set = true;
             if (g_solid_wall < 0 || g_solid_wall > NUM_PIECES) fatal("--solid_wall_holes must be in 0..256");
@@ -9986,6 +10211,14 @@ int main(int argc, char *argv[]) {
     if (g_solid_min_set && !g_solid) fatal("--solid_min is the floor of --solid: add --solid");
     if (g_solid_wall_set && (!g_solid || !g_sb_K))
         fatal("--solid_wall_holes cuts --sideburns tickets before --solid: add --sideburns K and --solid");
+    if (g_mt_set) {
+        if (!g_sb_K) fatal("--match_keep ranks the boards and tickets of --sideburns: add --sideburns K");
+        if (g_sb_T < PUZZLE_SIDE - 1)
+            fatal("--match_keep compares bands filled to row 15: drop --sideburns_top and --incomplete_top");
+        if (g_hinges) fatal("--emit_hinges counts every row the search accepts: not with --match_keep");
+        if (g_mt_T < 100 && !g_solid)
+            fatal("--match_keep B,T picks the tickets --solid searches: add --solid, or leave T out");
+    }
     if (g_solid) {
         if (g_end_dive_bare) g_end_dive = SL_DIVE_DEFAULT;
         if (g_end_dive && !g_end_polish_set) g_end_polish = SL_POLISH_DEFAULT;
@@ -10148,6 +10381,10 @@ int main(int argc, char *argv[]) {
                                   "tickets to row --sideburns_top to the partials)"
                : g_sb_T < PUZZLE_SIDE - 1 ? " (--sideburns_top: the band rows above it left open)" : "",
                g_sb_F, ext_nodes_arg());
+        if (g_mt_set)
+            printf("[cfg] match_keep=%d,%d (by matching count: the best %d%% of a configuration's "
+                   "stop-row boards get their bands, the best %d%% of its tickets the solid search)\n",
+                   g_mt_B, g_mt_T, g_mt_B, g_mt_T);
     } else if (g_cb_C) {
         printf("[cfg] center_block=%d,%d (no extension: each row-%u board gets columns %d..%d filled "
                "to row 15, row by row; every distinct complete block is written%s; up to %lld nodes "
@@ -10305,6 +10542,7 @@ int main(int argc, char *argv[]) {
     g_t_start = t_start;
     ensure_dir(g_out_dir);
     load_seed_and_catalog(seed_path);
+    if (g_mt_set) mt_init();
     build_catalog_indices();
     build_inner_color_totals();
     init_check_inner_faces();

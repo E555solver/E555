@@ -1450,6 +1450,20 @@ row  0   l  l  l  l  c  c  c  c  c  c  c  c  l  l  l  l        corners and frame
   forced hole, 3.3% with 1, 1.8% with 2, 0.3% with 3 or more. Cutting 3 or
   more drops 8% of the tickets and 1% of the fills of 246+; the bound costs
   about 0.15 ms a ticket, a solid search of 1,000 refills about 13.
+- **Matching count (`--match_keep B[,T]`, default off).** Completes only the
+  best B% of a configuration's stop-row boards and gives only the best T% of
+  its tickets the solid search. Both are ranked by how many ways the open cells
+  can still be matched if the faces of the pieces left were free: the sum over
+  the inner colours of ln R! - ln((R-W)/2)!, R the colour's faces on the inner
+  pieces left, W those the placed faces around the hole and the inner faces of
+  the edges left claim. A ticket adds 1.25 ln(n + 0.3) for each open cell in a
+  corner of the hole (n pieces left fit it) and 1.4 ln n! per frame colour (n
+  joints of it fit the open run of row 15). The boards' cut-off is found per
+  configuration by a first pass over every fourth root (about 0.3% of the
+  time); a board under it is dropped before the near-twin table. The tickets
+  are ranked together once the configuration's search ends, so neither depends
+  on the thread count. Not with `--sideburns_top`, `--incomplete_top` or
+  `--emit_hinges`; T needs `--solid`.
 - **Upper windows** are filled row by row, each row from the centre outward.
   A memo cuts a row whose tops could not be filled up to row 15 (or T) even
   if pieces could repeat; the same test, on the whole pool, drops a board
@@ -2092,6 +2106,7 @@ same stop-row boards or roots they write the same file at any thread count.
 | `--no_top_dedup` | -- | keep top-row near duplicates (5.9) |
 | `--sideburns K[,F]` | off | instead of the extension: complete columns 0..K-1 and 16-K..15 (K = 2..7) of every stop-row board up to row 15, re-tiling their rows 0..F (default the backtrack row; -1 = none) for pieces; one board per distinct open centre; `--extend_nodes` is its budget per board (default 10000000), shared by its four window searches; turns the near-duplicate filter off (5.10) |
 | `--sideburns_top T` | 15 | with `--sideburns`: fill the bands only up to row T (above the stop row); their cells above T are left open, their pieces free, for the dives (14: row 15 and its corners open); with `--incomplete_top` the tickets go to row 15 and T (default 14) is the partials' row (5.10) |
+| `--match_keep B[,T]` | off (100,100) | with `--sideburns`: complete only the best B% of the stop-row boards, and with `--solid` search only the best T% of the tickets, by matching count (5.10) |
 | `--center_block C[,R]` | off | instead of the extension: fill the C centre columns (8-ceil(C/2)..7+floor(C/2), C = 2..14) of every stop-row board up to row 15, row by row; every distinct complete block is written; with `--incomplete_top` a board without one goes to `_partial.csv` at its longest run if that completes row R (default 13); `--extend_nodes` is its budget per board (default 10000000); turns the near-duplicate filter off (5.10) |
 | `--backtrack_unlock_right H[,R]` | 0 | the board is the block rows 0..R-1 whole and rows R..S x columns 0..15-H (H = 2..13; R default N+1, so no beam piece is given back; 0 also gives back the beam rows and the bottom row's band part; above S: off); rows N+1..S are searched over the block's columns and the layered extension grows the band (5.9, 5.10). With `--exhaust_inner_color`: 3x the left columns are drawn, and the marked edges the band keeps count against `S:k`; `--blackwood`'s ramp holds on the beam rows only (stop row 3), and it leaves min_col and the dives alone |
 | `--beam_expand E`, `--beam_expand_row R` | 1, 7 | late width multiplier (1 = none) and its row |
