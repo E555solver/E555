@@ -10,7 +10,7 @@ the beamer defaults of that day.*
 | 1 | Dive, walk and reflow every fill the beam gives, with no time share | 42% of the fills were never dived; all elites came from dived ones | **done** in the script |
 | 2 | Polish with `--polish_top 8` instead of 32 | 13-24% more boards at 461-462 for the same time | **done** in the script |
 | 3 | Reflow the dived elites too, not only the 247-piece fills | 1 in 40 elites gave a 248; no 247 fill did | **done** in the script |
-| 4 | Give the 247-piece fills a second, heavier dive | a 247 fill is 13 times more likely to give a 463 | proposed (5.1) |
+| 4 | Give the fills with 247+ pieces a 5 times heavier dive | a 247 fill is 13 times more likely to give a 463; the heavy dive doubles its 462s | **done** in the script |
 | 5 | After a long run: re-dive the 464+, reflow them, prove the 248s | sections 3.4-3.5 | commands in section 6 |
 | 6 | Leave the 463s alone | they already had the polish and the walk | -- |
 
@@ -137,8 +137,8 @@ optimum. The other boards did not move in 10 s.
   `--halo 2` (58-67 cells) the question is still open after 18 s.
 - **466.** `centre_bound.py` asks, for the 465 with its body and sideburns fixed: "can the
   50-cell block be filled with at most 14 breaks?" CP-SAT gave no answer within 45 s on 4
-  workers. Its fast `--parts 2` bound proves that no completion of that body beats 471: valid,
-  but too weak to filter boards.
+  workers. Its fast `--parts 2` bound (30 s per question) proves that no completion of that
+  body beats 470: valid, but too weak to filter boards. For `--split`, see section 4.3.
 
 ### 3.6 Which configurations deserve more compute
 
@@ -166,8 +166,9 @@ Only the beam has a time budget now. Steps 2-3 process everything the beam gave;
 | Dives (`E555_diver --solid 500 --end_dive 2000 --end_polish 10000`) | 1/6 of the beam time, `--polish_top 32` | every fill, `--polish_top 8` |
 | Walk (`--local_search all`, boards >= 461) | 1/24 of the beam time | every board |
 | Reflow (`--no_twins --ties 1`) | 1/24 of the beam time, shared over the boards | 2 s per board |
+| Fills with >= 247 pieces (`RICH_FROM`) | the same dive | dived first: `--solid 2000 --end_dive 10000 --end_polish 50000` |
 | Reflow input | fills with >= 247 pieces | the same, plus the elites the walk kept |
-| Beam of a round | 4/5 of the time left, at most `ROUND_MIN` | 2/3 of the time left, at most `ROUND_MIN` |
+| Beam of a round | 4/5 of the time left, at most `ROUND_MIN` | 3/5 of the time left, at most `ROUND_MIN` |
 
 Estimated minutes per hour of beam, from the run's rates (0.056 s a fill, about 20k fills an
 hour; the round line in the log now reports the real time of steps 2-3):
@@ -175,12 +176,29 @@ hour; the round line in the log now reports the real time of steps 2-3):
 | per hour of beam | dives | walk | reflow | round |
 |---|---|---|---|---|
 | before (time shares) | 10 | 2.5 | 2.5 | 75 |
-| after (everything) | about 19 | about 5 | about 3.5 | about 87 |
+| after (everything) | about 20.5 | about 5 | about 3.5 | about 89 |
 
-Expected effect: about 1.7 times the fills dived, plus the polish gain of section 3.2, for
-rounds about 1.2 times longer. Steps 2-3 take about 0.45 of the beam time, so the 2/3 beam
-share still lets the last round finish before the job ends. This is a projection: the new
-script has not been run yet.
+**The heavy dive for the rich fills.** Fills with 247 or more pieces are 1.7% of the fills but
+13 times richer in elites (section 3.6). They are split off by piece count and dived first,
+with 5 times the dives and the polish rounds. Measured on 20 fresh 247-fills and 64 246-fills
+(the same fills for each setting, `--polish_top 8 --emit_score 461`, then the walk):
+
+| fills | dive | s per fill | >= 461 | >= 462 | after the walk: >= 462 | >= 463 |
+|---|---|---|---|---|---|---|
+| 20 x 247 | today's (`--solid 500 --end_dive 2000 --end_polish 10000`) | 0.05 | 9 | 4 | 5 | 2 |
+| 20 x 247 | heavy (`--solid 2000 --end_dive 10000 --end_polish 50000`) | 0.22 | 12 | 8 | **10** | 2 |
+| 20 x 247 | polish only (`--end_polish 50000`) | 0.20 | 12 | 7 | 10 | 2 |
+| 64 x 246 | today's | 0.04 | 7 | 3 | 3 | 1 |
+| 64 x 246 | heavy | 0.22 | 16 | 4 | 4 | 1 |
+
+On the 247 fills the heavy dive doubles the 462s that survive the walk; on the 246 fills the walk
+erases its gain. At 4.4 times the cost on 1.7% of the fills it adds about 8% to the dives.
+
+Expected effect: about 1.7 times the fills dived, plus the polish gain of section 3.2 and the
+rich dive, for rounds about 1.2 times longer. Steps 2-3 take about half the beam time, so the
+3/5 beam share still lets the last round finish before the job ends. This is a projection: the
+new script has not been run yet. The round line counts the rich fills; elites from them carry
+`_s247` or `_s248` right after the configuration in their id.
 
 ### 4.2 Topper: `--pull_to SPEC`
 
@@ -208,43 +226,56 @@ python3 src/C_tail/E555_topper.py data/seed_Edge5.txt in.csv out.csv \
 **Status: untested on a region it can solve.** On the whole 50-cell block it stalled after
 33 s with or without the option. The 30-cell region above is the next thing to try.
 
-### 4.3 `experiments/sideburns_elite/centre_bound.py`
+### 4.3 `experiments/sideburns/centre_bound.py`
 
-It lifts the centre block (or `--region EXPR`, a Python expression in `r` and `c`), keeps every
-other piece where it is, and asks CP-SAT yes/no questions about how few breaks the block can
-have. These are far faster to answer than "minimise".
+It lifts a region of each board, keeps every other piece where it is, and asks CP-SAT yes/no
+questions about how few breaks the region can have: far faster to answer than "minimise".
 
-```bash
-CB=experiments/sideburns_elite/centre_bound.py
-python3 $CB boards.csv bounds.csv --time 60 --boards better.csv           # improve, prove or bound
-python3 $CB boards.csv bounds.csv --parts 2 --time 20                     # fast, weaker bound
-python3 $CB t465.csv b466.csv --target 466 --time 600 --boards found466.csv   # the 466 question
-```
+| region | cells freed |
+|---|---|
+| `--region box:R0-R1,C0-C1` | rows R0..R1, columns C0..C1. Default `box:11-15,3-12`, the open block of `--sideburns 3 --stop_row 10` (in general `box:S+1-15,K-(15-K)` for `--sideburns K --stop_row S`) |
+| `--region auto` | per board: the cells of every break and every empty cell, plus `--halo D` rings of neighbours (default 1) |
+| `--holes FILE` | a 16x16 0/1 mask, first line = row 0 (the topper's format) |
+
+Empty cells always join the region, so partial boards work too (the 248s): the answer then
+covers every completion of the partial. Clue pieces already on their clue cell stay put.
 
 | mode | question | answer |
 |---|---|---|
 | default | one break fewer than the board has? | FOUND: a better board (to `--boards`), asked again one lower; EXACT: the board is optimal for its body; else a proven lower bound `lb` |
-| `--parts 2` | each half of the block alone, any piece, the seam not counted | a fast, valid, weaker bound |
+| `--parts 2` | each half of the region alone, any piece, the seam not counted | a fast, valid, weaker bound |
 | `--target T` | a board with T edges? | FOUND / BELOW (proof) / OPEN |
+| `--target T --split` | the same, as one question per split of the allowed breaks between the left and the right half | FOUND / BELOW (every split refuted) / OPEN |
 
-Output columns: `id, score, body_breaks, region_breaks, lb, status, ceiling`, where
-`ceiling = 480 - body_breaks - lb` is a theorem: no completion of that body beats it.
+```bash
+CB=experiments/sideburns/centre_bound.py
+python3 $CB boards.csv bounds.csv --time 60 --boards better.csv            # improve, prove or bound
+python3 $CB boards.csv bounds.csv --parts 2 --time 30                      # fast, weaker bound
+python3 $CB t465.csv b466.csv --target 466 --split --time 60 --boards found466.csv   # 466?
+python3 $CB solid.csv bsolid.csv --region auto --halo 1 --time 20          # 248s: completions
+```
+
+Output columns: `id, score, body_breaks, cells, region_breaks, lb, status, ceiling, seconds`,
+where `ceiling = 480 - body_breaks - lb` is a theorem: no completion of the rest beats it.
+
+**How `--split` works.** A 466 allows B = 14 breaks in the block of the 465. Each half alone
+needs at least lbL and lbR breaks (the `--parts 2` climb). Every fill with at most 14 breaks has
+some a with left <= a and right-plus-seam <= 14 - a, for a = lbL .. 14 - lbR. So the tool asks
+one joint question per a, both halves in one model sharing the 50 pieces, the seam kept. A
+FOUND is a real board; all refuted proves BELOW. Each question pins both halves tightly, which
+made the Christmas splits fast.
+
+**Measured on the 465** (4 workers, 60 s per question): the halves alone need at least 4 and 6
+breaks, so a = 4..8. All five joint questions came back UNKNOWN: OPEN after 317 s, ceiling 470.
+Unlike the two separate 20-cell holes of the Christmas boards, this block is one 50-cell region
+whose halves share a seam, and splitting the budget does not make it easy. `--split` stays a
+valid way to ask, for longer runs or smaller regions (`--region auto`).
 
 ## 5. Proposed next adaptations (not done)
 
-1. **Dive the 247 fills harder.** A second diver call in the script on the fills with 247+
-   pieces only: `--end_dive 10000 --end_polish 20000 --polish_top 8`. At 13 times the yield
-   they are worth 5 times the time; they are 1.7% of the fills.
-2. **Keep the 247+ fills.** They take about 150 KB a round gzipped, in the round folder, so the
-   richest inputs can be re-dived later.
-3. **A family key for the rank tool,** to keep a few elites per family when many task files
-   are merged.
-4. **A sharper bound.** Give `centre_bound.py` the pool-sharing split of
-   `../christmas_2026/ceiling.py`: two halves sharing the 50 pieces, the 14 breaks of a 466
-   split a + b. On the Christmas boards that settled tight splits in seconds.
-5. **Herd, then re-dive.** Topper `--pull_to top_centre` on the top three block rows, then
+1. **Herd, then re-dive.** Topper `--pull_to top_centre` on the top three block rows, then
    `E555_diver --reopen box:12-15,5-10` on the compact damage it leaves.
-6. **Ender:** low priority. Its CP-SAT windows never gained on polished boards
+2. **Ender:** low priority. Its CP-SAT windows never gained on polished boards
    (PROJECT_E555.md 9.3).
 
 ## 6. Processing a large run, step by step
@@ -282,7 +313,7 @@ cat solid.csv refl.csv > all248.csv
 python3 src/C_tail/E555_topper.py data/seed_Edge5.txt all248.csv p249.csv \
     --solid --halo 1 --solid_min 249 --time_limit 20 --threads 4
 # 6
-python3 experiments/sideburns_elite/centre_bound.py t465.csv b466.csv --target 466 \
+python3 experiments/sideburns/centre_bound.py t465.csv b466.csv --target 466 \
     --time 600 --boards found466.csv
 ```
 
