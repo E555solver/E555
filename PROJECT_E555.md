@@ -1450,41 +1450,9 @@ row  0   l  l  l  l  c  c  c  c  c  c  c  c  l  l  l  l        corners and frame
   forced hole, 3.3% with 1, 1.8% with 2, 0.3% with 3 or more. Cutting 3 or
   more drops 8% of the tickets and 1% of the fills of 246+; the bound costs
   about 0.15 ms a ticket, a solid search of 1,000 refills about 13.
-- **Matching count (`--match_keep B[,T]`, default off).** Completes only the
-  best B% of a configuration's stop-row boards and gives only the best T% of
-  its tickets the solid search. Both are ranked by how many ways the open cells
-  can still be matched if the faces of the pieces left were free: the sum over
-  the inner colours of ln R! - ln((R-W)/2)!, R the colour's faces on the inner
-  pieces left, W those the placed faces around the hole and the inner faces of
-  the edges left claim. A ticket adds 1.25 ln(n + 0.3) for each open cell in a
-  corner of the hole (n pieces left fit it) and 1.4 ln n! per frame colour (n
-  joints of it fit the open run of row 15). The boards' cut-off is found per
-  configuration by a first pass over every fourth root (about 0.3% of the
-  time); a board under it is dropped before the near-twin table. The tickets
-  are ranked together once the configuration's search ends, so neither depends
-  on the thread count. Not with `--sideburns_top`, `--incomplete_top` or
-  `--emit_hinges`; T needs `--solid`. Measured on 26 borders over 12 bottoms
-  (`--stop_row 10 --sideburns 3 --solid 500 --solid_min 246`; every fill then
-  dived, walked and, from 247 pieces, reflowed; 95% ranges over bottoms and
-  borders):
-
-  | | off | `50,30` | `30,30` |
-  |---|---|---|---|
-  | beam time per border | 274 s | 121 s | 89 s |
-  | 246+ / 247+ fills kept | 100% | 58% / 76% | 50% / 67% |
-  | boards >= 462 / >= 463 / >= 464 | 1351 / 106 / 8 | 1090 / 89 / 8 | 998 / 79 / 7 |
-  | >= 462 an hour, beam + finish | 453 | 724, x1.60 [1.52-1.67] | 836, x1.84 [1.74-1.94] |
-  | >= 463 an hour, beam + finish | 36 | 59, x1.66 [1.40-1.88] | 66, x1.86 [1.51-2.26] |
-
-  Both won on all 26 borders. A finish held to 1/4 of the beam time leaves most
-  of the gain unused (`30,30`: x1.25 on >= 462, best fills first), since it is
-  the finish that then runs short: `30,30` needs about 0.85 of the beam time
-  to finish every fill, off 0.5. `20,20` was no better than `30,30` beyond the
-  noise (8 bottoms). No arm made a 465 or a 249, so the effect on those is not
-  known. `--exhaust_inner_color` adds nothing on top (10 borders, >= 462 an
-  hour against off: `30,30` x1.75, with `auto1` x1.56, with `auto2` x1.66). With
-  T below 100 a configuration stopped in its search (`--wall_time`, SIGTERM)
-  writes nothing, as its tickets are ranked at its end.
+- **Fillable boards only (`--keep_fillable [B[,T]]`, default off).** Spends the
+  time on the boards and tickets whose open hole looks most fillable; its own
+  section follows the sideburns.
 - **Upper windows** are filled row by row, each row from the centre outward.
   A memo cuts a row whose tops could not be filled up to row 15 (or T) even
   if pieces could repeat; the same test, on the whole pool, drops a board
@@ -1571,6 +1539,107 @@ backtrack). The search costs well under a millisecond per board:
   bands. An independent brute force over the raw stop-row boards found
   exactly the same centre problems in every tested case (K = 2..3, F = 1..7,
   with and without clues, `--sideburns_top` 13..15).
+
+**Keeping the fillable boards (`--keep_fillable [B[,T]]`, default off).** Most
+stop-row boards and most tickets of `--sideburns` can never be filled well, yet
+each costs as much time as a good one. The filter scores how fillable the open
+hole of each looks, in microseconds, and spends the time on the best only. It
+acts twice per border configuration:
+
+```
+stop-row boards --[best B%]--> bands completed --> tickets --[best T%]--> solid search --> fills
+```
+
+- **B**, the boards: only the best B% get their two bands completed. The
+  cut-off comes from a first pass over every fourth root (about 0.3% of the
+  time); a board under it is dropped before the near-twin table.
+- **T**, the tickets (a board with both bands filled, only the centre open):
+  only the best T% of those the kept boards gave get the `--solid` search. They
+  are ranked together when the configuration's search ends.
+
+Both are percentages kept: lower is stricter, 100 switches that filter off. A
+bare `--keep_fillable` is `50,30`; B alone (`--keep_fillable 50`) keeps every
+ticket. Not given, nothing is counted and nothing dropped. The scores rank
+within one configuration only, so there is no threshold to tune per border, and
+the choice does not depend on the thread count.
+
+*The equation.* Cut every inner piece left over into its 4 faces and deal the
+faces at random onto the face slots of the hole. How many deals match every
+joint? For each inner colour c let
+
+- R = the faces of colour c on the inner pieces left;
+- W = the faces of colour c the hole's walls ask for: the placed faces around
+  it, and the inner faces of the edges left, which will line the open frame.
+
+W of the R faces go to the walls, and the other R - W must meet each other in
+(R-W)/2 joints inside the hole. With J joints inside in all, there are
+J! / prod ((R-W)/2)! ways to give the joints their colours, then R! ways to lay
+each colour's faces on its slots:
+
+```
+matching deals = J! x prod over c of  R! / ((R-W)/2)!
+score          = sum over c of  [ ln R! - ln((R-W)/2)! ]
+```
+
+J and the number of all deals depend on the shape of the hole alone, the same
+for every board of one stop row (and for every ticket), so they cancel in a
+ranking and the score leaves them out. One more point of score is e = 2.7 times
+as many matching deals. The score is high when
+
+- the faces left are bunched in few colours: 30 + 10 faces of two colours have
+  14 times the deals of 20 + 20;
+- the walls ask for colours there are plenty of: with 30 + 10 faces, six wall
+  faces of the common colour leave 45 times the deals of six of the rare one.
+
+The count is exact for free faces, but real faces are tied four to a piece, so
+it ranks boards and does not estimate their number of fills. The sideburns
+have fixed more of the hole by the time a ticket is scored, so its score adds
+two terms that do look at whole pieces, their weights fitted on a run left out
+of the results below:
+
+- 1.25 ln(n + 0.3) for each open inner cell with two or more known sides, n the
+  leftover pieces that fit it (a corner nothing fits costs the most);
+- 1.4 ln n! per frame colour, n the joints of that colour the edges left can
+  make along the open run of row 15.
+
+*Results.* 26 borders over 12 bottoms (`--stop_row 10 --sideburns 3 --solid 500
+--solid_min 246`; every fill then dived, walked and, from 247 pieces, reflowed;
+95% ranges over bottoms and borders):
+
+| | off | `50,30` | `30,30` |
+|---|---|---|---|
+| beam time per border | 274 s | 121 s | 89 s |
+| 246+ / 247+ fills kept | 100% | 58% / 76% | 50% / 67% |
+| boards >= 462 / >= 463 / >= 464 | 1351 / 106 / 8 | 1090 / 89 / 8 | 998 / 79 / 7 |
+| >= 462 an hour, beam + finish | 453 | 724, x1.60 [1.52-1.67] | 836, x1.84 [1.74-1.94] |
+| >= 463 an hour, beam + finish | 36 | 59, x1.66 [1.40-1.88] | 66, x1.86 [1.51-2.26] |
+
+Both won on all 26 borders. Each filter also gains alone (>= 462 an hour on 8 of
+the bottoms: `50,100` x1.22, `100,30` x1.37), and `20,20` was no better than
+`30,30` beyond the noise. No setting made a 465 or a 249, so the effect on those
+is not known; other stop rows and band widths are not measured.
+
+*When to use it.*
+
+- **A loop that keeps drawing new borders until the time is up** (`--samples 0`,
+  the Slurm array): yes, `30,30`. The good boards lost on one border are more
+  than made up on the next ones. Give the finish more time too: `30,30` makes
+  fills so much faster that finishing them all takes about 0.85 of the beam time
+  (0.5 without the filter). Held to 1/4, most of the gain is lost (x1.25 on
+  >= 462, best fills first).
+- **A few borders, with time to spare for each**: bare (`50,30`), or gentler.
+- **A fixed set of borders searched to the end**, where every good board counts
+  more than the time: leave it off, there it only saves time and loses boards.
+- **With `--exhaust_inner_color`**: pick the filter alone. Using a colour up
+  raises the same score, and adding it gained nothing (10 borders, >= 462 an
+  hour against neither: `30,30` x1.75, with `auto1` x1.56, with `auto2` x1.66).
+- **Runs shorter than a few configurations**: leave T at 100. Below it, a
+  configuration stopped in its search (`--wall_time`, SIGTERM) writes nothing,
+  as its tickets are ranked at its end.
+
+It needs `--sideburns`, and T needs `--solid`; it is refused with
+`--sideburns_top`, `--incomplete_top` and `--emit_hinges`. `[sum]
+keep_fillable B,T:` gives the boards kept and the tickets searched.
 
 **Centre block (`--center_block C[,R]`).** The opposite of the sideburns:
 every stop-row board gets the block of its C centre columns filled above the
@@ -2127,7 +2196,7 @@ same stop-row boards or roots they write the same file at any thread count.
 | `--no_top_dedup` | -- | keep top-row near duplicates (5.9) |
 | `--sideburns K[,F]` | off | instead of the extension: complete columns 0..K-1 and 16-K..15 (K = 2..7) of every stop-row board up to row 15, re-tiling their rows 0..F (default the backtrack row; -1 = none) for pieces; one board per distinct open centre; `--extend_nodes` is its budget per board (default 10000000), shared by its four window searches; turns the near-duplicate filter off (5.10) |
 | `--sideburns_top T` | 15 | with `--sideburns`: fill the bands only up to row T (above the stop row); their cells above T are left open, their pieces free, for the dives (14: row 15 and its corners open); with `--incomplete_top` the tickets go to row 15 and T (default 14) is the partials' row (5.10) |
-| `--match_keep B[,T]` | off (100,100) | with `--sideburns`: complete only the best B% of the stop-row boards, and with `--solid` search only the best T% of the tickets, by matching count (5.10) |
+| `--keep_fillable [B[,T]]` | off; bare = 50,30 | with `--sideburns`: keep only the boards whose open hole looks most fillable: the best B% of the stop-row boards get their bands, and with `--solid` the best T% of the tickets the search (5.10); B alone = every ticket, 100 = keep all |
 | `--center_block C[,R]` | off | instead of the extension: fill the C centre columns (8-ceil(C/2)..7+floor(C/2), C = 2..14) of every stop-row board up to row 15, row by row; every distinct complete block is written; with `--incomplete_top` a board without one goes to `_partial.csv` at its longest run if that completes row R (default 13); `--extend_nodes` is its budget per board (default 10000000); turns the near-duplicate filter off (5.10) |
 | `--backtrack_unlock_right H[,R]` | 0 | the board is the block rows 0..R-1 whole and rows R..S x columns 0..15-H (H = 2..13; R default N+1, so no beam piece is given back; 0 also gives back the beam rows and the bottom row's band part; above S: off); rows N+1..S are searched over the block's columns and the layered extension grows the band (5.9, 5.10). With `--exhaust_inner_color`: 3x the left columns are drawn, and the marked edges the band keeps count against `S:k`; `--blackwood`'s ramp holds on the beam rows only (stop row 3), and it leaves min_col and the dives alone |
 | `--beam_expand E`, `--beam_expand_row R` | 1, 7 | late width multiplier (1 = none) and its row |
