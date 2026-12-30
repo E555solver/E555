@@ -19,7 +19,7 @@ settings here will make far more sense afterwards.
 | `run_halo.sh` | boards to row 12 with the top-right quadrant open (`--backtrack_unlock_right 3,8`), perfect and one-break (`--incomplete_top`), each completed by diver dives; the best few of each round polished a few seconds | hours |
 | `topper_sweep.sh` | one plan of topper passes over a slice of a board file | minutes |
 | `slurm_wrapper.sh` | runs any of the above as a batch job | -- |
-| `slurm_beamer_array.sh` | a Slurm array of 25 beamer loops (4 threads each), compiled on every node: random borders to row 10, `--sideburns 3 --solid` fills, then diver dives and walks (complete boards, `best_dived.csv`) and the reflow (no break, `best_solid.csv`), kept above a score each round | 48 h |
+| `slurm_beamer_array.sh` | a Slurm array of 25 beamer loops (4 threads each), compiled on every node: random borders to row 10, `--sideburns 3 --solid` fills of the boards that look most fillable (`--keep_fillable 50,30`), then diver dives and walks (complete boards, `best_dived.csv`) and the reflow (no break, `best_solid.csv`), kept above a score each round | 48 h |
 
 ```bash
 bash pipeline/run_pipeline.sh                       # annealed borders
@@ -791,10 +791,17 @@ sbatch ../pipeline/slurm_beamer_array.sh                        # 25 tasks, 48 h
 sbatch --array=0-1 --time=40 ../pipeline/slurm_beamer_array.sh ROUND_MIN=10   # a trial
 ```
 
-Every round beams for `ROUND_MIN` (each configuration limited by `TIME_LIMIT`, `auto` by default: 10 times the round's median search), then dives and walks the fills, keeping
-complete boards with `SCORE_KEEP` (463) edges or more, and reflows the fills
-with `REFLOW_FROM` (247) pieces or more, keeping boards with no break and
-`SOLID_KEEP` (248) pieces or more; these steps get at most a quarter of the beam's time. Each
+Every round beams for `ROUND_MIN` (each configuration limited by `TIME_LIMIT`,
+`auto` by default: 10 times the round's median search). `KEEP_FILLABLE` (50,30)
+gives the time to the boards that look most fillable: 50% of the stop-row
+boards, then 30% of their tickets (PROJECT_E555.md 5.10); `KEEP_FILLABLE=100`
+turns it off. The round then dives and walks every fill, those with `RICH_FROM`
+(247) pieces or more 5 times harder, keeping complete boards with `SCORE_KEEP`
+(463) edges or more, and reflows the kept boards and the fills with
+`REFLOW_FROM` (247) pieces or more, keeping boards with no break and
+`SOLID_KEEP` (248) pieces or more. These steps have no time limit but the end
+of the job: they need about 3/4 of the beam's time, so the last round's beam
+gets half of the time left. Each
 task appends them to `slurm_<job>/task<NN>/best_dived.csv` and
 `best_solid.csv`, and keeps each round's logs, gzipped, in `round<NN>/` beside
 them. `touch slurm_<job>/STOP` (or `slurm_<job>/task<NN>/STOP`) ends the beam

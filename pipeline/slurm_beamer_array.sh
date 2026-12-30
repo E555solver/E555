@@ -22,11 +22,12 @@
 # 10 min before the job ends:
 #   1. beamer: random borders with one frame colour used up, rows 0..STOP_ROW, the
 #      first and last SIDEBURNS columns completed, the centre filled without breaks
-#      (--solid SOLID_DIVES); writes the fills with >= SOLID_MIN pieces;
+#      (--solid SOLID_DIVES), on the boards that look most fillable only
+#      (KEEP_FILLABLE); writes the fills with >= SOLID_MIN pieces;
 #   2. diver: dives and polishes every fill (5x harder for those with >= RICH_FROM
 #      pieces), then a local search on those with >= WALK_FROM edges;
 #   3. reflow: the fills with >= REFLOW_FROM pieces, and the boards step 2 kept.
-# Steps 2-3 process every fill (about 30 min per hour of beam); only the job end
+# Steps 2-3 process every fill (about 45 min per hour of beam); only the job end
 # stops them. The chain database (~8 GB, ~1 min)
 # is rebuilt in memory each round; round files stay in node-local scratch.
 #
@@ -55,6 +56,7 @@ ROUND_MIN=120       # beam time of a round; the dives, walks and reflow then tak
 TIME_LIMIT=auto     # beamer --time_limit per configuration: seconds, or auto (10 x the median)
 SIDEBURNS=3         # --sideburns K: columns 0..K-1 and 16-K..15 completed to row 15
 STOP_ROW=10         # beam rows 0..STOP_ROW
+KEEP_FILLABLE=50,30 # beamer --keep_fillable B,T: % of the stop-row boards, then of the tickets, kept; 100 = no filter
 SOLID_DIVES=500     # beamer --solid M, dives per board
 SOLID_MIN=246       # fills written: pieces with no break
 RICH_FROM=247       # fills given the heavy dive: pieces
@@ -106,9 +108,9 @@ R=$WORK/round                                       # this round's files
 ROUND=0
 while :; do
     if stop_asked; then echo "STOP file found"; break; fi
-    # the beam gets 3/5 of the time left (at most ROUND_MIN): steps 2-3 need
-    # about 1/2 of the beam time, so the last round still ends before END
-    BEAM_SEC=$(( (END - $(date +%s)) * 3 / 5 ))
+    # the beam gets 1/2 of the time left (at most ROUND_MIN): steps 2-3 need
+    # about 3/4 of the beam time, so the last round still ends before END
+    BEAM_SEC=$(( (END - $(date +%s)) / 2 ))
     if [ "$BEAM_SEC" -gt $(( ROUND_MIN * 60 )) ]; then BEAM_SEC=$(( ROUND_MIN * 60 )); fi
     if [ "$BEAM_SEC" -lt 600 ]; then break; fi      # no beam shorter than 10 minutes
     ROUND=$(( ROUND + 1 ))
@@ -123,7 +125,7 @@ while :; do
     # 1. beam: fills of the open centre with SOLID_MIN+ pieces and no break; a STOP
     #    file sends it SIGTERM, which ends it like --wall_time (fills written)
     "$WORK/bin/E555_beamer" "$SEED_FILE" --random_edges --exhaust_border_color --samples 0 \
-        --stop_row "$STOP_ROW" --sideburns "$SIDEBURNS" \
+        --stop_row "$STOP_ROW" --sideburns "$SIDEBURNS" --keep_fillable "$KEEP_FILLABLE" \
         --solid "$SOLID_DIVES" --solid_min "$SOLID_MIN" \
         --time_limit "$TIME_LIMIT" --wall_time "$BEAM_SEC" --threads "$THREADS" --rng_seed "$SEED" \
         --prefix "j${RUN}t${TASK}r$ROUND" --out_dir "$R/beam" > "$R/beamer.log" 2>&1 &
