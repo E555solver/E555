@@ -3267,7 +3267,11 @@ all-different per piece class. The objective is lexicographic by dominating
 weights: (1) total breaks, (2) the distance of each break to its nearest
 horizontal border `min(row, 15-row)`, (3) the distance along it to the nearest
 corner `min(col, 15-col)`. Worst case 7 + 7, and the four corners share the
-load.
+load. `--pull_to` moves that target: `top_centre` (row 15, columns 7-8, where a
+`--sideburns` board keeps its breaks) or `box:R0-R1,C0-C1` (rows R0..R1, columns
+C0..C1; `box:15,7-8` is `top_centre`). Then (2) and (3) measure the rows and the
+columns to that rectangle, and in `--solid` mode the hole bias measures to it, not to
+the frame (being tried).
 
 - `--side` opens bands `--band_depth` (default 4) deep: `T` (default), `B`,
   `R`, `L`; L-shapes `TR`, `TL`, `BR`, `BL`; pairs `TB`, `LR`.
@@ -3321,6 +3325,7 @@ each board by CP-SAT's deterministic time (counted work); at `--threads 1` with 
 | `--beam_diff_mode {piece,placement}` | piece | whether a rotation-only change counts as a difference |
 | `--rank1_fraction F` | 0.60 | share of the board's time reserved for rank 1 when `--top > 1` |
 | `--relax_breaks` | off | let the break count trade against a longer corner pull |
+| `--pull_to SPEC` | `corner` | where breaks (`--solid`: empty cells) go: `corner`, `top_centre` or `box:R0-R1,C0-C1` |
 | `--solid` | off | the most pieces with no break (above); score = pieces |
 | `--solid_min K` | -- | `--solid`: require at least K pieces; INFEASIBLE proves none |
 | `--halo D` | -- | `--solid`: also free D layers of placed cells around the empty ones |

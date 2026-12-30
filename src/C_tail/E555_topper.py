@@ -15,6 +15,10 @@ WHAT IT DOES
     the four corners share the load. --side then chooses WHICH border band is
     opened for mutation, so breaks stranded on the left or the bottom can be
     attacked where they are instead of being dragged across the whole board.
+    --pull_to top_centre pulls them instead to the two middle cells of the top
+    border (row 15, columns 7-8), where a beamer --sideburns board keeps its
+    breaks; --pull_to box:R0-R1,C0-C1 to any rectangle (rows first, then
+    columns; row 0 is the bottom, column 0 the left).
 
 EXAMPLE RUNS
 
@@ -237,15 +241,17 @@ for _cell in range(NUM_PIECES):
 # down to the bottom; likewise left/right. Minimizing the vertical part first
 # and the horizontal part second sends a break to the corner closest to it.
 # ---------------------------------------------------------------------------
+PULL = None     # --pull_to (row0, row1, col0, col1): measure to that rectangle instead
+
 def _v(cell):
-    """Rows between a cell and the nearest horizontal border (0..7)."""
+    """Rows between a cell and the nearest horizontal border (0..7), or the --pull_to rows."""
     r = cell // SIDE
-    return min(r, SIDE - 1 - r)
+    return max(PULL[0] - r, 0, r - PULL[1]) if PULL else min(r, SIDE - 1 - r)
 
 def _h(cell):
-    """Columns between a cell and the nearest vertical border (0..7)."""
+    """Columns between a cell and the nearest vertical border (0..7), or the --pull_to columns."""
     c = cell % SIDE
-    return min(c, SIDE - 1 - c)
+    return max(PULL[2] - c, 0, c - PULL[3]) if PULL else min(c, SIDE - 1 - c)
 
 def row_cost(a, b):
     """Combined vertical distance-to-border of two adjacent cells (0..14)."""
@@ -670,8 +676,9 @@ def solve_frontier(pos, rot, tiles, free_cells, args, verbose, pins=()):
 HOLE_SEP_WEIGHT = 8          # one hole/piece joint outweighs any border distance (0..7)
 
 def dist_to_frame(cell):
-    """Steps from a cell to the nearest frame side (0 on the frame, 7 at most)."""
-    return min(_v(cell), _h(cell))
+    """Steps from a cell to the nearest frame side (0 on the frame, 7 at most),
+    or to the nearest --pull_to cell."""
+    return _v(cell) + _h(cell) if PULL else min(_v(cell), _h(cell))
 
 def real_breaks(pos, rot, tiles):
     """Joints between two PLACED cells whose colours differ."""
@@ -1130,6 +1137,10 @@ def main():
                          "for rank 1; 0 restores equal splitting (default 0.60)")
     ap.add_argument("--relax_breaks", action="store_true",
                     help="allow break count to trade against a longer corner push")
+    ap.add_argument("--pull_to", default="corner", metavar="SPEC",
+                    help="where breaks (--solid: empty cells) are pulled: corner (the "
+                         "nearest corner, default), top_centre (row 15, columns 7-8) or "
+                         "box:R0-R1,C0-C1 (rows R0..R1, columns C0..C1; row 0 = bottom)")
 
     # --solid: the most pieces with no broken edge
     ap.add_argument("--solid", action="store_true",
@@ -1179,6 +1190,23 @@ def main():
     ap.add_argument("--verbose", action="store_true", help="Print detailed solver telemetry")
     args = ap.parse_args()
 
+    if args.pull_to != "corner":
+        global PULL, MAX_ROW_COST, MAX_COL_COST
+        spec = "box:15-15,7-8" if args.pull_to == "top_centre" else args.pull_to
+        try:
+            if not spec.startswith("box:"):
+                raise ValueError
+            rows, cols = spec[4:].split(",")
+            r0, r1 = (rows.split("-") + [rows])[:2]
+            c0, c1 = (cols.split("-") + [cols])[:2]
+            PULL = (int(r0), int(r1), int(c0), int(c1))
+        except ValueError:
+            sys.exit(f"[ERROR] --pull_to {args.pull_to}: use corner, top_centre or "
+                     "box:R0-R1,C0-C1 (e.g. box:15,7-8).")
+        if not (0 <= PULL[0] <= PULL[1] < SIDE and 0 <= PULL[2] <= PULL[3] < SIDE):
+            sys.exit(f"[ERROR] --pull_to {args.pull_to}: rows and columns must be in 0..15, low-high.")
+        MAX_ROW_COST = 2 * max(_v(c) for c in range(NUM_PIECES))
+        MAX_COL_COST = 2 * max(_h(c) for c in range(NUM_PIECES))
     band_given = args.band_depth is not None
     if args.band_depth is None:
         args.band_depth = 4
