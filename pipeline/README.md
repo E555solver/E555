@@ -805,5 +805,5 @@ gets half of the time left. Each
 task appends them to `slurm_<job>/task<NN>/best_dived.csv` and
 `best_solid.csv`, and keeps each round's logs, gzipped, in `round<NN>/` beside
 them. `touch slurm_<job>/STOP` (or `slurm_<job>/task<NN>/STOP`) ends the beam
-after its configuration in progress; the round is finished and kept, then the
-task ends (`scancel` loses the round in progress).
+within 10 seconds, dropping only the border in progress; the round's fills are
+finished and kept, then the task ends (`scancel` loses the round in progress).

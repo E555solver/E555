@@ -34,8 +34,8 @@
 # To stop early and keep the round in progress (scancel loses it):
 #   touch slurm_<job>/STOP              every task
 #   touch slurm_<job>/task<NN>/STOP     one task
-# The beam ends after its configuration in progress (checked every 10 s), steps
-# 2-3 run on its fills, and the task ends.
+# The beam ends within 10 s and keeps every fill written so far; only the border in
+# progress (a few minutes at most) is dropped. Steps 2-3 run, and the task ends.
 #
 # Output in slurm_<job>/task<NN>/:
 #   best_dived.csv   complete boards with >= SCORE_KEEP edges

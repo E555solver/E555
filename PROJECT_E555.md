@@ -1639,9 +1639,6 @@ is not known; other stop rows and band widths are not measured.
 - **With `--exhaust_inner_color`**: pick the filter alone. Using a colour up
   raises the same score, and adding it gained nothing (10 borders, >= 462 an
   hour against neither: `30,30` x1.75, with `auto1` x1.56, with `auto2` x1.66).
-- **Runs shorter than a few configurations**: leave T at 100. Below it, a
-  configuration stopped in its search (`--wall_time`, SIGTERM) writes nothing,
-  as its tickets are ranked at its end.
 
 It needs `--sideburns`, and T needs `--solid`; it is refused with
 `--sideburns_top`, `--incomplete_top` and `--emit_hinges`. `[sum]
