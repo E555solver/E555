@@ -1625,10 +1625,11 @@ is not known; other stop rows and band widths are not measured.
 
 - **A loop that keeps drawing new borders until the time is up** (`--samples 0`,
   the Slurm array): yes, `30,30`. The good boards lost on one border are more
-  than made up on the next ones. Give the finish more time too: `30,30` makes
-  fills so much faster that finishing them all takes about 0.85 of the beam time
-  (0.5 without the filter). Held to 1/4, most of the gain is lost (x1.25 on
-  >= 462, best fills first).
+  than made up on the next ones. Finish every fill, as the Slurm array does:
+  `30,30` makes them so much faster that this took about 0.85 of the beam time
+  here (0.5 without the filter), so the last round's beam should get about half
+  of the time left. A finish held to 1/4 of the beam time loses most of the gain
+  (x1.25 on >= 462, best fills first).
 - **A few borders, with time to spare for each**: bare (`50,30`), or gentler.
 - **A fixed set of borders searched to the end**, where every good board counts
   more than the time: leave it off, there it only saves time and loses boards.
