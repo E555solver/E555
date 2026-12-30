@@ -9,7 +9,7 @@ Eternity II is a 16x16 edge-matching puzzle with 256 square pieces. A board is
 legal when every one of the 480 interior junctions joins two equal colours and
 every outward face carries the frame colour. No complete solution is published;
 the best public boards match 470 of 480 junctions. The best board in this
-repository is `data/best_465.csv` (465/480).
+repository is `data/best_466.csv` (466/480).
 
 **Colours** (`data/seed_Edge5.txt`, one piece per line, `top right bottom left`):
 
