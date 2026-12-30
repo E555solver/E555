@@ -23,9 +23,8 @@
 #   1. beamer: random borders with one frame colour used up, rows 0..STOP_ROW, the
 #      first and last SIDEBURNS columns completed, the centre filled without breaks
 #      (--solid SOLID_DIVES); writes the fills with >= SOLID_MIN pieces;
-#   2. diver: dives and polishes every fill (those with >= RICH_FROM pieces, 13x
-#      richer in elites, with 5x the dives and polish), then a local search on
-#      those with >= WALK_FROM edges;
+#   2. diver: dives and polishes every fill (5x harder for those with >= RICH_FROM
+#      pieces), then a local search on those with >= WALK_FROM edges;
 #   3. reflow: the fills with >= REFLOW_FROM pieces, and the boards step 2 kept.
 # Steps 2-3 process every fill (about 30 min per hour of beam); only the job end
 # stops them. The chain database (~8 GB, ~1 min)

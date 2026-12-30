@@ -31,7 +31,7 @@ far faster than it minimises:
               proof.
 
 Output rows: id, score, body_breaks, cells, region_breaks, lb, status, ceiling, seconds
-(region_breaks is -1 on a partial).  Needs ortools.  Measured: see REPORT.md.
+(region_breaks is -1 on a partial).  Needs ortools.
 """
 import argparse
 import collections
