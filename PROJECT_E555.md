@@ -1463,7 +1463,28 @@ row  0   l  l  l  l  c  c  c  c  c  c  c  c  l  l  l  l        corners and frame
   time); a board under it is dropped before the near-twin table. The tickets
   are ranked together once the configuration's search ends, so neither depends
   on the thread count. Not with `--sideburns_top`, `--incomplete_top` or
-  `--emit_hinges`; T needs `--solid`.
+  `--emit_hinges`; T needs `--solid`. Measured on 26 borders over 12 bottoms
+  (`--stop_row 10 --sideburns 3 --solid 500 --solid_min 246`; every fill then
+  dived, walked and, from 247 pieces, reflowed; 95% ranges over bottoms and
+  borders):
+
+  | | off | `50,30` | `30,30` |
+  |---|---|---|---|
+  | beam time per border | 274 s | 121 s | 89 s |
+  | 246+ / 247+ fills kept | 100% | 58% / 76% | 50% / 67% |
+  | boards >= 462 / >= 463 / >= 464 | 1351 / 106 / 8 | 1090 / 89 / 8 | 998 / 79 / 7 |
+  | >= 462 an hour, beam + finish | 453 | 724, x1.60 [1.52-1.67] | 836, x1.84 [1.74-1.94] |
+  | >= 463 an hour, beam + finish | 36 | 59, x1.66 [1.40-1.88] | 66, x1.86 [1.51-2.26] |
+
+  Both won on all 26 borders. A finish held to 1/4 of the beam time leaves most
+  of the gain unused (`30,30`: x1.25 on >= 462, best fills first), since it is
+  the finish that then runs short: `30,30` needs about 0.85 of the beam time
+  to finish every fill, off 0.5. `20,20` was no better than `30,30` beyond the
+  noise (8 bottoms). No arm made a 465 or a 249, so the effect on those is not
+  known. `--exhaust_inner_color` adds nothing on top (10 borders, >= 462 an
+  hour against off: `30,30` x1.75, with `auto1` x1.56, with `auto2` x1.66). With
+  T below 100 a configuration stopped in its search (`--wall_time`, SIGTERM)
+  writes nothing, as its tickets are ranked at its end.
 - **Upper windows** are filled row by row, each row from the centre outward.
   A memo cuts a row whose tops could not be filled up to row 15 (or T) even
   if pieces could repeat; the same test, on the whole pool, drops a board
