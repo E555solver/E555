@@ -525,7 +525,9 @@ per-parent cap doubles there.
    A record and the best child kept; while it is below capacity every completion
    is kept, since selection would discard nothing anyway.
    **`--bc_window_accept F`** (default 0.9) keeps that best child with probability
-   F and the window's second best otherwise, for variety between runs.
+   F and the window's second best otherwise, for variety between runs. The row
+   that makes the backtracker's roots (`--backtrack_row`, 5.9) always keeps the
+   best: no later beam row selects after it, so only a better root is lost.
 2. **Score** (5.5), after the feasibility test (5.6).
 3. **Select.** Children are deduplicated by a 64-bit frontier signature (a hash
    of the used-piece set, the exposed tops and the clue orientation, which
@@ -2219,7 +2221,7 @@ same stop-row boards or roots they write the same file at any thread count.
 | `--parent_cap N` | 4 (16 with `--blackwood`) | children per parent in the score band; 0 = uncapped |
 | `--pool_factor N` | 150 | candidate pool, x beam width; at least min(8, N) children per parent |
 | `--bc_window nB,nC` | 8,8 | B/C completions scored per A record while the beam is full; each 1..128 |
-| `--bc_window_accept F` | 0.9 | probability of keeping the window's best child, else its second best |
+| `--bc_window_accept F` | 0.9 | probability of keeping the window's best child, else its second best; the row that makes the backtracker's roots always keeps the best (5.4) |
 | `--top_bottoms N`, `--top_columns N` | 10, 5 | bottoms per border row, columns per bottom; < 1 = all |
 | `--tau_bottoms T`, `--tau_columns T` | 0 | ranking temperatures |
 | `--bail_columns N` | 0 | abandon a bottom after N barren columns |

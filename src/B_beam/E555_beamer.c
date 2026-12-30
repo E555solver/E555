@@ -3277,11 +3277,14 @@ static void try_A(Expand *e, BeamCtx *ctx, uint32_t j, Scratch *sc) {
     RowChoice best_mv; float best_score = 0.0f; uint64_t best_sig = 0;
     uint8_t best_flags = 0;
     bool have_best = false;
-    /* The runner-up, for --bc_window_accept F < 1. */
+    /* The runner-up, for --bc_window_accept F < 1. Not on the backtracker's root
+       row: its variety pays only while later beam rows still select, and every
+       root goes straight to the exhaustive search. */
     RowChoice sec_mv = {0}; float sec_score = 0.0f; uint64_t sec_sig = 0;
     uint8_t sec_flags = 0;
     bool have_sec = false;
-    const bool track_sec = window && g_bc_accept < 1.0;
+    const bool track_sec = window && g_bc_accept < 1.0
+                        && !(g_backtrack_row && (uint32_t)e->row == g_backtrack_row);
     uint32_t nb_done = 0;
     /* The retry budget has to grow with the window, or the window cannot fill.
        b_left is spent on every conflict-free B chain, while nb_done counts only a
@@ -9273,7 +9276,8 @@ static void usage(const char *a0) {
 "  --bc_window nB,nC      while the beam is full: score up to nB B chains x nC C\n"
 "                         chains per segment-A record and keep the best (default 8,8)\n"
 "  --bc_window_accept F   keep the window's best child with probability F, else the\n"
-"                         second best (default 0.9)\n"
+"                         second best (default 0.9); the row that makes the\n"
+"                         backtracker's roots always keeps the best\n"
 
 "\n"
 "Sweep control:\n"
@@ -10693,8 +10697,10 @@ int main(int argc, char *argv[]) {
         printf("\n========== random borders ==========\n");
         size_t run_b = (g_samples == 0) ? SIZE_MAX : g_samples;
         size_t run_l = g_top_columns  >= 1 ? (size_t)g_top_columns : 1;
-        printf("[sweep] random mode: %zu bottoms x %zu lefts (best of %d samples each)\n",
-               run_b, run_l, RANDOM_SIDE_SAMPLES); fflush(stdout);
+        char nb[24] = "unlimited";
+        if (g_samples) snprintf(nb, sizeof nb, "%zu", run_b);
+        printf("[sweep] random mode: %s bottoms x %zu lefts (best of %d samples each)\n",
+               nb, run_l, RANDOM_SIDE_SAMPLES); fflush(stdout);
 
         finalize_fixed_corners();          /* validate/resolve any pinned corners */
         htable_init();
