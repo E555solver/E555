@@ -2,7 +2,7 @@
 #SBATCH --job-name=E555
 #SBATCH --array=0-24
 #SBATCH --ntasks=1 --cpus-per-task=4 --hint=nomultithread
-#SBATCH --mem=16G
+#SBATCH --mem=20G
 #SBATCH --time=48:00:00
 #SBATCH --output=logs/%x_%A_%a.out
 ##SBATCH --partition=...  --account=...
