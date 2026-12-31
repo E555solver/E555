@@ -56,7 +56,7 @@ REPO=..             # the E555 checkout, relative to the submit folder
 THREADS=${SLURM_CPUS_PER_TASK:-4}   # threads per task; under sbatch set --cpus-per-task
 TOTAL_TIME=48:00:00 # run length (H:MM:SS) when not an sbatch array task; under sbatch: --time
 ROUND_MIN=120       # beam time of a round; steps 2-5 then take all its fills
-TIME_LIMIT=auto     # beamer --time_limit per configuration: seconds, or auto (10 x the median)
+TIME_LIMIT=auto     # beamer --time_limit per configuration: seconds, or auto (3 x the median)
 SIDEBURNS=3         # --sideburns K: columns 0..K-1 and 16-K..15 completed to row 15
 STOP_ROW=10         # beam rows 0..STOP_ROW
 KEEP_FILLABLE=50,30 # beamer --keep_fillable B,T: % of the stop-row boards, then of the tickets, kept; 100 = no filter

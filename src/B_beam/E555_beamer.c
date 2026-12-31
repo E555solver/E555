@@ -137,13 +137,14 @@ static uint64_t g_master_seed = 0;
 /* Measured defaults (PROJECT_E555.md 5.13). The backtracker's, its factor and
    min_col and the centre clue are applied in main after the parse, where their
    flags are not given. */
-#define DEF_WIDTH     3000
+#define DEF_WIDTH     2000
 #define DEF_STOP_ROW  10
 #define DEF_BT_ROW    6        /* --backtrack_row, when --stop_row is above it */
-#define DEF_BT_FACTOR 10       /* --backtrack_row_factor, with the backtracker */
+#define DEF_BT_FACTOR 5        /* --backtrack_row_factor, with the backtracker */
 #define DEF_MIN_COL   3        /* --backtrack_min_col, with the column extension */
 #define DEF_LAMBDA_J  3.0
 #define DEF_LAMBDA_M  2.0
+#define DEF_TIME_K    3.0      /* --time_limit auto: K */
 #define DEF_EMIT_DIVE 450      /* --emit_score with --end_dive; 0 without */
 static uint32_t g_beam_width      = DEF_WIDTH;
 static uint32_t g_stop_row        = DEF_STOP_ROW;
@@ -389,7 +390,7 @@ static uint32_t g_samples          = 1;   /* --samples: random borders to try un
                                               0 = uncapped, run until --wall_time/--max_emitted stops you */
 static double   g_config_time_sec  = 600.0;
 static bool     g_time_auto        = false; /* --time_limit auto[,K]: the cap learns (ac_*) */
-static double   g_time_K           = 10.0;
+static double   g_time_K           = DEF_TIME_K;
 static double   g_cfg_cap          = 0.0;   /* the cap the current configuration got */
 static bool     g_cfg_reached      = false; /* it reached the backtrack (or stop) row */
 static bool     g_cfg_capped       = false; /* the cap (not --wall_time) stopped it */
@@ -9134,14 +9135,14 @@ static void usage(const char *a0) {
 "                         the 4th\n"
 "\n"
 "Beam and search:\n"
-"  --beam_width K         boards kept per row (default 3000)\n"
+"  --beam_width K         boards kept per row (default 2000)\n"
 "  --stop_row R           last row filled, 1..13 (default 10)\n"
 "  --backtrack_row N      beam to row N, then search each root exhaustively, cell by\n"
 "                         cell, to the stop row; every stop-row board is kept (default\n"
 "                         6 when the stop row is above it; 0 = off)\n"
 "  --backtrack_row_factor M\n"
 "                         roots = the best M x width boards of row N; 0 = every\n"
-"                         candidate, raw (default 10)\n"
+"                         candidate, raw (default 5)\n"
 "  --root_with_Maha       rank those roots with the Mahalanobis correction too\n"
 "                         (default: closure and lookahead only)\n"
 "  --extend_nodes N       with --backtrack_row: extend each stop-row board column by\n"
@@ -9302,7 +9303,7 @@ static void usage(const char *a0) {
 "                         (default 0 = never)\n"
 "  --time_limit T         per-configuration time budget (default 600); T is seconds,\n"
 "                         or a number with s, m, h or d: 90, 90s, 1.5m, 2h, 1d;\n"
-"                         auto[,K]: K (10) x the running median search, learned\n"
+"                         auto[,K]: K (3) x the running median search, learned\n"
 "                         by the run (dive batches: per board)\n"
 "  --wall_time T          total time budget, as --time_limit (default 0 = unlimited)\n"
 "  --max_emitted N        stop after N written boards (the configuration in flight\n"
@@ -9415,7 +9416,7 @@ static void print_cmd(const char *a0, const char *seed_path, const char *csv_pat
     if (g_end_dive && g_corners_on && !g_solid) printf(" --corner_seeds %d", g_corner_seeds);
     /* budget */
     if (!g_time_auto)               printf(" --time_limit %g", g_config_time_sec);
-    else if (g_time_K == 10.0)      printf(" --time_limit auto");
+    else if (g_time_K == DEF_TIME_K) printf(" --time_limit auto");
     else                            printf(" --time_limit auto,%g", g_time_K);
     printf(" --wall_time %g --max_emitted %" PRIu64, g_max_wall_sec, g_max_partials);
     if (g_incomplete_top) printf(" --max_partials %" PRIu64, g_partial_cap);

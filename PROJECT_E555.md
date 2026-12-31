@@ -87,7 +87,7 @@ survivors. Stage C spends real time on few boards.
 ### 3.1 Recommended workflow
 
 **The beamer's defaults** (2026-12-26) are the setting measured in §5.13:
-the centre clue, width 3000, the beam to row 6, exhaustive to row 10, the
+the centre clue, width 2000, the beam to row 6, exhaustive to row 10, the
 column extension. With `--solid --end_dive` a run writes only boards whose
 fill reaches 245 solid pieces, dived and walked:
 
@@ -1657,8 +1657,8 @@ searches the best 30% of the boards of one run (`--solid 500`, 4 threads):
 | `--center_block 6`, 17 borders | 8,585 | 67% | 67% |
 
 The 8 was fitted on the extension's run (6 to 12 do about as well). On 20 new
-borders over 4 bottoms, the default chain (`--solid 500 --end_dive`, rows at
-460+ edges, 95% ranges over borders):
+borders over 4 bottoms, the default chain (`--solid 500 --end_dive`, width 3000,
+factor 10; rows at 460+ edges, 95% ranges over borders):
 
 | | off | `100,30` | `50,50` |
 |---|---|---|---|
@@ -1795,13 +1795,14 @@ acts only under `--backtrack_unlock_right`, on the extended board (5.9).
 
 **`--time_limit auto[,K]`** learns the limit from the run, so one setting fits
 any thread count, CPU or settings.
-- **Rule.** A configuration's beam and search get K (default 10) times an upper
+- **Rule.** A configuration's beam and search get K (default 3) times an upper
   97.5% confidence bound of the median search: among the n sorted times, the
   u-th, u = ⌈n/2 + 0.98√n⌉. That rank is high while n is small (the maximum at
   n = 6) and nears the median as n grows. Configuration times are heavy-tailed,
   so no mean or deviation is used.
 - **Start.** 600 s, or a tenth of `--wall_time` if more, for the first 6
   searches. It stays a ceiling unless K times the median exceeds it.
+  The limit is never under 10 s, so short searches are never cut.
 - **Samples.** The last 256 configurations that reached the search (beam
   deaths excluded). A cut one counts at its limit, so the limit cannot spiral
   down.
@@ -1952,6 +1953,12 @@ below predate that. Over 2 M roots in one-hour rounds of that setting with
 `--frac_rand 0.10`, roots descended from a random pick gave 1.4 to 1.9 solid
 fills per 100 against 4.75 for the rest, while those descended from a
 `--bc_window_accept` runner-up gave 5.0.
+
+Since 2026-12-31 the defaults are `--beam_width 2000`, `--backtrack_row_factor 5`
+and K = 3 for `--time_limit auto` (it was 10, which hardly ever cut). They spend
+less time on each border and so reach more of them. No run here compares the new
+trio with the old; in the table below width 1500 and factor 8 did as well as the
+base, within the noise.
 
 **The defaults: solid search, then dives** (2026-12-26). The beamer's defaults
 were the setting below: `--clue_center`, width 3000, the beam to row 6
@@ -2222,10 +2229,10 @@ same stop-row boards or roots they write the same file at any thread count.
 | `--exhaust_check ROW:TOL,ROW:fK,...` or `none` | S-1:6,S:4N (auto1: 8:10,S:4; auto2: 8:14,S:13; `--blackwood`: a ramp, 5.9) | up to 16 entries; below the stop row `ROW:TOL` bounds the worse marked colour's residual, `ROW:fK` the marked faces left; `S:k` lets k marked faces stay at the stop row (`S:0` exact). Given, it replaces every default: rows not listed, the stop row too, get no check. `--verbose` prints the share cut and both measures' percentiles by row |
 | `--blackwood` | off | Blackwood preset (5.9): marks c14 c22, a ramp of faces-left checks (S = 10: `2:f66,3:f49,4:f36,5:f26,6:f18,7:f14,8:f13,9:f11,10:7`); sets `--exhaust_border_color --stop_row 10 --backtrack_min_col 3 --no_top_dedup --end_dive 5000 --end_polish 6000 --parent_cap 16` unless given |
 | `--incomplete_top` | off | also write stop-row boards with two of the three segments (`_partial.csv`) or segment B alone (`_partial_B.csv`); with `--backtrack_row`, stop rows with exactly one break in columns K+1..15 instead (`_partial.csv`, dived as their own batch under `--end_dive`; 5.9), and their extension past column K searched again with one break, every board's under `--end_dive` (5.10); under `--backtrack_unlock_right`, the break anywhere on columns 1..W and the layered extension's second pass (5.9, 5.10); under `--sideburns` or `--center_block`, break-free stop-row boards whose top is filled only in part instead (5.10); not unlocked without `--backtrack_row` |
-| `--beam_width K` | 3000 | boards per row |
+| `--beam_width K` | 2000 | boards per row |
 | `--stop_row R` | 10 | last row filled, 1..13 |
 | `--backtrack_row N` | 6 if the stop row is above it; 0 = off | exhaustive search from row N (5.9) |
-| `--backtrack_row_factor M` | 10 with the backtracker | roots = best M x width boards of row N; 0 = every candidate, raw (5.9) |
+| `--backtrack_row_factor M` | 5 with the backtracker | roots = best M x width boards of row N; 0 = every candidate, raw (5.9) |
 | `--root_with_Maha` | off | rank those roots with the Mahalanobis correction too; by default lookahead and closure only (5.9) |
 | `--extend_nodes N` | 100000 | extension budget per board, column-major or layered; 0 = off; < 0 = no limit (5.10) |
 | `--cap_top [N]` | 1 | the extension places the top-left border: every row-14 cell it fills is closed above; 0 = off (5.10) |
@@ -2260,7 +2267,7 @@ same stop-row boards or roots they write the same file at any thread count.
 | `--top_bottoms N`, `--top_columns N` | 10, 5 | bottoms per border row, columns per bottom; < 1 = all |
 | `--tau_bottoms T`, `--tau_columns T` | 0 | ranking temperatures |
 | `--bail_columns N` | 0 | abandon a bottom after N barren columns |
-| `--time_limit T` | 600 | per configuration: the beam and the search, then each `--end_dive` batch again (5.11); T in seconds, or a number with `s`, `m`, `h` or `d` (`90`, `1.5m`, `2h`); `auto[,K]`: K (10) times the running median search, dive batches per board (5.11) |
+| `--time_limit T` | 600 | per configuration: the beam and the search, then each `--end_dive` batch again (5.11); T in seconds, or a number with `s`, `m`, `h` or `d` (`90`, `1.5m`, `2h`); `auto[,K]`: K (3) times the running median search, dive batches per board (5.11) |
 | `--wall_time T` | 0 | total budget, as `--time_limit` (`3600`, `60m` and `1h` are the same); SIGINT/SIGTERM also stop cleanly (current configuration, summary), a second signal kills |
 | `--max_emitted N` | 2000000 | stop after N boards written (with `--end_dive`: dived boards written; the configuration in flight finishes); partials included only under `--max_partials 0`; 0 = no cap. The default keeps an unbounded run from filling the disk (~2.1 KB a board) |
 | `--max_partials N` | 2000000 with `--incomplete_top` | write at most N partials, then drop them and stop searching for one-break rows; `--max_emitted` then counts perfect boards only. Under `--end_dive` the first N one-break boards are dived (5.9). 0 = no cap of their own |

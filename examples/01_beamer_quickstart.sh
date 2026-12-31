@@ -19,7 +19,7 @@ REPO=$(cd "$(dirname "$0")/.." && pwd)  # E555 checkout. Set this if you copied
 SEED=data/seed_Edge5.txt                # paths below are relative to REPO
 OUT_DIR=beam_out
 THREADS=8
-BEAM_WIDTH=50000        # boards kept per row; the tool's own default is 3000
+BEAM_WIDTH=50000        # boards kept per row; the tool's own default is 2000
 STOP_ROW=10             # last row filled. Higher = harder = slower
 MAX_WALL=0              # seconds for the whole run, 0 = unlimited
 DB_FILE=                # cache the 6.4 GB chain database here (~6.5 GB on
