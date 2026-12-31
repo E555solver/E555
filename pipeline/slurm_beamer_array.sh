@@ -26,8 +26,9 @@
 #      (KEEP_FILLABLE); writes the fills with >= SOLID_MIN pieces;
 #   2. diver: dives and polishes every fill (5x harder for those with >= RICH_FROM
 #      pieces), then a local search on those with >= WALK_FROM edges;
-#   3. reflow: the fills with >= REFLOW_FROM pieces, and the boards step 2 kept.
-# Steps 2-3 process every fill (about 45 min per hour of beam); only the job end
+#   3. reflow: the fills with >= REFLOW_FROM pieces, and the boards step 2 kept;
+#   4. diver again: the heavy dive and the local search on what the reflow kept.
+# Steps 2-4 process every fill (about 45 min per hour of beam); only the job end
 # stops them. The chain database (~8 GB, ~1 min)
 # is rebuilt in memory each round; round files stay in node-local scratch.
 #
@@ -35,7 +36,7 @@
 #   touch slurm_<job>/STOP              every task
 #   touch slurm_<job>/task<NN>/STOP     one task
 # The beam ends within 10 s and keeps every fill written so far; only the border in
-# progress (a few minutes at most) is dropped. Steps 2-3 run, and the task ends.
+# progress (a few minutes at most) is dropped. Steps 2-4 run, and the task ends.
 #
 # Output in slurm_<job>/task<NN>/:
 #   best_dived.csv   complete boards with >= SCORE_KEEP edges
@@ -65,6 +66,10 @@ SCORE_KEEP=463      # complete boards kept: edges after the local search
 REFLOW_FROM=247     # fills reflowed: pieces
 SOLID_KEEP=248      # boards with no break kept: pieces after the reflow
 MODULES=            # e.g. "gcc/12 python/3.11", loaded with `module load` first
+# To try: add `--BL 3 --BR 2` to the beamer call in step 1. Pinning corner 3 at the
+# bottom left and corner 2 at the bottom right gave 14.2 boards >= 464 per 100 border
+# configurations, against 10.4 with random corners (32,400 configurations). These also
+# take longer, so the gain per hour is smaller and not settled yet.
 # --------------------------------------------------------------------------------
 for arg in "$@"; do
     case "$arg" in
@@ -108,7 +113,7 @@ R=$WORK/round                                       # this round's files
 ROUND=0
 while :; do
     if stop_asked; then echo "STOP file found"; break; fi
-    # the beam gets 1/2 of the time left (at most ROUND_MIN): steps 2-3 need
+    # the beam gets 1/2 of the time left (at most ROUND_MIN): steps 2-4 need
     # about 3/4 of the beam time, so the last round still ends before END
     BEAM_SEC=$(( (END - $(date +%s)) / 2 ))
     if [ "$BEAM_SEC" -gt $(( ROUND_MIN * 60 )) ]; then BEAM_SEC=$(( ROUND_MIN * 60 )); fi
@@ -169,17 +174,31 @@ while :; do
         --threads "$THREADS" --rng_seed "$SEED" --print_cmd > "$R/reflow.log" 2>&1 \
         || { tail -n 30 "$R/reflow.log"; exit 1; }
 
-    # 4. append what was kept to the task's two files
-    cat "$R/walked.csv" >> "$OUT/best_dived.csv"
+    # 4. dive and walk the boards the reflow kept, as step 2 does the rich fills; keep
+    #    SCORE_KEEP+ edges, without the boards step 2 has already found
+    "$WORK/bin/E555_diver" "$SEED_FILE" "$R/reflowed.csv" "$R/dived_solid.csv" \
+        --solid 2000 --end_dive 10000 --end_polish 50000 --polish_top 8 --emit_score "$WALK_FROM" \
+        --threads "$THREADS" --print_cmd --wall_time "$(left 0)" > "$R/dive_solid.log" 2>&1 \
+        || { tail -n 30 "$R/dive_solid.log"; exit 1; }
+    "$WORK/bin/E555_diver" "$SEED_FILE" "$R/dived_solid.csv" "$R/walked_solid.csv" \
+        --local_search all --end_polish 20000 --emit_score "$SCORE_KEEP" \
+        --threads "$THREADS" --print_cmd --wall_time "$(left 0)" > "$R/walk_solid.log" 2>&1 \
+        || { tail -n 30 "$R/walk_solid.log"; exit 1; }
+    awk -F, '{ k = $0; sub(/^[^,]*,[^,]*,/, "", k) } !(k in seen) { seen[k]; if (FILENAME != ARGV[1]) print }' \
+        "$R/walked.csv" "$R/walked_solid.csv" > "$R/walked_new.csv"
+
+    # 5. append what was kept to the task's two files
+    cat "$R/walked.csv" "$R/walked_new.csv" >> "$OUT/best_dived.csv"
     cat "$R/reflowed.csv" >> "$OUT/best_solid.csv"
     grep -h '^\[cmd\]\|^\[sum\]' "$R"/beamer.log "$R"/dive_rich.log "$R"/dive.log "$R"/walk.log \
-        "$R"/reflow.log \
+        "$R"/reflow.log "$R"/dive_solid.log "$R"/walk_solid.log \
         >> "$OUT/log.txt" || true
-    echo "round $ROUND ($BEAM_SEC s of beam, $(( $(date +%s) - P0 )) s of steps 2-3, ended" \
+    echo "round $ROUND ($BEAM_SEC s of beam, $(( $(date +%s) - P0 )) s of steps 2-4, ended" \
          "$(date '+%F %T')): $(wc -l < "$FILLS") fills ($(wc -l < "$R/rich.csv") rich)," \
-         "$(wc -l < "$R/walked.csv") boards >= $SCORE_KEEP, $(wc -l < "$R/reflowed.csv") solid >= $SOLID_KEEP"
+         "$(cat "$R/walked.csv" "$R/walked_new.csv" | wc -l) boards >= $SCORE_KEEP ($(wc -l < "$R/walked_new.csv") from step 4)," \
+         "$(wc -l < "$R/reflowed.csv") solid >= $SOLID_KEEP"
 
-    # 5. keep the round's logs, gzipped
+    # 6. keep the round's logs, gzipped
     RD=$OUT/round$(printf %02d "$ROUND")
     mkdir -p "$RD"
     gzip "$R"/*.log
