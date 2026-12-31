@@ -274,8 +274,9 @@ static bool     g_solid_min_set  = false;
 static int      g_solid_wall     = 3;     /* --solid_wall_holes N: --sideburns tickets with >= N forced holes are cut */
 static bool     g_solid_wall_set = false;
 static uint64_t g_solid_queued   = 0;     /* boards queued into this configuration's solid batch */
-/* --keep_fillable [B[,T]]: with --sideburns, keep the best B% of a configuration's
-   stop-row boards and the best T% of its tickets, by matching count (mt_score).
+/* --keep_fillable [B[,T]]: keep the best B% of a configuration's stop-row boards
+   and the best T% of what the extension, --sideburns or --center_block makes of
+   them (tickets), by matching count (mt_score).
    100 = all of them, no count taken: the filter is off unless asked for. */
 #define MT_B_DEFAULT 50                   /* a bare --keep_fillable */
 #define MT_T_DEFAULT 30
@@ -6683,9 +6684,13 @@ done:
    A ticket adds two terms, each weighted by its fit to which tickets reach 246
    pieces: MT_CORNER ln(n + 0.3) per open inner cell with two or more known
    sides, n the pieces left that fit it, and MT_FRAME ln n! per frame colour, n
-   the joints of that colour the open run of row 15 can hold. */
+   the joints of that colour the open run of row 15 can hold. The column-major
+   extension leaves holes of different sizes, and a bigger hole counts more ways
+   whatever its colours: each open cell then costs MT_CELL (fitted; 6 to 12 do
+   about as well), or T would keep the boards that got the least far. */
 #define MT_CORNER 1.25
 #define MT_FRAME  1.4
+#define MT_CELL   8.0
 #define MT_BIN    64                      /* histogram bins per unit of the count */
 #define MT_BINS   (1024 * MT_BIN)
 #define MT_STRIDE 4                       /* the probe searches every MT_STRIDE-th root */
@@ -6727,9 +6732,11 @@ static double mt_score(const uint16_t pid[NUM_PIECES], const uint8_t rot[NUM_PIE
         }
     }
     double corners = 0.0;
+    int open = 0;
     static const int step[4] = { PUZZLE_SIDE, 1, -PUZZLE_SIDE, -1 };
     for (int x = ((int)g_stop_row + 1) * PUZZLE_SIDE; x < NUM_PIECES; x++) {
         if (pid[x] != DV_EMPTY) continue;
+        open++;
         const int r = x / PUZZLE_SIDE, c = x % PUZZLE_SIDE;
         const bool on[4] = { r < PUZZLE_SIDE - 1, c < PUZZLE_SIDE - 1, true, c > 0 };
         const bool inner = on[0] && on[1] && on[3];
@@ -6754,6 +6761,7 @@ static double mt_score(const uint16_t pid[NUM_PIECES], const uint8_t rot[NUM_PIE
         if (color_is_inner(c)) s += g_mt_lf[R[c]] - g_mt_lf[R[c] > W[c] ? (R[c] - (W[c] > 0 ? W[c] : 0)) / 2 : 0];
         else if (ticket)       s += MT_FRAME * g_mt_lf[cw[c] < ccw[c] ? cw[c] : ccw[c]];
     }
+    if (ticket && !alt_ext()) s -= MT_CELL * open;
     return s + MT_CORNER * corners;
 }
 
@@ -6782,8 +6790,9 @@ static int mt_cutoff(int nt) {
     return 0;
 }
 
-/* --keep_fillable T: the configuration's tickets, as dive slots, until solid_config
-   ranks them and queues the best T% in their own order. */
+/* --keep_fillable T: the configuration's tickets (or extended boards, or
+   centre blocks), as dive slots, until solid_config ranks them and queues the
+   best T% in their own order. */
 static char  *g_mt_q = NULL;
 static size_t g_mt_qn = 0, g_mt_qcap = 0;
 
@@ -8549,8 +8558,9 @@ static void print_summary(double wall_total, double init_s, double sweep_s) {
                        g_mt_boards ? 100.0 * (double)(g_mt_boards - g_mt_dropped) / (double)g_mt_boards : 0.0,
                        g_mt_probe_t);
             if (g_mt_T < 100)
-                printf("%s %" PRIu64 " of %" PRIu64 " tickets solid-searched", g_mt_B < 100 ? ";" : "",
-                       g_mt_searched, g_mt_tickets);
+                printf("%s %" PRIu64 " of %" PRIu64 " %s solid-searched", g_mt_B < 100 ? ";" : "",
+                       g_mt_searched, g_mt_tickets,
+                       g_sb_K ? "tickets" : g_cb_C ? "blocks" : "extended boards");
             printf("\n");
         }
         if (g_cb_C) {
@@ -9152,12 +9162,13 @@ static void usage(const char *a0) {
 "                         open, their pieces free, for the dives; with\n"
 "                         --incomplete_top the tickets go to row 15 and T (default\n"
 "                         14) is the partials' row\n"
-"  --keep_fillable [B[,T]] with --sideburns: keep only the boards whose open hole\n"
-"                         looks most fillable, by how many ways its colours can still\n"
-"                         be matched: the best B%% of each configuration's stop-row\n"
-"                         boards get their bands, the best T%% of its tickets the\n"
-"                         solid search. Bare = 50,30; B alone = every ticket; 100 =\n"
-"                         keep all (default: off)\n"
+"  --keep_fillable [B[,T]] keep only the backtracker's boards whose open hole looks\n"
+"                         most fillable, by how many ways its colours can still be\n"
+"                         matched: the best B%% of each configuration's stop-row\n"
+"                         boards get their extension, --sideburns bands or\n"
+"                         --center_block, the best T%% of the boards that makes the\n"
+"                         solid search. Bare = 50,30; B alone = search them all; 100 =\n"
+"                         keep all (default: off). Not with --incomplete_top\n"
 "  --center_block C[,R]   instead of the extension: fill the C centre columns\n"
 "                         (8-ceil(C/2)..7+floor(C/2), C = 2..14) of every stop-row\n"
 "                         board up to row 15, row by row; every distinct complete\n"
@@ -9369,9 +9380,9 @@ static void print_cmd(const char *a0, const char *seed_path, const char *csv_pat
     if (g_sb_K) {
         printf(" --sideburns %d,%d", g_sb_K, g_sb_F);
         if (g_sb_T < PUZZLE_SIDE - 1) printf(" --sideburns_top %d", g_sb_T);
-        if (g_mt_set) printf(" --keep_fillable %d,%d", g_mt_B, g_mt_T);
     }
     if (g_cb_C)          printf(" --center_block %d,%d", g_cb_C, g_cb_R);
+    if (g_mt_set)        printf(" --keep_fillable %d,%d", g_mt_B, g_mt_T);
     if (g_unlock_right)  printf(" --backtrack_unlock_right %u,%u", g_unlock_right, g_unlock_row);
     if (g_incomplete_top) printf(" --incomplete_top");
     if (g_hinges)        printf(" --emit_hinges %u", g_hinges);
@@ -10225,9 +10236,11 @@ int main(int argc, char *argv[]) {
     if (g_solid_wall_set && (!g_solid || !g_sb_K))
         fatal("--solid_wall_holes cuts --sideburns tickets before --solid: add --sideburns K and --solid");
     if (g_mt_set) {
-        if (!g_sb_K) fatal("--keep_fillable ranks the boards and tickets of --sideburns: add --sideburns K");
-        if (g_sb_T < PUZZLE_SIDE - 1)
-            fatal("--keep_fillable compares bands filled to row 15: drop --sideburns_top and --incomplete_top");
+        if (!g_backtrack_row) fatal("--keep_fillable ranks the backtracker's stop-row boards: add --backtrack_row N");
+        if (g_unlock_right)
+            fatal("--keep_fillable compares whole stop rows, which --backtrack_unlock_right does not fill: drop one of the two");
+        if (g_incomplete_top) fatal("--keep_fillable does not rank the partials of --incomplete_top: drop one of the two");
+        if (g_sb_T < PUZZLE_SIDE - 1) fatal("--keep_fillable compares bands filled to row 15: drop --sideburns_top");
         if (g_hinges) fatal("--emit_hinges counts every row the search accepts: not with --keep_fillable");
         if (g_mt_T < 100 && !g_solid)
             fatal("--keep_fillable's second number (bare: 30) picks the tickets --solid searches: add --solid, or give the first alone");
@@ -10394,10 +10407,6 @@ int main(int argc, char *argv[]) {
                                   "tickets to row --sideburns_top to the partials)"
                : g_sb_T < PUZZLE_SIDE - 1 ? " (--sideburns_top: the band rows above it left open)" : "",
                g_sb_F, ext_nodes_arg());
-        if (g_mt_set)
-            printf("[cfg] keep_fillable=%d,%d (by matching count: the best %d%% of a configuration's "
-                   "stop-row boards get their bands, the best %d%% of its tickets the solid search)\n",
-                   g_mt_B, g_mt_T, g_mt_B, g_mt_T);
     } else if (g_cb_C) {
         printf("[cfg] center_block=%d,%d (no extension: each row-%u board gets columns %d..%d filled "
                "to row 15, row by row; every distinct complete block is written%s; up to %lld nodes "
@@ -10417,6 +10426,11 @@ int main(int argc, char *argv[]) {
                    "of rows %u..14 are written; a partial row whose column 1 cannot reach row 14 is "
                    "cut)\n", g_bt_min_col, g_bt_min_col, g_stop_row + 1);
     }
+    if (g_mt_set)
+        printf("[cfg] keep_fillable=%d,%d (by matching count: the best %d%% of a configuration's "
+               "stop-row boards get their %s, the best %d%% of %s the solid search)\n",
+               g_mt_B, g_mt_T, g_mt_B, g_sb_K ? "bands" : g_cb_C ? "centre block" : "extension",
+               g_mt_T, g_sb_K ? "its tickets" : g_cb_C ? "its blocks" : "its extended boards");
     if (g_hinges)
         printf("[cfg] emit_hinges=%u (per row r of the search, the rows accepted above it; "
                "the best per row of every %u configurations is written)\n", g_hinges, g_hinges);

@@ -1542,8 +1542,10 @@ backtrack). The search costs well under a millisecond per board:
   exactly the same centre problems in every tested case (K = 2..3, F = 1..7,
   with and without clues, `--sideburns_top` 13..15).
 
-**Keeping the fillable boards (`--keep_fillable [B[,T]]`, default off).** Most
-stop-row boards and most tickets of `--sideburns` can never be filled well, yet
+**Keeping the fillable boards (`--keep_fillable [B[,T]]`, default off).** It
+works with `--sideburns`, for which it was made and measured, with the
+column-major extension and with `--center_block` (both below). Most stop-row
+boards and most tickets of `--sideburns` can never be filled well, yet
 each costs as much time as a good one. The filter scores how fillable the open
 hole of each looks, in microseconds, and spends the time on the best only. It
 acts twice per border configuration:
@@ -1584,8 +1586,8 @@ score          = sum over c of  [ ln R! - ln((R-W)/2)! ]
 ```
 
 J and the number of all deals depend on the shape of the hole alone, the same
-for every board of one stop row (and for every ticket), so they cancel in a
-ranking and the score leaves them out. One more point of score is e = 2.7 times
+for every board of one stop row (and for every ticket of the sideburns), so they
+cancel in a ranking and the score leaves them out. One more point of score is e = 2.7 times
 as many matching deals. The score is high when
 
 - the faces left are bunched in few colours: 30 + 10 faces of two colours have
@@ -1640,9 +1642,41 @@ is not known; other stop rows and band widths are not measured.
   raises the same score, and adding it gained nothing (10 borders, >= 462 an
   hour against neither: `30,30` x1.75, with `auto1` x1.56, with `auto2` x1.66).
 
-It needs `--sideburns`, and T needs `--solid`; it is refused with
-`--sideburns_top`, `--incomplete_top` and `--emit_hinges`. `[sum]
-keep_fillable B,T:` gives the boards kept and the tickets searched.
+*With the extension and the centre block.* B is the same: it scores the stop
+row, and the boards kept get their extension or their block. T ranks the
+extended boards, or the complete blocks. The extension stops at a different cell
+on every board, and a bigger hole has more matching deals whatever its colours,
+so the plain score keeps the boards that got the least far. There each open cell
+costs 8 points (sideburns scores are unchanged; every complete block of a run
+leaves the same cells open, so there it moves nothing). Fills of 246+ kept when T
+searches the best 30% of the boards of one run (`--solid 500`, 4 threads):
+
+| | boards searched | plain score | 8 a cell |
+|---|---|---|---|
+| extension, 28 borders | 196,065 | 21% | 73% |
+| `--center_block 6`, 17 borders | 8,585 | 67% | 67% |
+
+The 8 was fitted on the extension's run (6 to 12 do about as well). On 20 new
+borders over 4 bottoms, the default chain (`--solid 500 --end_dive`, rows at
+460+ edges, 95% ranges over borders):
+
+| | off | `100,30` | `50,50` |
+|---|---|---|---|
+| time | 405 s | 228 s | 239 s |
+| 246+ fills / boards >= 460 | 512 / 449 | 344 / 312 | 345 / 305 |
+| >= 460 an hour | 3987 | 4926, x1.24 [1.13-1.34] | 4592, x1.15 [1.08-1.21] |
+
+- **Extension**: `100,30` for a loop over new borders. T does the work: the
+  extension is cheap, so B saves little and its first pass costs more than under
+  the sideburns. Too few boards reached 462 to compare.
+- **`--center_block`**: complete blocks are rare and the solid search took 7% of
+  the time with C = 6 at `--solid 500`, so there is little to save unless the
+  solid budget is large. Not timed.
+
+It needs the backtracker, and T needs `--solid`; it is refused with
+`--sideburns_top`, `--incomplete_top` (its partials are not ranked),
+`--backtrack_unlock_right` and `--emit_hinges`. `[sum] keep_fillable B,T:` gives
+the boards kept and the tickets, extended boards or blocks searched.
 
 **Centre block (`--center_block C[,R]`).** The opposite of the sideburns:
 every stop-row board gets the block of its C centre columns filled above the
@@ -2199,7 +2233,7 @@ same stop-row boards or roots they write the same file at any thread count.
 | `--no_top_dedup` | -- | keep top-row near duplicates (5.9) |
 | `--sideburns K[,F]` | off | instead of the extension: complete columns 0..K-1 and 16-K..15 (K = 2..7) of every stop-row board up to row 15, re-tiling their rows 0..F (default the backtrack row; -1 = none) for pieces; one board per distinct open centre; `--extend_nodes` is its budget per board (default 10000000), shared by its four window searches; turns the near-duplicate filter off (5.10) |
 | `--sideburns_top T` | 15 | with `--sideburns`: fill the bands only up to row T (above the stop row); their cells above T are left open, their pieces free, for the dives (14: row 15 and its corners open); with `--incomplete_top` the tickets go to row 15 and T (default 14) is the partials' row (5.10) |
-| `--keep_fillable [B[,T]]` | off; bare = 50,30 | with `--sideburns`: keep only the boards whose open hole looks most fillable: the best B% of the stop-row boards get their bands, and with `--solid` the best T% of the tickets the search (5.10); B alone = every ticket, 100 = keep all |
+| `--keep_fillable [B[,T]]` | off; bare = 50,30 | keep only the backtracker's boards whose open hole looks most fillable: the best B% of the stop-row boards get their extension, `--sideburns` bands or `--center_block`, and with `--solid` the best T% of the boards that makes get the search (5.10; `100,30` for the extension); B alone = search them all, 100 = keep all; not with `--incomplete_top` or `--backtrack_unlock_right` |
 | `--center_block C[,R]` | off | instead of the extension: fill the C centre columns (8-ceil(C/2)..7+floor(C/2), C = 2..14) of every stop-row board up to row 15, row by row; every distinct complete block is written; with `--incomplete_top` a board without one goes to `_partial.csv` at its longest run if that completes row R (default 13); `--extend_nodes` is its budget per board (default 10000000); turns the near-duplicate filter off (5.10) |
 | `--backtrack_unlock_right H[,R]` | 0 | the board is the block rows 0..R-1 whole and rows R..S x columns 0..15-H (H = 2..13; R default N+1, so no beam piece is given back; 0 also gives back the beam rows and the bottom row's band part; above S: off); rows N+1..S are searched over the block's columns and the layered extension grows the band (5.9, 5.10). With `--exhaust_inner_color`: 3x the left columns are drawn, and the marked edges the band keeps count against `S:k`; `--blackwood`'s ramp holds on the beam rows only (stop row 3), and it leaves min_col and the dives alone |
 | `--beam_expand E`, `--beam_expand_row R` | 1, 7 | late width multiplier (1 = none) and its row |
