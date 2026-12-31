@@ -24,19 +24,21 @@
 #      first and last SIDEBURNS columns completed, the centre filled without breaks
 #      (--solid SOLID_DIVES), on the boards that look most fillable only
 #      (KEEP_FILLABLE); writes the fills with >= SOLID_MIN pieces;
-#   2. diver: dives and polishes every fill (5x harder for those with >= RICH_FROM
+#   2. short reflow: RAISE_TIME s on each fill one piece short of RICH_FROM; the
+#      few it raises join the rich fills;
+#   3. diver: dives and polishes every fill (5x harder for those with >= RICH_FROM
 #      pieces), then a local search on those with >= WALK_FROM edges;
-#   3. reflow: the fills with >= REFLOW_FROM pieces, and the boards step 2 kept;
-#   4. diver again: the heavy dive and the local search on what the reflow kept.
-# Steps 2-4 process every fill (about 45 min per hour of beam); only the job end
-# stops them. The chain database (~8 GB, ~1 min)
-# is rebuilt in memory each round; round files stay in node-local scratch.
+#   4. reflow: the fills with >= REFLOW_FROM pieces, and the boards step 3 kept;
+#   5. diver again: the heavy dive and the local search on what step 4 kept.
+# Steps 2-5 process every fill (about 75 min per hour of beam); only the job end
+# stops them. The chain database (~8 GB, ~1 min) is rebuilt in memory each round;
+# round files stay in node-local scratch.
 #
 # To stop early and keep the round in progress (scancel loses it):
 #   touch slurm_<job>/STOP              every task
 #   touch slurm_<job>/task<NN>/STOP     one task
 # The beam ends within 10 s and keeps every fill written so far; only the border in
-# progress (a few minutes at most) is dropped. Steps 2-4 run, and the task ends.
+# progress (a few minutes at most) is dropped. Steps 2-5 run, and the task ends.
 #
 # Output in slurm_<job>/task<NN>/:
 #   best_dived.csv   complete boards with >= SCORE_KEEP edges
@@ -53,7 +55,7 @@ set -euo pipefail
 REPO=..             # the E555 checkout, relative to the submit folder
 THREADS=${SLURM_CPUS_PER_TASK:-4}   # threads per task; under sbatch set --cpus-per-task
 TOTAL_TIME=48:00:00 # run length (H:MM:SS) when not an sbatch array task; under sbatch: --time
-ROUND_MIN=120       # beam time of a round; the dives, walks and reflow then take all its fills
+ROUND_MIN=120       # beam time of a round; steps 2-5 then take all its fills
 TIME_LIMIT=auto     # beamer --time_limit per configuration: seconds, or auto (10 x the median)
 SIDEBURNS=3         # --sideburns K: columns 0..K-1 and 16-K..15 completed to row 15
 STOP_ROW=10         # beam rows 0..STOP_ROW
@@ -61,6 +63,7 @@ KEEP_FILLABLE=50,30 # beamer --keep_fillable B,T: % of the stop-row boards, then
 SOLID_DIVES=500     # beamer --solid M, dives per board
 SOLID_MIN=246       # fills written: pieces with no break
 RICH_FROM=247       # fills given the heavy dive: pieces
+RAISE_TIME=0.2      # short reflow of the fills one piece short of that: seconds a board (0 = off)
 WALK_FROM=461       # dived boards given the local search: edges
 SCORE_KEEP=463      # complete boards kept: edges after the local search
 REFLOW_FROM=247     # fills reflowed: pieces
@@ -113,9 +116,9 @@ R=$WORK/round                                       # this round's files
 ROUND=0
 while :; do
     if stop_asked; then echo "STOP file found"; break; fi
-    # the beam gets 1/2 of the time left (at most ROUND_MIN): steps 2-4 need
-    # about 3/4 of the beam time, so the last round still ends before END
-    BEAM_SEC=$(( (END - $(date +%s)) / 2 ))
+    # the beam gets 2/5 of the time left (at most ROUND_MIN): steps 2-5 need
+    # about 5/4 of the beam time, so the last round still ends before END
+    BEAM_SEC=$(( (END - $(date +%s)) * 2 / 5 ))
     if [ "$BEAM_SEC" -gt $(( ROUND_MIN * 60 )) ]; then BEAM_SEC=$(( ROUND_MIN * 60 )); fi
     if [ "$BEAM_SEC" -lt 600 ]; then break; fi      # no beam shorter than 10 minutes
     ROUND=$(( ROUND + 1 ))
@@ -144,11 +147,26 @@ while :; do
     P0=$(date +%s)
     FILLS=$R/beam/beam_completions_random_$STOP_ROW.csv
 
-    # 2. dive and polish every fill (the beamer's --solid --end_dive chain), the
-    #    RICH_FROM+ (field 2 = pieces) first and 5x harder, then a local search on
+    # 2. short reflow of the fills one piece short of RICH_FROM (field 2 = pieces; the
+    #    reflow writes edges there, so the raised boards are counted again)
+    : > "$R/raised.csv"
+    if [ "$RAISE_TIME" != 0 ]; then
+        awk -F, -v k="$RICH_FROM" '$2 + 0 == k - 1' "$FILLS" > "$R/short.csv"
+        "$WORK/bin/E555_reflow" "$SEED_FILE" "$R/short.csv" "$R/raised_edges.csv" \
+            --clue_center --no_twins --ties 1 --max_empty $(( 256 - RICH_FROM )) \
+            --time_limit "$RAISE_TIME" --wall_time $(( $(left 0) / 3 )) \
+            --threads "$THREADS" --rng_seed "$SEED" --print_cmd > "$R/raise.log" 2>&1 \
+            || { tail -n 30 "$R/raise.log"; exit 1; }
+        sed -i '/^\[board\]/d' "$R/raise.log"              # one line per fill: too long to keep
+        awk -F, -v OFS=, '{ n = 0; for (i = NF - 511; i <= NF - 256; i++) n += ($i + 0 != 999); $2 = n; print }' \
+            "$R/raised_edges.csv" > "$R/raised.csv"
+    fi
+
+    # 3. dive and polish every fill (the beamer's --solid --end_dive chain), the
+    #    RICH_FROM+ and the raised ones first and 5x harder, then a local search on
     #    the WALK_FROM+; keep SCORE_KEEP+ edges. The wall times only guard the job
     #    end (a few minutes kept for the steps after)
-    awk -F, -v k="$RICH_FROM" '$2 + 0 >= k' "$FILLS" > "$R/rich.csv"
+    awk -F, -v k="$RICH_FROM" '$2 + 0 >= k' "$FILLS" "$R/raised.csv" > "$R/rich.csv"
     awk -F, -v k="$RICH_FROM" '$2 + 0 < k' "$FILLS" > "$R/plain.csv"
     "$WORK/bin/E555_diver" "$SEED_FILE" "$R/rich.csv" "$R/dived_rich.csv" \
         --solid 2000 --end_dive 10000 --end_polish 50000 --polish_top 8 --emit_score "$WALK_FROM" \
@@ -164,9 +182,9 @@ while :; do
         --threads "$THREADS" --print_cmd --wall_time "$(left 120)" > "$R/walk.log" 2>&1 \
         || { tail -n 30 "$R/walk.log"; exit 1; }
 
-    # 3. reflow the fills with >= REFLOW_FROM pieces (field 2 = pieces) and the
-    #    boards kept in step 2; keep SOLID_KEEP+ pieces
-    awk -F, -v k="$REFLOW_FROM" '$2 + 0 >= k' "$FILLS" > "$R/near.csv"
+    # 4. reflow the fills with >= REFLOW_FROM pieces, the raised ones too, and the
+    #    boards kept in step 3; keep SOLID_KEEP+ pieces
+    awk -F, -v k="$REFLOW_FROM" '$2 + 0 >= k' "$FILLS" "$R/raised.csv" > "$R/near.csv"
     cat "$R/walked.csv" >> "$R/near.csv"
     "$WORK/bin/E555_reflow" "$SEED_FILE" "$R/near.csv" "$R/reflowed.csv" \
         --clue_center --no_twins --ties 1 --max_empty $(( 256 - SOLID_KEEP )) \
@@ -174,8 +192,8 @@ while :; do
         --threads "$THREADS" --rng_seed "$SEED" --print_cmd > "$R/reflow.log" 2>&1 \
         || { tail -n 30 "$R/reflow.log"; exit 1; }
 
-    # 4. dive and walk the boards the reflow kept, as step 2 does the rich fills; keep
-    #    SCORE_KEEP+ edges, without the boards step 2 has already found
+    # 5. dive and walk the boards step 4 kept, as step 3 does the rich fills; keep
+    #    SCORE_KEEP+ edges, without the boards step 3 has already found
     "$WORK/bin/E555_diver" "$SEED_FILE" "$R/reflowed.csv" "$R/dived_solid.csv" \
         --solid 2000 --end_dive 10000 --end_polish 50000 --polish_top 8 --emit_score "$WALK_FROM" \
         --threads "$THREADS" --print_cmd --wall_time "$(left 0)" > "$R/dive_solid.log" 2>&1 \
@@ -187,18 +205,18 @@ while :; do
     awk -F, '{ k = $0; sub(/^[^,]*,[^,]*,/, "", k) } !(k in seen) { seen[k]; if (FILENAME != ARGV[1]) print }' \
         "$R/walked.csv" "$R/walked_solid.csv" > "$R/walked_new.csv"
 
-    # 5. append what was kept to the task's two files
+    # 6. append what was kept to the task's two files
     cat "$R/walked.csv" "$R/walked_new.csv" >> "$OUT/best_dived.csv"
     cat "$R/reflowed.csv" >> "$OUT/best_solid.csv"
-    grep -h '^\[cmd\]\|^\[sum\]' "$R"/beamer.log "$R"/dive_rich.log "$R"/dive.log "$R"/walk.log \
-        "$R"/reflow.log "$R"/dive_solid.log "$R"/walk_solid.log \
-        >> "$OUT/log.txt" || true
-    echo "round $ROUND ($BEAM_SEC s of beam, $(( $(date +%s) - P0 )) s of steps 2-4, ended" \
-         "$(date '+%F %T')): $(wc -l < "$FILLS") fills ($(wc -l < "$R/rich.csv") rich)," \
-         "$(cat "$R/walked.csv" "$R/walked_new.csv" | wc -l) boards >= $SCORE_KEEP ($(wc -l < "$R/walked_new.csv") from step 4)," \
+    for STEP in beamer raise dive_rich dive walk reflow dive_solid walk_solid; do
+        if [ -e "$R/$STEP.log" ]; then grep '^\[cmd\]\|^\[sum\]' "$R/$STEP.log" >> "$OUT/log.txt" || true; fi
+    done
+    echo "round $ROUND ($BEAM_SEC s of beam, $(( $(date +%s) - P0 )) s of steps 2-5, ended" \
+         "$(date '+%F %T')): $(wc -l < "$FILLS") fills ($(wc -l < "$R/rich.csv") rich, $(wc -l < "$R/raised.csv") of them raised)," \
+         "$(cat "$R/walked.csv" "$R/walked_new.csv" | wc -l) boards >= $SCORE_KEEP ($(wc -l < "$R/walked_new.csv") from step 5)," \
          "$(wc -l < "$R/reflowed.csv") solid >= $SOLID_KEEP"
 
-    # 6. keep the round's logs, gzipped
+    # 7. keep the round's logs, gzipped
     RD=$OUT/round$(printf %02d "$ROUND")
     mkdir -p "$RD"
     gzip "$R"/*.log

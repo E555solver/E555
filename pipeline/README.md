@@ -795,15 +795,18 @@ Every round beams for `ROUND_MIN` (each configuration limited by `TIME_LIMIT`,
 `auto` by default: 10 times the round's median search). `KEEP_FILLABLE` (50,30)
 gives the time to the boards that look most fillable: 50% of the stop-row
 boards, then 30% of their tickets (PROJECT_E555.md 5.10); `KEEP_FILLABLE=100`
-turns it off. The round then dives and walks every fill, those with `RICH_FROM`
-(247) pieces or more 5 times harder, keeping complete boards with `SCORE_KEEP`
-(463) edges or more, and reflows the kept boards and the fills with
+turns it off. The round then gives each fill with 246 pieces a short reflow
+(`RAISE_TIME`, 0.2 s; 0 = off): about 1 in 20 gains a piece, several times more
+247s for the time than the beam finds. It dives and walks every fill, those with
+`RICH_FROM` (247) pieces or more 5 times harder, keeping complete boards with
+`SCORE_KEEP` (463) edges or more, and reflows the kept boards and the fills with
 `REFLOW_FROM` (247) pieces or more, keeping boards with no break and
 `SOLID_KEEP` (248) pieces or more. Those boards are then dived and walked like
 the richest fills, for more complete boards. These steps have no time limit but
-the end of the job: they need about 3/4 of the beam's time, so the last round's
-beam gets half of the time left. Each task appends what it keeps to
-`slurm_<job>/task<NN>/best_dived.csv` and `best_solid.csv`, and keeps each round's logs, gzipped, in `round<NN>/` beside
-them. `touch slurm_<job>/STOP` (or `slurm_<job>/task<NN>/STOP`) ends the beam
-within 10 seconds, dropping only the border in progress; the round's fills are
-finished and kept, then the task ends (`scancel` loses the round in progress).
+the end of the job: they need about 5/4 of the beam's time, so the last round's
+beam gets 2/5 of the time left. Each task appends what it keeps to
+`slurm_<job>/task<NN>/best_dived.csv` and `best_solid.csv`, and keeps each
+round's logs, gzipped, in `round<NN>/` beside them. `touch slurm_<job>/STOP` (or
+`slurm_<job>/task<NN>/STOP`) ends the beam within 10 seconds, dropping only the
+border in progress; the round's fills are finished and kept, then the task ends
+(`scancel` loses the round in progress).
